@@ -1,0 +1,656 @@
+//! UI Automation から、窓に見えている英語の文字を取り出す。
+//!
+//! - 文書（Document で TextPattern があるもの。Web ページの本文やメモ帳の中身）は段落ごとに読む。
+//!   段落の文字・行ごとの矩形・書体・大きさ・太さ・斜体・文字色・地の色・見出しかどうかが取れる。
+//! - それ以外（ボタン・メニュー・タブ・リンク・チェックボックス・見出しの列・ラベル）は要素の Name を読む。
+//!   文書の中にある要素は、文書の段落と重なるので読まない。
+//! - 入力欄（Edit）とパスワードは読まない（ユーザーが打った文字を訳さない・外へ送らない）。
+//!
+//! UIA の呼び出しは相手のプロセスとのやり取りなので、相手が固まると待たされる。タイムアウトを短くし、
+//! オーバーレイのスレッドでは呼ばない（このモジュールは専用のスレッドで使う）。
+
+use std::time::Instant;
+
+use windows::core::{Interface, Result, BSTR};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData};
+use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+use crate::geom::Rect;
+
+/// 書体の情報（UIA の文字属性から。要素の Name から取った札には無い）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Font {
+    pub family: String,
+    pub size_pt: f32,
+    pub weight: i32,
+    pub italic: bool,
+}
+
+/// 訳す単位 1 つ。
+#[derive(Clone, Debug)]
+pub struct UiaBlock {
+    /// 翻訳器に渡す役割（button / menuitem / tab / link / checkbox / radio / header / heading / text）
+    pub role: &'static str,
+    pub text: String,
+    /// 行ごとの矩形（画面の物理 px）。要素なら 1 つ。
+    pub lines: Vec<Rect>,
+    pub font: Option<Font>,
+    /// 文字色と地の色（COLORREF = 0x00BBGGRR）。文書の段落だけ。
+    pub fg: Option<u32>,
+    #[allow(dead_code)] // 当てになるかはまだ分からない（調査 A の未解決）。M2 で画素と照らし合わせる
+    pub bg: Option<u32>,
+    /// OCR で読んだもの（行の矩形は OCR の行の箱。書体は分からない）
+    pub ocr: bool,
+    /// このブロックが見えている範囲（画面の座標）。文書の段落なら文書の見えている所（ブラウザなら表示域）、
+    /// OCR なら窓の中身。消す・描く範囲はこの中に収め、はみ出す（表示域の端で切れている）ブロックは描かない
+    pub clip: Option<Rect>,
+}
+
+impl UiaBlock {
+    /// 全行を囲む矩形。
+    pub fn bounds(&self) -> Rect {
+        let x0 = self.lines.iter().map(|r| r.x).min().unwrap_or(0);
+        let y0 = self.lines.iter().map(|r| r.y).min().unwrap_or(0);
+        let x1 = self.lines.iter().map(|r| r.x + r.w).max().unwrap_or(0);
+        let y1 = self.lines.iter().map(|r| r.y + r.h).max().unwrap_or(0);
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+}
+
+/// 1 回の読み取りの結果。
+pub struct Scan {
+    pub blocks: Vec<UiaBlock>,
+    /// 段落を読んだ文書の見えている所（画面の座標）
+    pub documents: Vec<Rect>,
+    /// UIA で読めたが訳さない文字（日本語・コード）の矩形。OCR でも読まない
+    pub covered: Vec<Rect>,
+    pub ms: f64,
+}
+
+/// 文書を読むときの段落の上限（長いページで読み取りが止まらないように）。
+const MAX_PARAGRAPHS: usize = 400;
+/// 1 つの札・段落の文字数の上限。
+const MAX_CHARS: i32 = 4000;
+
+pub struct Uia {
+    uia: IUIAutomation,
+    cache: IUIAutomationCacheRequest,
+    cond: IUIAutomationCondition,
+    mixed: windows::core::IUnknown,
+    not_supported: windows::core::IUnknown,
+}
+
+impl Uia {
+    /// このスレッドを MTA にして UIA を作る。
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            if let Ok(u2) = uia.cast::<IUIAutomation2>() {
+                // 固まった相手に長く待たされない（調査報告の値）
+                let _ = u2.SetConnectionTimeout(500);
+                let _ = u2.SetTransactionTimeout(1500);
+            }
+            let cache = uia.CreateCacheRequest()?;
+            for p in [
+                UIA_NamePropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_IsPasswordPropertyId,
+                UIA_IsTextPatternAvailablePropertyId,
+            ] {
+                cache.AddProperty(p)?;
+            }
+            let on_screen = uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
+            let mut kinds: Option<IUIAutomationCondition> = None;
+            for t in WANTED {
+                let c = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(t.0))?;
+                kinds = Some(match kinds {
+                    Some(k) => uia.CreateOrCondition(&k, &c)?,
+                    None => c,
+                });
+            }
+            let cond = uia.CreateAndCondition(&on_screen, &kinds.expect("WANTED is not empty"))?;
+            let mixed = uia.ReservedMixedAttributeValue()?;
+            let not_supported = uia.ReservedNotSupportedValue()?;
+            Ok(Self { uia, cache, cond, mixed, not_supported })
+        }
+    }
+
+    /// 窓 `hwnd` の、`visible`（画面座標）に入っている文字を読む。
+    pub fn scan(&self, hwnd: HWND, visible: Rect) -> Result<Scan> {
+        let started = Instant::now();
+        let mut blocks = Vec::new();
+        unsafe {
+            let root = self.uia.ElementFromHandle(hwnd)?;
+            let terminal = is_terminal(hwnd);
+            let all = root.FindAllBuildCache(TreeScope_Subtree, &self.cond, &self.cache)?;
+            let n = all.Length()?;
+            let mut elements = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                elements.push(all.GetElement(i)?);
+            }
+            // 先に文書を読み、その範囲を覚えておく（中の要素は読まない）
+            let mut documents: Vec<Rect> = Vec::new();
+            let mut covered: Vec<Rect> = Vec::new();
+            for e in &elements {
+                let has_text = e
+                    .GetCachedPropertyValue(UIA_IsTextPatternAvailablePropertyId)
+                    .ok()
+                    .and_then(|v| bool::try_from(&v).ok())
+                    .unwrap_or(false);
+                if e.CachedControlType()? != UIA_DocumentControlTypeId || !has_text {
+                    continue;
+                }
+                let r = rect_of(e.CachedBoundingRectangle()?);
+                if !intersects(r, visible) {
+                    continue;
+                }
+                if let Ok(tp) = e.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                    let before = blocks.len();
+                    if terminal {
+                        self.terminal_lines(&tp, r, visible, &mut blocks, &mut covered)?;
+                    } else {
+                        self.paragraphs(&tp, r, visible, &mut blocks, &mut covered)?;
+                    }
+                    if blocks.len() > before {
+                        documents.push(clip(r, visible));
+                    }
+                }
+            }
+            // 文書の中の部品（ボタンなど）。同じ所を段落としても読めてしまうので、あとで段落を捨てる
+            let mut controls: Vec<Rect> = Vec::new();
+            for e in &elements {
+                let Some(role) = role_of(e.CachedControlType()?) else { continue };
+                if e.CachedIsPassword()?.as_bool() {
+                    continue;
+                }
+                let r = rect_of(e.CachedBoundingRectangle()?);
+                // 文書の中の要素は段落で読んでいる。ただしボタンなどの部品は段落から外しているので要素で読む
+                let control = matches!(role, "button" | "checkbox" | "radio" | "tab");
+                let in_doc = documents.iter().any(|d| contains_center(*d, r));
+                if r.w <= 0 || r.h <= 0 || !intersects(r, visible) || (in_doc && !control) {
+                    continue;
+                }
+                let text = clean(&e.CachedName()?.to_string());
+                if !worth_translating(&text) {
+                    if !text.is_empty() {
+                        covered.push(r);
+                    }
+                    continue;
+                }
+                if control && in_doc {
+                    controls.push(r);
+                }
+                blocks.push(UiaBlock {
+                    role,
+                    text,
+                    lines: vec![r],
+                    font: None,
+                    fg: None,
+                    bg: None,
+                    ocr: false,
+                    clip: documents.iter().find(|d| contains_center(**d, r)).copied(),
+                });
+            }
+            // ボタンの並びを段落として読んだもの（「Sync nowView historyCancel」）は捨てる
+            blocks.retain(|b| b.font.is_none() || !b.lines.iter().any(|l| coverage(*l, &controls) > 0.5));
+            dedup(&mut blocks);
+            Ok(Scan { blocks, documents, covered, ms: started.elapsed().as_secs_f64() * 1000.0 })
+        }
+    }
+
+    /// 文書を段落ごとに読む。見えている所の少し手前から読み始め、見えなくなったら止める。
+    unsafe fn paragraphs(
+        &self,
+        tp: &IUIAutomationTextPattern,
+        doc: Rect,
+        visible: Rect,
+        out: &mut Vec<UiaBlock>,
+        covered: &mut Vec<Rect>,
+    ) -> Result<()> {
+        let view = clip(doc, visible);
+        let r = match tp.RangeFromPoint(POINT { x: view.x + 4, y: view.y + 4 }) {
+            Ok(r) => r,
+            Err(_) => {
+                let r = tp.DocumentRange()?;
+                r.MoveEndpointByRange(TextPatternRangeEndpoint_End, &r, TextPatternRangeEndpoint_Start)?;
+                r
+            }
+        };
+        let mut seen = false;
+        // 見えていない段落が続いた数（Chromium は画面外の段落を画面の端の 1×1 の矩形で返すので、
+        // 「見えている所より下」で止められないことがある）
+        let mut unseen = 0;
+        for _ in 0..MAX_PARAGRAPHS {
+            let p = r.Clone()?;
+            p.ExpandToEnclosingUnit(TextUnit_Paragraph)?;
+            let lines = merge_lines(line_rects(&p));
+            let shown = lines.iter().any(|l| intersects(*l, view));
+            if shown {
+                seen = true;
+                unseen = 0;
+                covered.extend(lines.iter().copied());
+                let text = strip_bullet(&clean(&p.GetText(MAX_CHARS)?.to_string()));
+                if worth_translating(&text) && !has_controls(&p) {
+                    let (font, fg, bg, heading) = self.attributes(&p);
+                    // 等幅の書体の段落はコード（Web ページのコードの欄）。文らしくなければ訳さない
+                    if font.as_ref().is_some_and(|f| is_monospace(&f.family)) && !looks_like_prose(&text) {
+                        if r.Move(TextUnit_Paragraph, 1)? == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    out.push(UiaBlock {
+                        role: if heading { "heading" } else { "text" },
+                        text,
+                        lines,
+                        font,
+                        fg,
+                        bg,
+                        ocr: false,
+                        clip: Some(view),
+                    });
+                }
+            } else if seen {
+                unseen += 1;
+                if unseen >= 8 || lines.first().is_some_and(|l| l.y > view.y + view.h) {
+                    break; // 見えている所を過ぎた
+                }
+            }
+            if r.Move(TextUnit_Paragraph, 1)? == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// ターミナルを行ごとに読む。ターミナルは見えている所を 1 つの範囲として返す（Windows のコンソールは
+    /// 改行の無い「桁数 × 行数」の文字と、行ごとの矩形）。行に切り分け、プロンプト・コマンド・コードの行を
+    /// 外してから、OCR と同じ規則で文にまとめる（OCR より正確）。
+    unsafe fn terminal_lines(
+        &self,
+        tp: &IUIAutomationTextPattern,
+        doc: Rect,
+        visible: Rect,
+        out: &mut Vec<UiaBlock>,
+        covered: &mut Vec<Rect>,
+    ) -> Result<()> {
+        let view = clip(doc, visible);
+        let ranges = tp.GetVisibleRanges()?;
+        let mut lines: Vec<crate::ocr::Line> = Vec::new();
+        let mut font = None;
+        for i in 0..ranges.Length()? {
+            let range = ranges.GetElement(i)?;
+            let raw = range.GetText(-1)?.to_string();
+            let rects: Vec<Rect> = line_rects(&range);
+            let Some(rows) = split_rows(&raw, rects.len()) else { continue };
+            if font.is_none() {
+                font = self.attributes(&range).0;
+            }
+            for (row, rect) in rows.iter().zip(&rects) {
+                let text = clean(row);
+                if text.is_empty() || !intersects(*rect, view) {
+                    continue;
+                }
+                covered.push(*rect);
+                // 行の矩形は行の幅いっぱい（前後の空白も含む）。等幅なので、文字のある桁だけに縮める
+                let total = row.chars().count().max(1) as i64;
+                let lead = row.chars().take_while(|c| *c == ' ').count() as i64;
+                let end = (row.trim_end().chars().count() as i64).clamp(lead + 1, total.max(lead + 1));
+                let x = rect.x + (rect.w as i64 * lead / total) as i32;
+                let w = (rect.w as i64 * (end - lead) / total) as i32;
+                lines.push(crate::ocr::Line { text, rect: Rect { x, w: w.max(1), ..*rect } });
+            }
+        }
+        // コンソールは書体を教えてくれない: 等幅として扱う（和文は等幅の書体に、大きさは画素から）
+        let font = font.or_else(|| Some(Font { family: "Consolas".into(), size_pt: 0.0, weight: 400, italic: false }));
+        let prose: Vec<crate::ocr::Line> =
+            lines.into_iter().filter(|l| worth_translating(&l.text) && !crate::ocr::looks_like_code(&l.text)).collect();
+        for g in crate::ocr::group_wrapped(&prose) {
+            out.push(UiaBlock {
+                role: "line",
+                text: crate::ocr::join(&g),
+                lines: g.iter().map(|l| l.rect).collect(),
+                font: font.clone(),
+                fg: None,
+                bg: None,
+                ocr: false,
+                clip: Some(view),
+            });
+        }
+        Ok(())
+    }
+
+    /// 段落の書式。段落の中で混ざっていれば最初の 1 文字のものを使う。
+    unsafe fn attributes(&self, p: &IUIAutomationTextRange) -> (Option<Font>, Option<u32>, Option<u32>, bool) {
+        let read = |r: &IUIAutomationTextRange| {
+            let get = |id| r.GetAttributeValue(id).ok().filter(|v| !self.is_special(v));
+            let family = get(UIA_FontNameAttributeId).and_then(|v| bstr(&v));
+            let size = get(UIA_FontSizeAttributeId).and_then(|v| f64::try_from(&v).ok());
+            let weight = get(UIA_FontWeightAttributeId).and_then(|v| i32::try_from(&v).ok());
+            let italic = get(UIA_IsItalicAttributeId).and_then(|v| bool::try_from(&v).ok());
+            let fg = get(UIA_ForegroundColorAttributeId).and_then(|v| i32::try_from(&v).ok());
+            let bg = get(UIA_BackgroundColorAttributeId).and_then(|v| i32::try_from(&v).ok());
+            let style = get(UIA_StyleIdAttributeId).and_then(|v| i32::try_from(&v).ok());
+            (family, size, weight, italic, fg, bg, style)
+        };
+        let mut a = read(p);
+        if a.0.is_none() || a.1.is_none() || a.2.is_none() || a.4.is_none() {
+            // 混ざっている: 段落の真ん中の 1 文字のものを使う（「Tip:」だけ太字の段落を、全部太字にしない）
+            if let Ok(c) = p.Clone() {
+                let half = p.GetText(MAX_CHARS).map(|t| t.len() as i32 / 2).unwrap_or(0);
+                let _ = c.MoveEndpointByRange(TextPatternRangeEndpoint_End, &c, TextPatternRangeEndpoint_Start);
+                let _ = c.Move(TextUnit_Character, half);
+                if c.ExpandToEnclosingUnit(TextUnit_Character).is_ok() {
+                    let b = read(&c);
+                    a = (a.0.or(b.0), a.1.or(b.1), a.2.or(b.2), a.3.or(b.3), a.4.or(b.4), a.5.or(b.5), a.6.or(b.6));
+                }
+            }
+        }
+        let (family, size, weight, italic, fg, bg, style) = a;
+        let font = match (family, size) {
+            (Some(family), Some(size)) => Some(Font {
+                family,
+                size_pt: size as f32,
+                weight: weight.unwrap_or(400),
+                italic: italic.unwrap_or(false),
+            }),
+            _ => None,
+        };
+        let heading = style.is_some_and(|s| (StyleId_Heading1.0..=StyleId_Heading9.0).contains(&s));
+        (font, fg.map(|c| c as u32), bg.map(|c| c as u32), heading)
+    }
+
+    /// 「混ざっている」「対応していない」を表す特別な値か。
+    fn is_special(&self, v: &VARIANT) -> bool {
+        windows::core::IUnknown::try_from(v).is_ok_and(|u| u == self.mixed || u == self.not_supported)
+    }
+}
+
+/// 読む要素の種類（Document は段落を読む）。
+const WANTED: [UIA_CONTROLTYPE_ID; 13] = [
+    UIA_DocumentControlTypeId,
+    UIA_ButtonControlTypeId,
+    UIA_SplitButtonControlTypeId,
+    UIA_MenuItemControlTypeId,
+    UIA_TabItemControlTypeId,
+    UIA_HyperlinkControlTypeId,
+    UIA_CheckBoxControlTypeId,
+    UIA_RadioButtonControlTypeId,
+    UIA_HeaderItemControlTypeId,
+    UIA_TextControlTypeId,
+    UIA_ListItemControlTypeId,
+    UIA_TreeItemControlTypeId,
+    UIA_DataItemControlTypeId,
+];
+
+/// 要素の種類 → 翻訳器に渡す役割。Document は段落で読むので None。
+#[allow(non_upper_case_globals)] // windows の定数（UIA_*ControlTypeId）を match に使う
+fn role_of(t: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
+    Some(match t {
+        UIA_ButtonControlTypeId | UIA_SplitButtonControlTypeId => "button",
+        UIA_MenuItemControlTypeId
+        | UIA_ListItemControlTypeId
+        | UIA_TreeItemControlTypeId
+        | UIA_DataItemControlTypeId => "menuitem",
+        UIA_TabItemControlTypeId => "tab",
+        UIA_HyperlinkControlTypeId => "link",
+        UIA_CheckBoxControlTypeId => "checkbox",
+        UIA_RadioButtonControlTypeId => "radio",
+        UIA_HeaderItemControlTypeId => "header",
+        UIA_TextControlTypeId => "text",
+        _ => return None,
+    })
+}
+
+/// 訳す価値があるか: 英字を含み、すでに日本語ではなく、長すぎない。
+fn worth_translating(text: &str) -> bool {
+    let letters = text.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    letters >= 2 && !text.chars().any(crate::look::typeset::is_ja) && text.chars().count() <= MAX_CHARS as usize
+}
+
+/// ターミナルの見えている所の文字を行に分ける。改行があればそこで、無ければ（Windows のコンソール）
+/// 行の矩形の数で等分する（どの行も同じ桁数）。分けられなければ None。
+fn split_rows(raw: &str, n: usize) -> Option<Vec<String>> {
+    if n == 0 {
+        return None;
+    }
+    if raw.contains('\n') {
+        let rows: Vec<String> = raw.split('\n').map(|r| r.trim_end_matches('\r').to_string()).collect();
+        return (rows.len() >= n).then(|| rows.into_iter().take(n).collect());
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    if !chars.len().is_multiple_of(n) {
+        return None;
+    }
+    Some(chars.chunks(chars.len() / n).map(|c| c.iter().collect()).collect())
+}
+
+/// ターミナルの窓か（昔のコンソール・Windows Terminal）。
+fn is_terminal(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    matches!(String::from_utf16_lossy(&buf[..n]).as_str(), "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS")
+}
+
+/// 等幅の書体か（日本語の Windows の Chromium は等幅の既定が BIZ UDGothic）。
+fn is_monospace(family: &str) -> bool {
+    let f = family.to_ascii_lowercase();
+    ["consolas", "courier", "mono", "cascadia", "menlo", "lucida console", "biz udgothic", "ms gothic"]
+        .iter()
+        .any(|m| f.contains(m))
+}
+
+/// 文らしいか（4 語以上で、文の終わりの記号で終わる）。等幅の書体で書かれた説明文などを訳すため。
+fn looks_like_prose(text: &str) -> bool {
+    text.split_whitespace().count() >= 4
+        && text.trim_end().ends_with(['.', '!', '?', ':'])
+        && !crate::ocr::looks_like_code(text)
+}
+
+/// 箇条書きの印（Chromium は「• 」を段落の文字に含めるが、行の矩形には含めない）を外す。
+fn strip_bullet(s: &str) -> String {
+    let t = s.trim_start_matches(['•', '◦', '▪', '▫', '‣', '⁃', '●', '○', '■', '□']);
+    if t.len() < s.len() {
+        t.trim_start().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// 前後の空白を除き、改行やタブを空白 1 つにまとめる。
+fn clean(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 同じ文字でほぼ同じ場所の札は 1 つにする（ボタンとその中のラベルなど）。先に来た方（役割の強い方）を残す。
+fn dedup(blocks: &mut Vec<UiaBlock>) {
+    let mut kept: Vec<UiaBlock> = Vec::with_capacity(blocks.len());
+    for b in blocks.drain(..) {
+        let bb = b.bounds();
+        let dup = kept.iter_mut().find(|k| k.text == b.text && overlap(k.bounds(), bb) > 0.6);
+        match dup {
+            Some(k) if k.role == "text" && b.role != "text" => *k = b,
+            Some(_) => {}
+            None => kept.push(b),
+        }
+    }
+    *blocks = kept;
+}
+
+/// 段落の中にボタン・入力欄などの部品があるか（Web ページのボタンの並びは段落としても読めるが、
+/// 名前が空白なしでつながる: 「Sync nowView historyCancel」。部品として 1 つずつ読む）。
+unsafe fn has_controls(p: &IUIAutomationTextRange) -> bool {
+    let Ok(children) = p.GetChildren() else { return false };
+    let n = children.Length().unwrap_or(0);
+    (0..n).any(|i| {
+        children.GetElement(i).and_then(|e| e.CurrentControlType()).is_ok_and(|t| {
+            [
+                UIA_ButtonControlTypeId,
+                UIA_CheckBoxControlTypeId,
+                UIA_RadioButtonControlTypeId,
+                UIA_ComboBoxControlTypeId,
+                UIA_EditControlTypeId,
+                UIA_SplitButtonControlTypeId,
+            ]
+            .contains(&t)
+        })
+    })
+}
+
+/// 行の矩形を整える: キャレットのような細い矩形（段落の区切り。次の段落の頭にある）と、画面外を表す
+/// 1×1 を捨て、同じ行で書式ごとに分かれた矩形（太字・リンク）を 1 つにまとめる。
+fn merge_lines(rects: Vec<Rect>) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    for r in rects.into_iter().filter(|r| r.w > 2 && r.h > 2) {
+        let same_line = out.iter_mut().find(|o| {
+            let overlap = (o.y + o.h).min(r.y + r.h) - o.y.max(r.y);
+            overlap * 2 >= o.h.min(r.h)
+        });
+        match same_line {
+            Some(o) => {
+                let (x0, y0) = (o.x.min(r.x), o.y.min(r.y));
+                let (x1, y1) = ((o.x + o.w).max(r.x + r.w), (o.y + o.h).max(r.y + r.h));
+                *o = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+            }
+            None => out.push(r),
+        }
+    }
+    out
+}
+
+unsafe fn line_rects(r: &IUIAutomationTextRange) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let Ok(sa) = r.GetBoundingRectangles() else { return out };
+    if sa.is_null() {
+        return out;
+    }
+    let upper = SafeArrayGetUBound(sa, 1).unwrap_or(-1);
+    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+    if upper >= 0 && SafeArrayAccessData(sa, &mut p).is_ok() {
+        let d = std::slice::from_raw_parts(p as *const f64, (upper + 1) as usize);
+        for c in d.as_chunks::<4>().0 {
+            out.push(Rect {
+                x: c[0].round() as i32,
+                y: c[1].round() as i32,
+                w: c[2].round() as i32,
+                h: c[3].round() as i32,
+            });
+        }
+        let _ = SafeArrayUnaccessData(sa);
+    }
+    let _ = SafeArrayDestroy(sa);
+    out
+}
+
+fn bstr(v: &VARIANT) -> Option<String> {
+    unsafe {
+        if v.Anonymous.Anonymous.vt == VT_BSTR {
+            let b: &BSTR = &v.Anonymous.Anonymous.Anonymous.bstrVal;
+            return Some(b.to_string());
+        }
+    }
+    None
+}
+
+fn rect_of(r: RECT) -> Rect {
+    Rect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
+}
+
+fn intersects(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+fn clip(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    Rect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
+}
+
+fn contains_center(outer: Rect, r: Rect) -> bool {
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    cx >= outer.x && cx < outer.x + outer.w && cy >= outer.y && cy < outer.y + outer.h
+}
+
+/// `r` のうち、`others` のどれかに覆われている割合（重なりは数え直さない程度の近似: 足して 1 で切る）。
+fn coverage(r: Rect, others: &[Rect]) -> f32 {
+    let area = (r.w * r.h).max(1);
+    let sum: i32 = others.iter().map(|o| clip(r, *o)).map(|c| c.w * c.h).sum();
+    (sum as f32 / area as f32).min(1.0)
+}
+
+/// 小さい方の面積に対する重なりの割合。
+fn overlap(a: Rect, b: Rect) -> f32 {
+    let c = clip(a, b);
+    let small = (a.w * a.h).min(b.w * b.h).max(1);
+    (c.w * c.h) as f32 / small as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_and_dedup() {
+        assert!(worth_translating("Save changes?"));
+        assert!(!worth_translating("12:30"));
+        assert!(!worth_translating("保存 Save"));
+        assert_eq!(clean("  Save\n changes\t?  "), "Save changes ?");
+        assert_eq!(strip_bullet("• Back up your notebook."), "Back up your notebook.");
+        assert_eq!(strip_bullet("Back up • now"), "Back up • now");
+        assert!(is_monospace("BIZ UDGothic") && is_monospace("Cascadia Mono") && !is_monospace("BIZ UDPGothic"));
+        assert!(!looks_like_prose("notes sync --full --verbose"));
+        assert!(looks_like_prose("Error: the file could not be found."));
+        let r = Rect { x: 10, y: 10, w: 80, h: 30 };
+        let mut v = vec![
+            UiaBlock {
+                role: "text",
+                text: "OK".into(),
+                lines: vec![r],
+                font: None,
+                fg: None,
+                bg: None,
+                ocr: false,
+                clip: None,
+            },
+            UiaBlock {
+                role: "button",
+                text: "OK".into(),
+                lines: vec![r],
+                font: None,
+                fg: None,
+                bg: None,
+                ocr: false,
+                clip: None,
+            },
+        ];
+        dedup(&mut v);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].role, "button");
+    }
+
+    #[test]
+    fn splits_console_rows() {
+        let rows = split_rows("ab  cd  ef  ", 3).unwrap();
+        assert_eq!(rows, vec!["ab  ", "cd  ", "ef  "]);
+        assert_eq!(split_rows("one\r\ntwo\r\n", 2).unwrap(), vec!["one", "two"]);
+        assert!(split_rows("abcde", 2).is_none());
+    }
+
+    #[test]
+    fn merges_runs_and_drops_carets() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        // Chromium: 太字の「Tip:」と続き、2 行目、次の段落の頭のキャレット
+        let lines =
+            merge_lines(vec![r(454, 980, 40, 33), r(493, 980, 991, 33), r(454, 1018, 228, 33), r(424, 1099, 1, 49)]);
+        assert_eq!(lines, vec![r(454, 980, 1030, 33), r(454, 1018, 228, 33)]);
+        assert!(merge_lines(vec![r(688, 1298, 1, 1)]).is_empty());
+    }
+}

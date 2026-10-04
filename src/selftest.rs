@@ -1,0 +1,916 @@
+
+use std::ops::{Deref, DerefMut};
+use std::process::Child;
+use std::time::{Duration, Instant};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetPixel, ReleaseDC,
+    SelectObject, SetBkMode, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_LEFT, DT_WORDBREAK, FW_NORMAL,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenEventW, ResetEvent, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+    SYNCHRONIZATION_SYNCHRONIZE,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::geom::{self, Rect};
+use std::sync::{Arc, Mutex};
+
+use crate::capture;
+use crate::overlay::{Event, Overlays};
+use crate::pipeline::{Readers, Translator};
+use crate::tm::Tm;
+use crate::uia::Uia;
+
+const TARGET_CLASS: PCWSTR = w!("kasane_selftest_target");
+const COVER_CLASS: PCWSTR = w!("kasane_selftest_cover");
+const EV_HANG: PCWSTR = w!("Local\\kasane_selftest_hang");
+const EV_RAISE: PCWSTR = w!("Local\\kasane_selftest_raise");
+/// 対象の窓に GDI で直接描く英文（UIA からは読めない。OCR で読む）。
+const GDI_TEXT: &str =
+    "kasane selftest target\n\nSave changes to Untitled?\nInventory full\nThe quick brown fox jumps over the lazy dog.";
+/// 対象が固まる長さ（ms）。
+const HANG_MS: u64 = 4000;
+/// 対象の窓とかぶさる窓の地の色（COLORREF = 0x00BBGGRR）。
+const TARGET_BG: u32 = 0x00f4f4f4;
+const COVER_BG: u32 = 0x00703020;
+
+// ---- 対象の窓（子プロセス） ----
+
+static mut EVENTS: (HANDLE, HANDLE) = (HANDLE(std::ptr::null_mut()), HANDLE(std::ptr::null_mut()));
+
+pub fn target() -> i32 {
+    unsafe {
+        let open = |name| OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE, false, name).unwrap_or_default();
+        EVENTS = (open(EV_HANG), open(EV_RAISE));
+        let Ok(instance) = GetModuleHandleW(None) else { return 1 };
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(target_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: TARGET_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let Ok(h) = CreateWindowExW(
+            WS_EX_LEFT,
+            TARGET_CLASS,
+            w!("kasane selftest target"),
+            WS_OVERLAPPEDWINDOW,
+            260,
+            220,
+            900,
+            560,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        ) else {
+            return 1;
+        };
+        add_controls(h, instance.into());
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        SetTimer(Some(h), 1, 10, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    0
+}
+
+/// UIA で読める英語の部品（ラベル・ボタン・チェックボックス）。下半分の左側に置く
+/// （上の画素の確認に使う場所とは重ならない）。
+pub const CONTROL_TEXTS: [&str; 5] =
+    ["Save changes to Untitled?", "Save", "Don't Save", "Cancel", "Don't show this again"];
+
+unsafe fn add_controls(parent: HWND, instance: HINSTANCE) {
+    let mut c = RECT::default();
+    let _ = GetClientRect(parent, &mut c);
+    let s = geom::scale(parent);
+    let px = |v: f32| (v * s).round() as i32;
+    let font = CreateFontW(
+        -px(12.0),
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        0,
+        w!("Segoe UI"),
+    );
+    let y0 = (c.bottom as f32 * 0.62) as i32;
+    let items: [(PCWSTR, PCWSTR, u32, i32, i32, i32); 5] = [
+        (w!("STATIC"), w!("Save changes to Untitled?"), 0, px(24.0), y0, px(260.0)),
+        (w!("BUTTON"), w!("Save"), BS_PUSHBUTTON as u32, px(24.0), y0 + px(34.0), px(88.0)),
+        (w!("BUTTON"), w!("Don't Save"), BS_PUSHBUTTON as u32, px(120.0), y0 + px(34.0), px(88.0)),
+        (w!("BUTTON"), w!("Cancel"), BS_PUSHBUTTON as u32, px(216.0), y0 + px(34.0), px(88.0)),
+        (w!("BUTTON"), w!("Don't show this again"), BS_AUTOCHECKBOX as u32, px(24.0), y0 + px(72.0), px(220.0)),
+    ];
+    for (class, text, style, x, y, w) in items {
+        if let Ok(ctl) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            text,
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+            x,
+            y,
+            w,
+            px(26.0),
+            Some(parent),
+            None,
+            Some(instance),
+            None,
+        ) {
+            SendMessageW(ctl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        }
+    }
+}
+
+unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            let bg = CreateSolidBrush(COLORREF(TARGET_BG));
+            FillRect(dc, &r, bg);
+            let _ = DeleteObject(bg.into());
+            SetBkMode(dc, TRANSPARENT);
+            // UIA からは読めない文字（OCR で読む）。ふつうの UI と同じくらいの大きさで描く
+            let font = CreateFontW(
+                -(14.0 * geom::scale(h)).round() as i32,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            );
+            let old = SelectObject(dc, font.into());
+            let mut text: Vec<u16> = GDI_TEXT.encode_utf16().collect();
+            r.left += 24;
+            r.top += 24;
+            DrawTextW(dc, &mut text, &mut r, DT_LEFT | DT_WORDBREAK);
+            SelectObject(dc, old);
+            let _ = DeleteObject(font.into());
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let (hang, raise) = EVENTS;
+            if !hang.is_invalid() && WaitForSingleObject(hang, 0) == WAIT_OBJECT_0 {
+                let _ = ResetEvent(hang);
+                std::thread::sleep(Duration::from_millis(HANG_MS));
+            }
+            if !raise.is_invalid() && WaitForSingleObject(raise, 0) == WAIT_OBJECT_0 {
+                let _ = ResetEvent(raise);
+                let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
+// ---- テストの本体 ----
+
+unsafe extern "system" fn cover_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_PAINT {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(h, &mut ps);
+        let mut r = RECT::default();
+        let _ = GetClientRect(h, &mut r);
+        let br = CreateSolidBrush(COLORREF(COVER_BG));
+        FillRect(dc, &r, br);
+        let _ = DeleteObject(br.into());
+        let _ = EndPaint(h, &ps);
+        return LRESULT(0);
+    }
+    DefWindowProcW(h, m, w, l)
+}
+
+struct Report {
+    rows: Vec<(String, bool, String)>,
+}
+
+impl Report {
+    fn check(&mut self, name: &str, ok: bool, detail: impl Into<String>) -> bool {
+        let detail = detail.into();
+        println!("  {} {:<20} {}", if ok { "✓" } else { "✗" }, name, detail);
+        self.rows.push((name.into(), ok, detail));
+        ok
+    }
+
+    /// 確かめられなかった項目（合否に数えない）。
+    fn skip(&mut self, name: &str, why: &str) {
+        println!("  － {name:<20} 省略: {why}");
+    }
+}
+
+fn pump(ms: u64) {
+    pump_until(ms, || false);
+}
+
+/// メッセージを回しながら `done` を待つ。間に合えば true。
+pub(crate) fn pump_until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_millis(ms);
+    let mut msg = MSG::default();
+    loop {
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if done() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// `pick` が拾う知らせを待つ。
+fn wait_event<T>(ovs: &mut Overlays, ms: u64, mut pick: impl FnMut(&Event) -> Option<T>) -> Option<T> {
+    let mut got = None;
+    pump_until(ms, || {
+        for e in ovs.drain() {
+            if got.is_none() {
+                got = pick(&e);
+            }
+        }
+        got.is_some()
+    });
+    got
+}
+
+fn window_rect(h: HWND) -> Rect {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(h, &mut r);
+    }
+    Rect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
+}
+
+fn fits(ov: HWND, t: HWND) -> bool {
+    geom::frame_bounds(t).is_some_and(|f| window_rect(ov) == f)
+}
+
+fn screen_px(x: i32, y: i32) -> u32 {
+    unsafe {
+        let dc = GetDC(None);
+        let c = GetPixel(dc, x, y);
+        ReleaseDC(None, dc);
+        c.0
+    }
+}
+
+fn channels(c: u32) -> [i32; 3] {
+    [(c & 0xff) as i32, ((c >> 8) & 0xff) as i32, ((c >> 16) & 0xff) as i32]
+}
+
+fn near(a: u32, b: u32) -> bool {
+    channels(a).iter().zip(channels(b)).all(|(x, y)| (x - y).abs() <= 3)
+}
+
+/// 調べる用: 対象より手前にある、見えている窓を上から並べる（題名とクラスだけ）。
+fn print_windows_above(t: HWND, ov: HWND) {
+    unsafe {
+        let mut h = GetTopWindow(None).unwrap_or_default();
+        let mut n = 0;
+        while !h.is_invalid() && h != t && n < 40 {
+            if IsWindowVisible(h).as_bool() {
+                let tag = if h == ov { " ← オーバーレイ" } else { "" };
+                let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                let owner = GetWindow(h, GW_OWNER).unwrap_or_default();
+                let mut r = RECT::default();
+                let _ = GetWindowRect(h, &mut r);
+                println!(
+                    "      上: {}{} topmost={} ex={ex:#x} owner={:?} {} rect=({},{},{},{})",
+                    crate::picker::describe(h),
+                    tag,
+                    ex & WS_EX_TOPMOST.0 != 0,
+                    owner.0,
+                    crate::picker::process_name(h),
+                    r.left,
+                    r.top,
+                    r.right,
+                    r.bottom
+                );
+                n += 1;
+            }
+            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+        }
+        println!("      （ここまでが対象より上。対象 = {}）", crate::picker::describe(t));
+    }
+}
+
+/// オーバーレイが画面の矩形 `r` に描いている割合。オーバーレイの窓そのものを窓の取り込みで撮って、
+/// 透明でない画素を数える（画面がロック中でも、ほかの窓が重なっていても確かめられる）。
+/// 対象の窓とオーバーレイをそれぞれ窓の取り込みで撮って重ね、BMP で保存する（見た目の確認用）。
+pub(crate) fn snapshot(ovs: &Overlays, t: HWND, ov: HWND, path: &std::path::Path) {
+    ovs.set_excluded_from_capture(t, false);
+    pump(220);
+    let (th, ovh) = (t.0 as isize, ov.0 as isize);
+    let shot = std::thread::spawn(move || {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
+        };
+        let mut base = crate::wgc::WindowCapture::new(HWND(th as *mut _)).ok()?;
+        let mut top = crate::wgc::WindowCapture::new(HWND(ovh as *mut _)).ok()?;
+        let b = base.latest()?;
+        let (w, h, origin) = (b.w, b.h, b.origin);
+        let mut px = b.bgra.clone();
+        let o = top.latest()?;
+        let bounds = Rect { x: origin.0, y: origin.1, w: w as i32, h: h as i32 };
+        if let Some(over) = o.crop(bounds) {
+            // オーバーレイは premultiplied: 下 × (1 − a) + 上
+            for (d, s) in px.as_chunks_mut::<4>().0.iter_mut().zip(over.as_chunks::<4>().0) {
+                let a = s[3] as u32;
+                for k in 0..3 {
+                    d[k] = ((d[k] as u32 * (255 - a)) / 255 + s[k] as u32).min(255) as u8;
+                }
+            }
+        }
+        Some((w, h, px))
+    })
+    .join()
+    .ok()
+    .flatten();
+    ovs.set_excluded_from_capture(t, true);
+    if let Some((w, h, px)) = shot {
+        let mut f = Vec::with_capacity(54 + px.len());
+        f.extend_from_slice(b"BM");
+        f.extend_from_slice(&(54 + px.len() as u32).to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&54u32.to_le_bytes());
+        f.extend_from_slice(&40u32.to_le_bytes());
+        f.extend_from_slice(&(w as i32).to_le_bytes());
+        f.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&32u16.to_le_bytes());
+        f.extend_from_slice(&[0u8; 24]);
+        f.extend_from_slice(&px);
+        let _ = std::fs::write(path, f);
+    }
+}
+
+fn overlay_coverage(ovs: &Overlays, t: HWND, ov: HWND, r: Rect) -> f32 {
+    // 取り込みから外したままだと撮れないので、撮る間だけ戻す
+    ovs.set_excluded_from_capture(t, false);
+    pump(220);
+    let ovh = ov.0 as isize;
+    let px = std::thread::spawn(move || {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
+        };
+        let mut cap = crate::wgc::WindowCapture::new(HWND(ovh as *mut _)).ok()?;
+        cap.latest()?.crop(r)
+    })
+    .join()
+    .ok()
+    .flatten();
+    ovs.set_excluded_from_capture(t, true);
+    let Some(px) = px else { return -1.0 };
+    let n = (px.len() / 4).max(1);
+    let drawn =
+        px.as_chunks::<4>().0.iter().filter(|p| p[3] > 16 || p[0] as u32 + p[1] as u32 + p[2] as u32 > 24).count();
+    drawn as f32 / n as f32
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// オーバーレイと読み取りのスレッドを始めて、オーバーレイの準備を待つ。
+fn start_overlay(ovs: &mut Overlays, readers: &mut Readers, t: HWND) -> Result<(HWND, f64), String> {
+    ovs.start(t);
+    if let Some(feeder) = ovs.feeder(t) {
+        readers.start(t, feeder);
+    }
+    wait_event(ovs, 3000, |e| match e {
+        Event::Ready { overlay, ms, .. } => Some(Ok((HWND(*overlay as *mut _), *ms))),
+        Event::Failed { reason, .. } => Some(Err(reason.clone())),
+        _ => None,
+    })
+    .unwrap_or_else(|| Err("3 秒たっても返事がない".into()))
+}
+
+pub fn run() -> i32 {
+    println!("kasane selftest（自前の窓だけを使います。数秒のあいだ試験用の窓が出ます）");
+    let mut rep = Report { rows: Vec::new() };
+    unsafe {
+        let hang = CreateEventW(None, true, false, EV_HANG).expect("CreateEventW");
+        let raise = CreateEventW(None, true, false, EV_RAISE).expect("CreateEventW");
+        let instance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(cover_proc),
+            hInstance: instance.into(),
+            lpszClassName: COVER_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        // テストがどう終わっても（途中で落ちても）試験用の窓のプロセスは片付ける
+        let mut child = KillOnDrop(
+            std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                .arg("selftest-target")
+                .spawn()
+                .expect("failed to start the target process"),
+        );
+        let pid = child.id();
+        let mut t = HWND::default();
+        let found = pump_until(5000, || {
+            t = window_of(pid);
+            !t.is_invalid()
+        });
+        if !rep.check("対象の窓", found, if found { "出た" } else { "5 秒たっても出ない" }) {
+            return finish(rep, child, hang, raise, None);
+        }
+        pump(300);
+        let label = window_rect(FindWindowExW(Some(t), None, w!("Static"), None).unwrap_or_default());
+        let cancel = window_rect(FindWindowExW(Some(t), None, w!("Button"), w!("Cancel")).unwrap_or_default());
+        let baseline = capture::grab(label).unwrap_or_default();
+        // 画面がロック中などで画面の画素が読めないと、全部黒になる（画面の画素で確かめる項目は省略する）
+        let screen_ok = baseline.as_chunks::<4>().0.iter().any(|p| p[0] | p[1] | p[2] != 0);
+        if !screen_ok {
+            println!("  （画面の画素が読めません。ロック中かもしれません。画面で確かめる項目は省略します）");
+        }
+
+        // 翻訳は決まった訳を返す Mock、翻訳メモリはメモリの中だけ（ユーザーのファイルには書かない）
+        let translator = match Translator::start("mock") {
+            Ok(t) => t,
+            Err(why) => {
+                rep.check("翻訳の準備", false, why);
+                return finish(rep, child, hang, raise, None);
+            }
+        };
+        let mut readers = Readers::new(translator, Arc::new(Mutex::new(Tm::in_memory())));
+        let mut ovs = Overlays::new();
+        // ホットキーを押す時にはツールチップ（最前面の小さな窓）が出ていることが多いので、それを再現しておく
+        let f0 = geom::frame_bounds(t).unwrap_or_default();
+        let tooltip = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            COVER_CLASS,
+            w!("kasane selftest tooltip"),
+            WS_POPUP,
+            f0.x + f0.w - 260,
+            f0.y + 60,
+            180,
+            28,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok();
+        if let Some(tip) = tooltip {
+            let _ = ShowWindow(tip, SW_SHOWNOACTIVATE);
+        }
+        pump(100);
+        let above_before = GetWindow(t, GW_HWNDPREV).unwrap_or_default();
+        let started = Instant::now();
+        let (ov, ms) = match start_overlay(&mut ovs, &mut readers, t) {
+            Ok(v) => v,
+            Err(why) => {
+                rep.check("作成", false, why);
+                return finish(rep, child, hang, raise, None);
+            }
+        };
+        rep.check("作成", true, format!("{ms:.0} ms"));
+        pump(200);
+        rep.check("owner", GetWindow(ov, GW_OWNER).unwrap_or_default() == t, "対象の窓が owner");
+        rep.check("位置", fits(ov, t), format!("{:?}", window_rect(ov)));
+
+        // UI Automation で対象の部品の文字が読める（本番と同じく別のスレッドで）
+        let th = t.0 as isize;
+        let scan = std::thread::spawn(move || {
+            let h = HWND(th as *mut _);
+            let uia = Uia::new().map_err(|e| e.to_string())?;
+            uia.scan(h, geom::frame_bounds(h).unwrap_or_default()).map_err(|e| e.to_string())
+        })
+        .join()
+        .unwrap_or_else(|_| Err("読み取りのスレッドが落ちた".into()));
+        match scan {
+            Ok(scan) => {
+                let f = geom::frame_bounds(t).unwrap_or_default();
+                let missing: Vec<&str> = crate::selftest::CONTROL_TEXTS
+                    .iter()
+                    .copied()
+                    .filter(|want| {
+                        !scan.blocks.iter().any(|b| {
+                            let r = b.bounds();
+                            b.text == *want
+                                && r.x >= f.x
+                                && r.y >= f.y
+                                && r.x + r.w <= f.x + f.w
+                                && r.y + r.h <= f.y + f.h
+                        })
+                    })
+                    .collect();
+                rep.check(
+                    "UIA で文字が読める",
+                    missing.is_empty(),
+                    if missing.is_empty() {
+                        format!("{} 個（{:.0} ms）", scan.blocks.len(), scan.ms)
+                    } else {
+                        format!("読めなかった: {missing:?}")
+                    },
+                );
+            }
+            Err(why) => {
+                rep.check("UIA で文字が読める", false, why);
+            }
+        }
+        // もとから上にあった窓が消えていれば（ツールチップなど）比べない
+        let still_there = !above_before.is_invalid() && IsWindow(Some(above_before)).as_bool();
+        // 窓の取り込み（WGC）の絵の位置が画面と合う: 切り出したラベルが、画面から読んだラベルと同じ
+        if screen_ok {
+            let th = t.0 as isize;
+            let wgc_label = std::thread::spawn(move || {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+                let mut cap = crate::wgc::WindowCapture::new(HWND(th as *mut _)).map_err(|e| e.to_string())?;
+                let frame = cap.latest().ok_or("絵が届かない")?;
+                frame.crop(label).ok_or_else(|| format!("ラベルが絵の外 {:?} / {:?}", label, frame.bounds()))
+            })
+            .join()
+            .unwrap_or_else(|_| Err("取り込みのスレッドが落ちた".into()));
+            match wgc_label {
+                Ok(px) => {
+                    let d = capture::diff_ratio(&px, &baseline);
+                    rep.check(
+                        "窓の取り込みの位置",
+                        d < 0.01,
+                        format!("画面から読んだラベルとの違い {:.1}%", d * 100.0),
+                    );
+                }
+                Err(why) => {
+                    rep.check("窓の取り込みの位置", false, why);
+                }
+            }
+        } else {
+            rep.skip("窓の取り込みの位置", "画面の画素が読めない");
+        }
+        let z_ok = geom::is_above(ov, t) && (!still_there || geom::is_above(above_before, ov));
+        if !rep.check("z 順（作成時）", z_ok, "対象のすぐ上（もとから上にあった窓より下）") {
+            print_windows_above(t, ov);
+        }
+        if let Some(tip) = tooltip {
+            let _ = DestroyWindow(tip);
+        }
+
+        // 訳が出る（部品 5 つ: ラベル・ボタン 3 つ・チェックボックス）
+        let shown = wait_event(&mut ovs, 8000, |e| match e {
+            Event::Shown { count, .. } if *count >= CONTROL_TEXTS.len() => Some(*count),
+            _ => None,
+        });
+        rep.check(
+            "訳が出る",
+            shown.is_some(),
+            match shown {
+                Some(n) => format!("{n} 個（選んでから {:.0} ms）", ms_since(started)),
+                None => "8 秒たっても 5 個そろわない".into(),
+            },
+        );
+
+        // 画面の見た目（読むのは自前の窓の中の画素だけ）
+        let d = overlay_coverage(&ovs, t, ov, label);
+        rep.check("訳が重なる", d > 0.05, format!("ラベルの {:.0}% に訳の絵", d * 100.0));
+        let c = geom::client_on_screen(t).unwrap_or_default();
+        let s = geom::scale(t);
+        let empty =
+            Rect { x: c.x + (30.0 * s) as i32, y: c.y + c.h * 2 / 5, w: (40.0 * s) as i32, h: (40.0 * s) as i32 };
+        let d = overlay_coverage(&ovs, t, ov, empty);
+        rep.check("訳の外は透ける", (0.0..0.001).contains(&d), format!("何もない所の {:.1}% に絵", d * 100.0));
+        // GDI で描いた文字（UIA からは読めない）にも、OCR で訳が重なる
+        let gdi = Rect { x: c.x + 24, y: c.y + 24, w: (420.0 * s) as i32, h: (5.0 * 20.0 * s) as i32 };
+        let ocr_started = Instant::now();
+        let mut d = 0.0;
+        while ocr_started.elapsed() < Duration::from_secs(8) {
+            d = overlay_coverage(&ovs, t, ov, gdi);
+            if d > 0.05 {
+                break;
+            }
+            pump(300);
+        }
+        rep.check(
+            "OCR の文字も訳す",
+            d > 0.05,
+            format!("GDI で描いた文字の {:.0}% に訳の絵（{:.0} ms）", d * 100.0, ms_since(ocr_started)),
+        );
+        // 取り込みから外すと、画面の画素には対象そのものが写る（背景はここから読む）
+        if screen_ok {
+            let excluded = capture::grab(label).unwrap_or_default();
+            let d = capture::diff_ratio(&excluded, &baseline);
+            rep.check("取り込みから外れる", d < 0.01, format!("重ねる前との違い {:.1}%", d * 100.0));
+        } else {
+            rep.skip("取り込みから外れる", "画面の画素が読めない");
+        }
+
+        // マウスを乗せると原文が見え、外すと訳に戻る
+        ovs.set_fake_cursor(t, Some((label.x + label.w / 2, label.y + label.h / 2)));
+        pump(250);
+        let on = overlay_coverage(&ovs, t, ov, label);
+        ovs.set_fake_cursor(t, Some((-30000, -30000)));
+        pump(250);
+        let off = overlay_coverage(&ovs, t, ov, label);
+        rep.check(
+            "マウスで原文が見える",
+            (0.0..0.01).contains(&on) && off > 0.05,
+            format!("乗せると訳の絵 {:.1}%、外すと {:.0}%", on * 100.0, off * 100.0),
+        );
+
+        // 枠に入らない訳は、マウスを乗せると吹き出しで見える
+        // （Mock の訳は、右の空いている所まで使っても元の 1 行に入らない長さ。吹き出しはその下に出る）
+        let first = Rect { x: c.x + 24, y: c.y + 24, w: (160.0 * s) as i32, h: (14.0 * s) as i32 };
+        let under = Rect { x: c.x + 30, y: first.y + first.h, w: (200.0 * s) as i32, h: (40.0 * s) as i32 };
+        ovs.set_fake_cursor(t, Some((first.x + 20, first.y + first.h / 2)));
+        pump(300);
+        let with = overlay_coverage(&ovs, t, ov, under);
+        ovs.set_fake_cursor(t, Some((-30000, -30000)));
+        pump(300);
+        let without = overlay_coverage(&ovs, t, ov, under);
+        rep.check(
+            "入らない訳は吹き出しで",
+            with - without > 0.15,
+            format!("乗せると下の {:.0}%、外すと {:.0}% に絵", with * 100.0, without * 100.0),
+        );
+        // 見た目の確認用: KASANE_SNAPSHOT=フォルダ を付けると、対象の窓に訳を重ねた絵を保存する
+        if let Some(dir) = std::env::var_os("KASANE_SNAPSHOT") {
+            let dir = std::path::PathBuf::from(dir);
+            snapshot(&ovs, t, ov, &dir.join("plain.bmp"));
+            ovs.set_fake_cursor(t, Some((first.x + 20, first.y + first.h / 2)));
+            pump(300);
+            snapshot(&ovs, t, ov, &dir.join("note_hover.bmp"));
+            ovs.set_fake_cursor(t, Some((label.x + label.w / 2, label.y + label.h / 2)));
+            pump(300);
+            snapshot(&ovs, t, ov, &dir.join("label_hover.bmp"));
+            ovs.set_fake_cursor(t, Some((-30000, -30000)));
+            pump(300);
+        }
+
+        // やり直し（Ctrl+Alt+R）: 出している訳を全部消して、翻訳メモリから描き直す
+        ovs.drain();
+        let before = ovs.uploads(t);
+        readers.refresh(t.0 as isize);
+        let redrawn = pump_until(5000, || {
+            ovs.drain();
+            ovs.uploads(t) >= before + CONTROL_TEXTS.len() as u64
+        });
+        let d = overlay_coverage(&ovs, t, ov, label);
+        rep.check(
+            "やり直し",
+            redrawn && d > 0.05,
+            format!("貼り直し {} 回、ラベルの {:.0}% に訳の絵", ovs.uploads(t) - before, d * 100.0),
+        );
+
+        // Cancel ボタンの右半分にかぶさる窓
+        let cover = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            COVER_CLASS,
+            w!("kasane selftest cover"),
+            WS_POPUP,
+            cancel.x + cancel.w / 2,
+            cancel.y - 10,
+            cancel.w / 2 + 160,
+            cancel.h + 20,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .expect("cover window");
+        let _ = ShowWindow(cover, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(cover, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        pump(200);
+        rep.check(
+            "かぶさった窓",
+            geom::is_above(cover, ov) && geom::is_above(ov, t),
+            "かぶさった窓 > オーバーレイ > 対象",
+        );
+        if screen_ok {
+            ovs.set_excluded_from_capture(t, false);
+            pump(220);
+            let covered = screen_px(cancel.x + cancel.w * 3 / 4, cancel.y + cancel.h / 2);
+            ovs.set_excluded_from_capture(t, true);
+            rep.check(
+                "かぶさった所は訳も隠れる",
+                near(covered, COVER_BG),
+                format!("{covered:06x}（かぶさった窓の色 {COVER_BG:06x}）"),
+            );
+        } else {
+            rep.skip("かぶさった所は訳も隠れる", "画面の画素が読めない");
+        }
+
+        // 対象が前面に出る（ユーザーがクリックしたときの代わり）
+        let (mut always, mut rose, mut fell) = (0, 0, 0);
+        for _ in 0..5 {
+            let _ = SetWindowPos(cover, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            pump(80);
+            let _ = SetEvent(raise);
+            let (mut raised, mut broken) = (false, false);
+            pump_until(500, || {
+                if !raised && geom::is_above(t, cover) {
+                    raised = true;
+                }
+                if raised && !geom::is_above(ov, t) {
+                    broken = true;
+                }
+                raised && broken
+            });
+            rose += raised as i32;
+            fell += broken as i32;
+            if raised && !broken {
+                always += 1;
+            }
+        }
+        rep.check(
+            "対象が前面へ",
+            always == 5,
+            format!("{always}/5 回、ずっと対象の上（対象が前に出た {rose} 回、下に潜った {fell} 回）"),
+        );
+
+        // 移動と大きさ
+        ovs.drain();
+        let uploads_before = ovs.uploads(t);
+        let f = geom::frame_bounds(t).unwrap_or_default();
+        let start = Instant::now();
+        let _ = SetWindowPos(t, None, f.x + 120, f.y + 60, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let ok = pump_until(1000, || fits(ov, t));
+        rep.check("移動に追従", ok, format!("{:.1} ms", ms_since(start)));
+        let moved = window_rect(FindWindowExW(Some(t), None, w!("Static"), None).unwrap_or_default());
+        let d = overlay_coverage(&ovs, t, ov, moved);
+        rep.check("移動しても訳が付いてくる", d > 0.05, format!("ラベルの {:.0}% に訳の絵", d * 100.0));
+        // 窓の中での位置は変わらないので、描き直さない（読み直しを 2 回ぶん待って、貼った回数が増えないこと）
+        pump(1100);
+        ovs.drain();
+        let after = ovs.uploads(t);
+        rep.check("動かしても描き直さない", after == uploads_before, format!("貼った回数 {uploads_before} → {after}"));
+        let start = Instant::now();
+        let _ = SetWindowPos(t, None, 0, 0, f.w + 160, f.h + 90, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let ok = pump_until(1000, || fits(ov, t));
+        rep.check("大きさに追従", ok, format!("{:.1} ms", ms_since(start)));
+
+        // 最小化と復元
+        let _ = ShowWindowAsync(t, SW_SHOWMINNOACTIVE);
+        let ok = pump_until(1500, || !IsWindowVisible(ov).as_bool());
+        rep.check("最小化で隠れる", ok, "");
+        let _ = ShowWindowAsync(t, SW_SHOWNOACTIVATE);
+        let ok = pump_until(1500, || IsWindowVisible(ov).as_bool() && fits(ov, t));
+        rep.check("元に戻すと出る", ok && geom::is_above(ov, t), "位置も z 順も元どおり");
+
+        // 解除と再開
+        ovs.stop(t);
+        let ended = wait_event(&mut ovs, 2000, |e| match e {
+            Event::Ended { reason, .. } => Some(*reason),
+            _ => None,
+        });
+        readers.stop(t.0 as isize);
+        rep.check("解除", ended.is_some() && !IsWindow(Some(ov)).as_bool(), ended.unwrap_or("返事なし"));
+        let ov = match start_overlay(&mut ovs, &mut readers, t) {
+            Ok((ov, ms)) => {
+                rep.check("再開", geom::is_above(ov, t), format!("{ms:.0} ms"));
+                ov
+            }
+            Err(why) => {
+                rep.check("再開", false, why);
+                return finish(rep, child, hang, raise, Some(cover));
+            }
+        };
+
+        // 対象が固まる
+        let _ = SetEvent(hang);
+        pump(300);
+        let mut worst = 0.0f64;
+        let mut answered = 0;
+        for id in 0..5 {
+            let start = Instant::now();
+            ovs.ping(t, id);
+            if wait_event(&mut ovs, 1000, |e| matches!(e, Event::Pong { id: got, .. } if *got == id).then_some(()))
+                .is_some()
+            {
+                answered += 1;
+                worst = worst.max(ms_since(start));
+            }
+        }
+        rep.check(
+            "対象が固まっても応答",
+            answered == 5 && worst < 100.0,
+            format!("{answered}/5 回、最大 {worst:.1} ms"),
+        );
+        let back = pump_until(HANG_MS + 3000, || {
+            SendMessageTimeoutW(t, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 100, None).0 != 0
+        });
+        rep.check("固まったあとも重なる", back && IsWindowVisible(ov).as_bool() && geom::is_above(ov, t), "");
+
+        // 閉じる
+        let start = Instant::now();
+        let _ = PostMessageW(Some(t), WM_CLOSE, WPARAM(0), LPARAM(0));
+        let ended = wait_event(&mut ovs, 2000, |e| match e {
+            Event::Ended { reason, .. } => Some(*reason),
+            _ => None,
+        });
+        rep.check(
+            "閉じると片付く",
+            ended.is_some() && !IsWindow(Some(ov)).as_bool(),
+            format!("{}（{:.0} ms）", ended.unwrap_or("返事なし"), ms_since(start)),
+        );
+        readers.stop(t.0 as isize);
+        drop(ovs);
+        let exited = pump_until(3000, || matches!(child.try_wait(), Ok(Some(_))));
+        rep.check("対象のプロセスが終わる", exited, "");
+        finish(rep, child, hang, raise, Some(cover))
+    }
+}
+
+/// drop で子プロセスを止める。
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+impl Deref for KillOnDrop {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+/// 自分が起動した試験用のプロセスの窓（前の回の残りを拾わない）。
+fn window_of(pid: u32) -> HWND {
+    unsafe {
+        let mut h = FindWindowExW(None, None, TARGET_CLASS, None).unwrap_or_default();
+        while !h.is_invalid() {
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut owner));
+            if owner == pid {
+                return h;
+            }
+            h = FindWindowExW(None, Some(h), TARGET_CLASS, None).unwrap_or_default();
+        }
+        HWND::default()
+    }
+}
+
+fn finish(rep: Report, child: KillOnDrop, hang: HANDLE, raise: HANDLE, cover: Option<HWND>) -> i32 {
+    unsafe {
+        if let Some(c) = cover {
+            let _ = DestroyWindow(c);
+        }
+        let _ = CloseHandle(hang);
+        let _ = CloseHandle(raise);
+    }
+    drop(child);
+    let passed = rep.rows.iter().filter(|r| r.1).count();
+    println!("結果: {passed}/{} 合格", rep.rows.len());
+    if passed == rep.rows.len() {
+        0
+    } else {
+        1
+    }
+}

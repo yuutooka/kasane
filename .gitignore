@@ -1,0 +1,5 @@
+/target
+/panel/target
+/panel/*.dll
+/panel/.godot/*
+!/panel/.godot/extension_list.cfg

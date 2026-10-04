@@ -1,0 +1,142 @@
+//! 翻訳メモリ。一度訳した文はアプリごとに覚えておき、次からはすぐ出す（UI は同じ文が何度も出る）。
+//!
+//! キーは tl::tmkey（アプリ×ラベルか本文×正規化した原文）。数字だけ違う文（「3 new messages」と
+//! 「12 new messages」）は数字を穴にした型でも覚える。保存先は `%LOCALAPPDATA%\kasane\tm.jsonl`
+//! （1 行 1 件の追記。画面の文字がそのまま残るので、気になる場合は消してよい）。
+//!
+//! 訳ごとにどのエンジンの訳かも覚え、いまのエンジンより質の低いエンジンの訳は使わない
+//! （ローカルで訳した文を、DeepL に切り替えたあとも出し続けないように）。
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+
+use serde_json::{json, Value};
+
+use crate::tl::tmkey;
+
+pub struct Tm {
+    /// キー → (訳, 訳したエンジンの質の段階)
+    map: HashMap<String, (String, u8)>,
+    file: Option<File>,
+}
+
+/// エンジンの質の段階（調査 B の点数の順）。古い行（エンジンの記録が無い）は DeepL と同じに扱う。
+pub fn rank(engine: &str) -> u8 {
+    match engine {
+        "mock" => 0,
+        "local" => 1,
+        "local-quality" => 2,
+        _ => 3,
+    }
+}
+
+impl Tm {
+    /// 保存先から読み込む。開けなければメモリの中だけで使う。
+    pub fn open() -> Self {
+        let mut tm = Self::in_memory();
+        let Some(path) = path() else { return tm };
+        if let Ok(f) = File::open(&path) {
+            for line in BufReader::new(f).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if let (Some(k), Some(ja)) = (v["k"].as_str(), v["ja"].as_str()) {
+                        tm.map.insert(k.to_string(), (ja.to_string(), rank(v["e"].as_str().unwrap_or(""))));
+                    }
+                }
+            }
+        }
+        if let Some(dir) = std::path::Path::new(&path).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        tm.file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        tm
+    }
+
+    pub fn in_memory() -> Self {
+        Self { map: HashMap::new(), file: None }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// 覚えている訳（質の段階が `min` 以上のものだけ）。完全に同じ文が無ければ、数字を穴にした型から作る。
+    pub fn get(&self, app: &str, role: &str, text: &str, min: u8) -> Option<String> {
+        let found = |k: &str| self.map.get(k).filter(|(_, r)| *r >= min).map(|(ja, _)| ja);
+        if let Some(ja) = found(&tmkey::exact_key(app, role, text)) {
+            return Some(ja.clone());
+        }
+        let (template, slots) = tmkey::template(text);
+        if slots.is_empty() {
+            return None;
+        }
+        tmkey::fill(found(&tmkey::exact_key(app, role, &template))?, &slots)
+    }
+
+    /// 覚える（ファイルにも追記する）。
+    pub fn put(&mut self, app: &str, role: &str, text: &str, ja: &str, engine: &str) {
+        let mut rows = vec![(tmkey::exact_key(app, role, text), ja.to_string())];
+        let (template, slots) = tmkey::template(text);
+        if !slots.is_empty() {
+            if let Some(ja_template) = tmkey::template_ja(ja, &slots) {
+                rows.push((tmkey::exact_key(app, role, &template), ja_template));
+            }
+        }
+        let r = rank(engine);
+        for (k, v) in rows {
+            if self.map.get(&k).is_some_and(|(old, old_r)| *old == v && *old_r == r) {
+                continue;
+            }
+            if let Some(f) = self.file.as_mut() {
+                let _ = writeln!(f, "{}", json!({ "k": k, "ja": v, "e": engine }));
+            }
+            self.map.insert(k, (v, r));
+        }
+    }
+
+    /// 全部忘れる（ファイルも空にする）。
+    pub fn clear(&mut self) {
+        self.map.clear();
+        if self.file.is_some() {
+            if let Some(path) = path() {
+                self.file = None;
+                let _ = OpenOptions::new().write(true).truncate(true).open(&path);
+                self.file = OpenOptions::new().create(true).append(true).open(&path).ok();
+            }
+        }
+    }
+}
+
+/// 保存先。環境変数 KASANE_TM があればそのファイル（試すときに本物の翻訳メモリと混ぜない）。
+fn path() -> Option<String> {
+    if let Ok(p) = std::env::var("KASANE_TM") {
+        return Some(p);
+    }
+    std::env::var("LOCALAPPDATA").ok().map(|d| format!("{d}\\kasane\\tm.jsonl"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_and_number_templates() {
+        let mut tm = Tm::in_memory();
+        tm.put("mail.exe", "text", "3 new messages", "新着メッセージ 3 件", "mock");
+        assert_eq!(tm.get("mail.exe", "text", "3 new messages", 0).as_deref(), Some("新着メッセージ 3 件"));
+        assert_eq!(tm.get("mail.exe", "text", "12 new messages", 0).as_deref(), Some("新着メッセージ 12 件"));
+        assert_eq!(tm.get("other.exe", "text", "3 new messages", 0), None);
+    }
+
+    #[test]
+    fn lower_quality_translations_are_skipped() {
+        let mut tm = Tm::in_memory();
+        tm.put("a.exe", "button", "Save", "救え", "local");
+        assert_eq!(tm.get("a.exe", "button", "Save", rank("local")).as_deref(), Some("救え"));
+        assert_eq!(tm.get("a.exe", "button", "Save", rank("deepl")), None);
+        tm.put("a.exe", "button", "Save", "保存", "deepl");
+        assert_eq!(tm.get("a.exe", "button", "Save", rank("local")).as_deref(), Some("保存"));
+        tm.clear();
+        assert_eq!(tm.len(), 0);
+    }
+}

@@ -1,0 +1,3 @@
+[gd_scene format=3 uid="uid://kasane_panel_main"]
+
+[node name="Main" type="KasanePanel"]

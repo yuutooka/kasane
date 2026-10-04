@@ -1,0 +1,217 @@
+[
+ {
+  "in": {
+   "app": {
+    "process": "PhotoFrame.exe",
+    "title": "Export - PhotoFrame",
+    "kind": "desktop"
+   },
+   "blocks": [
+    {
+     "id": 1,
+     "role": "title",
+     "text": "Export",
+     "max": 5
+    },
+    {
+     "id": 2,
+     "role": "text",
+     "text": "12 photos selected",
+     "max": 14
+    },
+    {
+     "id": 3,
+     "role": "header",
+     "text": "Format",
+     "max": 5
+    },
+    {
+     "id": 4,
+     "role": "checkbox",
+     "text": "Remove location data from exported files",
+     "max": 22
+    },
+    {
+     "id": 5,
+     "role": "text",
+     "text": "The export couldn't be finished because the destination folder is read-only. Choose another folder and try again.",
+     "max": 52
+    },
+    {
+     "id": 6,
+     "role": "button",
+     "text": "Export",
+     "ja": "エクスポート",
+     "max": 6
+    },
+    {
+     "id": 7,
+     "role": "button",
+     "text": "Change folder...",
+     "max": 9
+    },
+    {
+     "id": 8,
+     "role": "link",
+     "text": "Learn more about formats",
+     "max": 13
+    }
+   ]
+  },
+  "out": {
+   "t": [
+    {
+     "ids": [
+      1
+     ],
+     "ja": "エクスポート"
+    },
+    {
+     "ids": [
+      2
+     ],
+     "ja": "12 枚の写真を選択中"
+    },
+    {
+     "ids": [
+      3
+     ],
+     "ja": "形式"
+    },
+    {
+     "ids": [
+      4
+     ],
+     "ja": "エクスポートしたファイルから位置情報を削除する",
+     "short": "位置情報を削除する"
+    },
+    {
+     "ids": [
+      5
+     ],
+     "ja": "エクスポート先のフォルダーが読み取り専用のため、エクスポートを完了できませんでした。別のフォルダーを選んで、もう一度お試しください。"
+    },
+    {
+     "ids": [
+      7
+     ],
+     "ja": "フォルダーの変更..."
+    },
+    {
+     "ids": [
+      8
+     ],
+     "ja": "形式の詳細"
+    }
+   ]
+  }
+ },
+ {
+  "in": {
+   "app": {
+    "process": "Saltmarsh.exe",
+    "title": "Saltmarsh",
+    "kind": "game"
+   },
+   "blocks": [
+    {
+     "id": 1,
+     "role": "line",
+     "text": "The Ferryrnan",
+     "xy": [
+      60,
+      520
+     ],
+     "max": 8
+    },
+    {
+     "id": 2,
+     "role": "line",
+     "text": "Ye want passage? Two silver, an' not a",
+     "xy": [
+      60,
+      548
+     ],
+     "max": 26
+    },
+    {
+     "id": 3,
+     "role": "line",
+     "text": "Gold: 4O",
+     "xy": [
+      880,
+      20
+     ],
+     "max": 5
+    },
+    {
+     "id": 4,
+     "role": "line",
+     "text": "copper less. River don't wait for no one.",
+     "xy": [
+      60,
+      572
+     ],
+     "max": 26
+    },
+    {
+     "id": 5,
+     "role": "line",
+     "text": "#$%^ ~~",
+     "xy": [
+      400,
+      300
+     ],
+     "max": 4
+    },
+    {
+     "id": 6,
+     "role": "line",
+     "text": "[Q] Skip",
+     "xy": [
+      880,
+      700
+     ],
+     "max": 5
+    }
+   ]
+  },
+  "out": {
+   "t": [
+    {
+     "ids": [
+      1
+     ],
+     "src": "The Ferryman",
+     "ja": "渡し守"
+    },
+    {
+     "ids": [
+      2,
+      4
+     ],
+     "ja": "渡りてえのか？ 銀貨2枚だ、銅貨1枚もまけねえぞ。川は誰も待っちゃくれねえ。"
+    },
+    {
+     "ids": [
+      3
+     ],
+     "src": "Gold: 40",
+     "ja": "所持金: 40"
+    },
+    {
+     "ids": [
+      5
+     ],
+     "ja": ""
+    },
+    {
+     "ids": [
+      6
+     ],
+     "ja": "[Q] スキップ"
+    }
+   ]
+  }
+ }
+]

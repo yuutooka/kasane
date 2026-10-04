@@ -1,0 +1,249 @@
+//! 窓ごとの画面の取り込み（Windows Graphics Capture）。M1 の BitBlt の代わり。
+//!
+//! 窓そのものの絵を取るので、ほかの窓に隠れていても、開く途中のアニメーションで下の窓が透けていても、
+//! 窓の本当の中身が取れる。オーバーレイは写らない（owned の窓を含めない設定。さらに WDA でも外してある）。
+//! 黄色い枠は出さない（非パッケージの exe でも RequestAccessAsync(Borderless) が通る: 2026-10-03 実測）。
+//!
+//! フレームは窓の中身が変わったときにだけ届き、プールには 2 枚までたまる。使うたびに全部取り出して
+//! 一番新しいものを使う（たまったままだと古い絵になる）。
+
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+use windows::core::{factory, Interface, Result};
+use windows::Foundation::TimeSpan;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureItem,
+    GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+use crate::geom::{self, Rect};
+
+/// 取り込んだ 1 枚（BGRA、上から下）。`origin` はこの絵の左上が画面のどこか（物理 px）。
+pub struct Frame {
+    pub w: u32,
+    pub h: u32,
+    pub bgra: Vec<u8>,
+    pub origin: (i32, i32),
+}
+
+impl Frame {
+    /// 画面の矩形 `r` を切り出す。絵からはみ出す部分があれば None。
+    pub fn crop(&self, r: Rect) -> Option<Vec<u8>> {
+        let (x0, y0) = (r.x - self.origin.0, r.y - self.origin.1);
+        if r.w <= 0 || r.h <= 0 || x0 < 0 || y0 < 0 || x0 + r.w > self.w as i32 || y0 + r.h > self.h as i32 {
+            return None;
+        }
+        let row = (r.w * 4) as usize;
+        let mut out = Vec::with_capacity(row * r.h as usize);
+        for y in 0..r.h {
+            let start = (((y0 + y) as u32 * self.w + x0 as u32) * 4) as usize;
+            out.extend_from_slice(&self.bgra[start..start + row]);
+        }
+        Some(out)
+    }
+
+    /// 絵が覆っている画面の矩形。
+    pub fn bounds(&self) -> Rect {
+        Rect { x: self.origin.0, y: self.origin.1, w: self.w as i32, h: self.h as i32 }
+    }
+}
+
+pub struct WindowCapture {
+    hwnd: HWND,
+    d3d: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    device: IDirect3DDevice,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    pool_size: SizeInt32,
+    staging: Option<(u32, u32, ID3D11Texture2D)>,
+    last: Option<Frame>,
+}
+
+static BORDERLESS: Once = Once::new();
+
+impl WindowCapture {
+    /// 窓 `hwnd` の取り込みを始める。COM（MTA）を初期化したスレッドで呼ぶ。
+    pub fn new(hwnd: HWND) -> Result<Self> {
+        BORDERLESS.call_once(|| {
+            // 黄色い枠を出さない許可（プロセスで 1 回）。断られても取り込み自体はできる
+            if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+                let _ = op.get();
+            }
+        });
+        unsafe {
+            let mut d3d = None;
+            let mut ctx = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                Some(&mut ctx),
+            )?;
+            let (d3d, ctx): (ID3D11Device, ID3D11DeviceContext) =
+                (d3d.expect("D3D11 device"), ctx.expect("D3D11 context"));
+            let dxgi: IDXGIDevice = d3d.cast()?;
+            let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+            let item: GraphicsCaptureItem =
+                factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(hwnd)?;
+            let pool_size = item.Size()?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                pool_size,
+            )?;
+            let session = pool.CreateCaptureSession(&item)?;
+            let _ = session.SetIsBorderRequired(false);
+            let _ = session.SetIsCursorCaptureEnabled(false);
+            let _ = session.SetIncludeSecondaryWindows(false);
+            // 60 fps も要らない。届く間隔の下限 50 ms（100 ns 単位）
+            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 500_000 });
+            session.StartCapture()?;
+            Ok(Self { hwnd, d3d, ctx, device, pool, session, pool_size, staging: None, last: None })
+        }
+    }
+
+    /// 最後に読み戻した絵（新しいフレームは取りに行かない）。
+    pub fn last(&self) -> Option<&Frame> {
+        self.last.as_ref()
+    }
+
+    /// 一番新しい絵（届いていなければ前の絵）。最初の 1 枚は少し待つ。
+    pub fn latest(&mut self) -> Option<&Frame> {
+        let first = self.last.is_none();
+        let deadline = Instant::now() + Duration::from_millis(if first { 500 } else { 0 });
+        loop {
+            match self.drain() {
+                Ok(true) => break,
+                Ok(false) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("窓の取り込みに失敗しました: {e}");
+                    break;
+                }
+            }
+        }
+        self.last.as_ref()
+    }
+
+    /// 新しい絵が届いていれば読み戻して true（待たない）。
+    pub fn poll(&mut self) -> bool {
+        self.drain().unwrap_or(false)
+    }
+
+    /// プールにたまったフレームを全部取り出し、一番新しいものを読み戻す。新しい絵があれば true。
+    fn drain(&mut self) -> Result<bool> {
+        let mut newest = None;
+        let mut taken = 0;
+        while let Ok(f) = self.pool.TryGetNextFrame() {
+            newest = Some(f);
+            taken += 1;
+        }
+        if taken >= 2 {
+            // プールがいっぱいだった（その間の変化を取りこぼしている）: 次の 1 枚を少しだけ待つ
+            std::thread::sleep(Duration::from_millis(40));
+            while let Ok(f) = self.pool.TryGetNextFrame() {
+                newest = Some(f);
+            }
+        }
+        let Some(frame) = newest else { return Ok(false) };
+        let content = frame.ContentSize()?;
+        if content.Width != self.pool_size.Width || content.Height != self.pool_size.Height {
+            // 窓の大きさが変わった: プールを作り直す（この 1 枚は使える範囲だけ使う）
+            self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)?;
+            self.pool_size = content;
+        }
+        unsafe {
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            let tex: ID3D11Texture2D = access.GetInterface()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+            let w = (content.Width as u32).min(desc.Width);
+            let h = (content.Height as u32).min(desc.Height);
+            let staging = self.staging_for(&desc)?;
+            self.ctx.CopyResource(&staging, &tex);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let row = (w * 4) as usize;
+            let mut bgra = vec![0u8; row * h as usize];
+            for y in 0..h as usize {
+                let src = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), row);
+                bgra[y * row..(y + 1) * row].copy_from_slice(src);
+            }
+            self.ctx.Unmap(&staging, 0);
+            let origin = self.origin_for(w, h);
+            self.last = Some(Frame { w, h, bgra, origin });
+        }
+        Ok(true)
+    }
+
+    fn staging_for(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+        if let Some((w, h, t)) = &self.staging {
+            if (*w, *h) == (desc.Width, desc.Height) {
+                return Ok(t.clone());
+            }
+        }
+        let mut d = *desc;
+        d.Usage = D3D11_USAGE_STAGING;
+        d.BindFlags = 0;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        d.MiscFlags = 0;
+        let mut t = None;
+        unsafe { self.d3d.CreateTexture2D(&d, None, Some(&mut t))? };
+        let t = t.expect("CreateTexture2D returned no texture");
+        self.staging = Some((desc.Width, desc.Height, t.clone()));
+        Ok(t)
+    }
+
+    /// 絵の左上が画面のどこか。絵の大きさが DWM の枠（影を除いた外形）と同じならその左上、
+    /// GetWindowRect と同じならその左上（どちらに合わせて取り込まれるかは窓の種類による）。
+    fn origin_for(&self, w: u32, h: u32) -> (i32, i32) {
+        let size = (w as i32, h as i32);
+        if let Some(f) = geom::frame_bounds(self.hwnd) {
+            if (f.w, f.h) == size {
+                return (f.x, f.y);
+            }
+        }
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut r);
+        }
+        if (r.right - r.left, r.bottom - r.top) == size {
+            return (r.left, r.top);
+        }
+        // どちらとも違う（大きさが変わる途中など）: 枠の中央に合わせる
+        let f = geom::frame_bounds(self.hwnd).unwrap_or_default();
+        if std::env::var_os("KASANE_DEBUG").is_some() {
+            eprintln!("  （取り込みの大きさ {size:?} が枠 {f:?} とも GetWindowRect {r:?} とも違う）");
+        }
+        (f.x + (f.w - size.0) / 2, f.y + (f.h - size.1) / 2)
+    }
+}
+
+impl Drop for WindowCapture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
