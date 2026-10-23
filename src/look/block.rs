@@ -22,6 +22,8 @@ pub struct Block<'a> {
     pub ja_cleartype: bool,    // Japanese runs: false by default (user preferred grey AA for kanji/kana)
     pub outline: Option<(D2D1_COLOR_F, f32)>,
     pub runs: &'a [(DWRITE_TEXT_RANGE, D2D1_COLOR_F, bool)], // colour runs (links): range, colour, underline
+    /// kasane: this rectangle (x0, y0, x1, y1) is fully opaque too (translations that spill below their box)
+    pub solid: Option<(usize, usize, usize, usize)>,
 }
 
 /// Premultiplied BGRA patch: erased pixels with the alpha described above.
@@ -58,6 +60,13 @@ pub fn patch_pixels(b: &Block) -> Result<Vec<u8>> {
                 for x in x0..x1 {
                     a[y * w + x] = 1;
                 }
+            }
+        }
+    }
+    if let Some((x0, y0, x1, y1)) = b.solid {
+        for y in y0..y1.min(h) {
+            for x in x0..x1.min(w) {
+                a[y * w + x] = 1;
             }
         }
     }

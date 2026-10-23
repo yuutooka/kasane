@@ -123,7 +123,15 @@ pub fn group(lines: &[Line]) -> Vec<Vec<Line>> {
             let prev = last.text.trim_end();
             let ends = prev.ends_with(['.', '!', '?', ':']) && !prev.ends_with("...");
             let cont = l.text.chars().next().is_some_and(|c| c.is_lowercase()) || prev.ends_with(['-', ',']);
-            if dx <= 0.6 * lh && dy > 0.0 && dy <= 1.45 * lh + 4.0 && (!ends || cont) && (h - lh).abs() <= 0.35 * lh {
+            // 1〜2 語の行（名前・見出し・ラベル）のあとに大文字で始まる行が来たら別の文（チャットの名前と本文）
+            let label = prev.split_whitespace().count() <= 2 && !cont;
+            if dx <= 0.6 * lh
+                && !label
+                && dy > 0.0
+                && dy <= 1.45 * lh + 4.0
+                && (!ends || cont)
+                && (h - lh).abs() <= 0.35 * lh
+            {
                 g.push(l.clone());
                 placed = true;
                 break;
@@ -229,6 +237,8 @@ mod tests {
             line("destination folder is read-only.", 20, 122),
             line("Gold: 40", 600, 100),
             line("Choose another folder.", 20, 150),
+            line("Toby", 20, 200),
+            line("I still need two more potions before we go.", 20, 222),
             line("Whisper-", 20, 300),
             line("ing Woods", 20, 322),
         ];
@@ -243,5 +253,6 @@ mod tests {
             "a new sentence after a full stop starts a new unit"
         );
         assert!(texts.contains(&"Whispering Woods".to_string()));
+        assert!(texts.contains(&"Toby".to_string()), "a name line stays apart from the message: {texts:?}");
     }
 }

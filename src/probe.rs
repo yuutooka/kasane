@@ -74,8 +74,28 @@ pub fn run(args: &[String]) -> i32 {
     wheels.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut wheels = wheels.into_iter().peekable();
     let mut ended = false;
+    // 表示の設定（settings.json）も本体と同じように当てはめる（大きさ・見せ方を変えて確かめる用）
+    crate::panel::set_options(crate::panel::load_options());
+    let mut settings_seen = crate::panel::settings_mtime();
     while started.elapsed() < Duration::from_secs_f64(secs) && !ended {
         selftest::pump_until(50, || false);
+        let mtime = crate::panel::settings_mtime();
+        if mtime != settings_seen {
+            settings_seen = mtime;
+            let (new, old) = (crate::panel::load_options(), crate::panel::options());
+            if new != old {
+                crate::panel::set_options(new.clone());
+                if new.scale != old.scale || new.fit != old.fit {
+                    readers.restyle_all();
+                }
+                println!(
+                    "{:6.2}s 設定: 大きさ {:.2}、見せ方 {}",
+                    started.elapsed().as_secs_f64(),
+                    new.scale,
+                    new.mode.name()
+                );
+            }
+        }
         let now = started.elapsed().as_secs_f64();
         for e in ovs.drain() {
             match e {

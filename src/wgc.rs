@@ -6,6 +6,9 @@
 //!
 //! フレームは窓の中身が変わったときにだけ届き、プールには 2 枚までたまる。使うたびに全部取り出して
 //! 一番新しいものを使う（たまったままだと古い絵になる）。
+//!
+//! 変わった所（DirtyRegions、Windows 11 24H2 から）も受け取る。取り出したフレーム全部の分を合わせて、
+//! 使う 1 枚に付ける（間のフレームを読み戻さずに捨てても、そこで変わった所を取りこぼさない）。
 
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -13,8 +16,8 @@ use std::time::{Duration, Instant};
 use windows::core::{factory, Interface, Result};
 use windows::Foundation::TimeSpan;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureItem,
-    GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+    GraphicsCaptureDirtyRegionMode, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -39,6 +42,13 @@ pub struct Frame {
     pub h: u32,
     pub bgra: Vec<u8>,
     pub origin: (i32, i32),
+    /// この取り込みで読み戻した何枚目か（1 から。判定の記録・観測の時刻に使う）
+    pub id: u64,
+    /// 撮った時刻（WGC の SystemRelativeTime、100 ns 単位）
+    #[allow(dead_code)] // 違う時刻の観測をそろえる（architecture-next §2.2）ときに使う
+    pub time: i64,
+    /// 前に読み戻した 1 枚から変わった所（画面の座標）。分からなければ None（全部変わったかもしれない）
+    pub dirty: Option<Vec<Rect>>,
 }
 
 impl Frame {
@@ -73,6 +83,10 @@ pub struct WindowCapture {
     pool_size: SizeInt32,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     last: Option<Frame>,
+    /// 前に読み戻してから取り出したフレームの、変わった所（絵の座標）。None = 分からない所があった
+    dirty: Option<Vec<Rect>>,
+    /// 読み戻した枚数
+    count: u64,
 }
 
 static BORDERLESS: Once = Once::new();
@@ -119,8 +133,22 @@ impl WindowCapture {
             let _ = session.SetIncludeSecondaryWindows(false);
             // 60 fps も要らない。届く間隔の下限 50 ms（100 ns 単位）
             let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 500_000 });
+            // 変わった所を知らせてもらう（絵はいつも全体が届く）
+            let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
             session.StartCapture()?;
-            Ok(Self { hwnd, d3d, ctx, device, pool, session, pool_size, staging: None, last: None })
+            Ok(Self {
+                hwnd,
+                d3d,
+                ctx,
+                device,
+                pool,
+                session,
+                pool_size,
+                staging: None,
+                last: None,
+                dirty: None,
+                count: 0,
+            })
         }
     }
 
@@ -157,6 +185,7 @@ impl WindowCapture {
         let mut newest = None;
         let mut taken = 0;
         while let Ok(f) = self.pool.TryGetNextFrame() {
+            self.add_dirty(&f);
             newest = Some(f);
             taken += 1;
         }
@@ -164,15 +193,20 @@ impl WindowCapture {
             // プールがいっぱいだった（その間の変化を取りこぼしている）: 次の 1 枚を少しだけ待つ
             std::thread::sleep(Duration::from_millis(40));
             while let Ok(f) = self.pool.TryGetNextFrame() {
+                self.add_dirty(&f);
                 newest = Some(f);
             }
+            // 取りこぼした間に、どこが変わったかは分からない
+            self.dirty = None;
         }
         let Some(frame) = newest else { return Ok(false) };
+        let time = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
         let content = frame.ContentSize()?;
         if content.Width != self.pool_size.Width || content.Height != self.pool_size.Height {
             // 窓の大きさが変わった: プールを作り直す（この 1 枚は使える範囲だけ使う）
             self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)?;
             self.pool_size = content;
+            self.dirty = None;
         }
         unsafe {
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
@@ -193,9 +227,30 @@ impl WindowCapture {
             }
             self.ctx.Unmap(&staging, 0);
             let origin = self.origin_for(w, h);
-            self.last = Some(Frame { w, h, bgra, origin });
+            self.count += 1;
+            // 最初の 1 枚は全部が新しい。変わった所は画面の座標にして渡し、次の分を集め直す
+            let dirty = if self.last.is_none() { None } else { self.dirty.take() }
+                .map(|v| v.into_iter().map(|r| Rect { x: r.x + origin.0, y: r.y + origin.1, ..r }).collect());
+            self.dirty = Some(Vec::new());
+            self.last = Some(Frame { w, h, bgra, origin, id: self.count, time, dirty });
         }
         Ok(true)
+    }
+
+    /// 取り出したフレームの変わった所を足す。教えてもらえなければ「分からない」にする。
+    fn add_dirty(&mut self, f: &Direct3D11CaptureFrame) {
+        let Some(acc) = self.dirty.as_mut() else { return };
+        match f.DirtyRegions().and_then(|v| v.into_iter().map(Ok).collect::<Result<Vec<_>>>()) {
+            Ok(rs) => {
+                acc.extend(rs.into_iter().map(|r| Rect { x: r.X, y: r.Y, w: r.Width, h: r.Height }));
+                // 細かい矩形が増えすぎたら、外接矩形 1 つにまとめる
+                if acc.len() > 64 {
+                    let u = acc.iter().skip(1).fold(acc[0], |u, r| geom::union(u, *r));
+                    *acc = vec![u];
+                }
+            }
+            Err(_) => self.dirty = None,
+        }
     }
 
     fn staging_for(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {

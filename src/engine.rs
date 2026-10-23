@@ -71,8 +71,9 @@ impl Request {
 
 pub trait Engine: Send {
     fn name(&self) -> &'static str;
-    /// 訳す。訳が 1 つ届くたびに `on(ids, ja)` を呼ぶ（ids は束ねられたブロックの番号）。
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str)) -> Result<(), String>;
+    /// 訳す。訳が 1 つ届くたびに `on(ids, ja, draft)` を呼ぶ（ids は束ねられたブロックの番号）。
+    /// `draft` は下訳（速いエンジンの仮の訳。あとで同じ番号の確定の訳が届いて差し替わる）。
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String>;
 }
 
 /// 名前からエンジンを作る（claude / deepl / local / local-quality / local-tiny / mock）。
@@ -111,14 +112,14 @@ impl Engine for Mock {
         "mock"
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str)) -> Result<(), String> {
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
         for b in req.blocks.iter().filter(|b| !b.ctx) {
             let ja = MOCK_DICTIONARY
                 .iter()
                 .find(|(en, _)| *en == b.text)
                 .map(|(_, ja)| ja.to_string())
                 .unwrap_or_else(|| format!("〔訳〕{}", b.text));
-            on(&[b.id], &ja);
+            on(&[b.id], &ja, false);
         }
         Ok(())
     }
@@ -156,7 +157,7 @@ impl Engine for DeepL {
         "deepl"
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str)) -> Result<(), String> {
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
         let todo: Vec<&ReqBlock> = req.blocks.iter().filter(|b| !b.ctx).collect();
         if todo.is_empty() {
             return Ok(());
@@ -199,7 +200,7 @@ impl Engine for DeepL {
         let list = v["translations"].as_array().ok_or("DeepL の応答に translations がありません")?;
         for (b, t) in todo.iter().zip(list) {
             if let Some(ja) = t["text"].as_str() {
-                on(&[b.id], ja);
+                on(&[b.id], ja, false);
             }
         }
         Ok(())
@@ -256,8 +257,7 @@ impl Claude {
 
     fn spawn(&self) -> Result<Running, String> {
         // CLAUDE.md やプロジェクトの設定を拾わない空のフォルダで動かす
-        let dir =
-            std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\kasane\\claude_cwd")).unwrap_or_else(|_| ".".into());
+        let dir = crate::panel::dir().join("claude_cwd").display().to_string();
         let _ = std::fs::create_dir_all(&dir);
         let mut child = Command::new(Self::exe())
             .args(["-p", "--model", &self.model, "--system-prompt", &Self::system_text()])
@@ -288,7 +288,7 @@ impl Claude {
         Ok(Running { child, stdin, lines, screens: 0 })
     }
 
-    fn send_screen(run: &mut Running, req: &Request, on: &mut dyn FnMut(&[u32], &str)) -> Result<(), String> {
+    fn send_screen(run: &mut Running, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
         let msg = json!({ "type": "user", "message": { "role": "user", "content": req.screen_json() } });
         writeln!(run.stdin, "{msg}")
             .and_then(|_| run.stdin.flush())
@@ -308,7 +308,7 @@ impl Claude {
                     if d["type"] == "content_block_delta" && d["delta"]["type"] == "text_delta" {
                         if let Some(t) = d["delta"]["text"].as_str() {
                             for e in scanner.feed(t) {
-                                on(&e.ids, &e.ja);
+                                on(&e.ids, &e.ja, false);
                             }
                         }
                     }
@@ -331,7 +331,7 @@ impl Engine for Claude {
         "claude"
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str)) -> Result<(), String> {
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
         if self.proc.as_ref().is_none_or(|p| p.screens >= CLAUDE_SCREENS_PER_PROCESS) {
             if let Some(mut old) = self.proc.take() {
                 let _ = old.child.kill();

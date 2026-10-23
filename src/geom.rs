@@ -20,6 +20,34 @@ impl Rect {
     }
 }
 
+/// `a` と `b` の重なり（重ならなければ幅か高さが 0）。
+pub fn clip(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    Rect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
+}
+
+/// `a` と `b` を両方含む最小の矩形。
+pub fn union(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w).max(b.x + b.w);
+    let y1 = (a.y + a.h).max(b.y + b.h);
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// 四方に `d` px 広げる（負なら縮める）。
+pub fn expand(r: Rect, d: i32) -> Rect {
+    Rect { x: r.x - d, y: r.y - d, w: r.w + 2 * d, h: r.h + 2 * d }
+}
+
+/// 画面の座標の `r` を、窓の枠 `frame` からの相対にする。
+pub fn relative(r: Rect, frame: Rect) -> Rect {
+    Rect { x: r.x - frame.x, y: r.y - frame.y, w: r.w, h: r.h }
+}
+
 /// 窓の見えている枠（影を除いた外形）。DWM が答えないときは GetWindowRect。
 pub fn frame_bounds(h: HWND) -> Option<Rect> {
     let mut r = RECT::default();

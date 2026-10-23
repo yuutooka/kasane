@@ -1,0 +1,362 @@
+//! 地図（M3・M5）: 読み取りの結果のうち、フレームをまたいで残す物の入れ物。
+//!
+//! - 入れ物（Container）: 窓そのもの（Root）と、見えている範囲ごとの入れ物（View: UIA の文書・ブラウザの表示域、
+//!   OCR で読んだ窓の中身）。オーバーレイでは入れ物ごとに親の visual を作り、見えている範囲で切る
+//! - 欠片（Piece）: この回に読んだブロック。番号は位置に依らない（動いても同じ番号）
+//! - 訳す単位（Unit）: いまは欠片 1 つ = 単位 1 つ。諦めた・やり直しの回数・翻訳待ち・記録の済み
+//! - 置いた物（Placement）: オーバーレイに出している訳（描く単位）
+//!
+//! 書くのは読み取りのスレッドだけ（鍵は要らない）。設計: docs/architecture-next.md §3・§4・§7 の M3。
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use crate::geom::{clip, relative, Rect};
+use crate::paint::em_px;
+use crate::uia::UiaBlock;
+
+/// 欠片の番号。フレームをまたいで同じ物に同じ番号を付ける（今までの key_of は位置と文から作ったので、
+/// 動くと変わり、諦めた・やり直しの回数・翻訳待ちがそのたびに消えていた）。
+pub type PieceId = u64;
+
+/// 入れ物の番号（0 = 窓そのもの）。
+pub type ContainerId = u32;
+pub const ROOT: ContainerId = 0;
+
+/// 入れ物の種類。一覧（行の並び）・フロート（メニューなど）は後で足す。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// 窓そのもの（見えている範囲を持たないブロック）
+    Root,
+    /// 見えている範囲（UIA の文書・ブラウザの表示域、OCR で読んだ窓の中身）。中身がこの中でスクロールする
+    View,
+}
+
+pub struct Container {
+    pub id: ContainerId,
+    pub kind: Kind,
+    /// 見えている外枠（窓の枠からの相対）
+    pub clip: Rect,
+    /// 中身の座標 → 窓の座標のずれ（入れ物ごとずらした量の積み上げ。architecture-next §2.1）
+    #[allow(dead_code)] // 中身の座標で欠片を覚える（M6 の単位作り）ときに使う
+    pub offset: (i32, i32),
+}
+
+/// 入れ物の増減（オーバーレイに伝える）。外枠は窓の枠からの相対。
+#[derive(Debug, PartialEq)]
+pub enum ContainerChange {
+    Add(ContainerId, Rect),
+    Clip(ContainerId, Rect),
+    Remove(ContainerId),
+}
+
+/// 地図に残る、追い続ける物（この回に読んだブロック 1 つ）。
+pub struct Piece {
+    pub id: PieceId,
+    pub container: ContainerId,
+    /// 読んだブロック（画面の座標）
+    pub block: UiaBlock,
+    /// 文字の箱（窓の枠からの相対）
+    pub rel: Rect,
+    /// 何回続けて読めているか（学習の組の persist。1 = この回はじめて）
+    pub age: u32,
+}
+
+/// 訳す単位の状態（いまは欠片 1 つ = 単位 1 つ。番号は欠片と同じ）。
+#[derive(Default)]
+pub struct Unit {
+    /// 描けなかった（小さすぎる・「英語のまま」を選んでいて入らない）。消えるまで頼み直さない
+    pub gave_up: bool,
+    /// 文字の箱が取れなかった回数（取り込みが描き直しと重なることがあるので、何回かやり直す）
+    pub retries: u8,
+    /// 翻訳を待っている（待ちの線を出すため）
+    pub waiting: Option<Waiting>,
+    /// 判定の記録に「新しく読んだ」と残した（見えている間は同じ記録を繰り返さない）
+    pub traced: bool,
+    /// 最後に記録した「描かなかった理由」（読み直しのたびに同じ理由を繰り返し残さない）
+    pub last_miss: Option<&'static str>,
+}
+
+/// 翻訳を待っている単位。
+pub struct Waiting {
+    pub since: Instant,
+    /// 出している待ちの線（オーバーレイの番号）
+    pub bar: Option<u64>,
+}
+
+/// オーバーレイに出している訳 1 つ（描く単位）。
+pub struct Placement {
+    /// オーバーレイでの番号
+    pub id: u64,
+    /// 描いた欠片（読み直して同じ物と分かったら、その欠片の番号に付け替える）
+    pub piece: PieceId,
+    /// 置いた入れ物（オーバーレイでは、その入れ物の visual の子。見えている範囲で切れる）
+    pub container: ContainerId,
+    pub role: &'static str,
+    pub text: String,
+    /// 元の文字の箱（窓の枠からの相対位置）
+    pub rel: Rect,
+    pub misses: u8,
+    /// 描き直すときの材料
+    pub block: UiaBlock,
+    pub ja: String,
+    /// 取り込んだ範囲（窓の枠からの相対位置）と、そのときの画素
+    pub region: Rect,
+    pub sample: Vec<u8>,
+    /// この時刻まで、背景が変わっていないか確かめる
+    pub verify_until: Option<Instant>,
+    /// 吹き出しで見せているもの（背景の確かめ直しはしない）
+    pub note: bool,
+    /// 下の画素が変わったので隠している（読み直して確かめたら戻すか描き直す）
+    pub paused: bool,
+    /// 動きの段が隠した時刻。少しの間は、次の絵でも動いた先を探し直す（描き直しの途中の絵が届いて、動いた文が
+    /// 見えなかっただけのことがある）
+    pub paused_at: Option<Instant>,
+    /// 最後に読み直したとき、この文が読めた（同じ場所・同じ文）
+    pub seen: bool,
+}
+
+pub struct Map {
+    /// 入れ物（先頭が窓そのもの）
+    pub containers: Vec<Container>,
+    /// この回に読めた欠片
+    pub pieces: Vec<Piece>,
+    /// 読めていて、まだ出していない欠片（訳が届いたら描く）
+    pub fresh: Vec<(PieceId, UiaBlock)>,
+    /// 欠片ごとの訳す単位の状態
+    pub units: HashMap<PieceId, Unit>,
+    /// オーバーレイに出している訳
+    pub placements: Vec<Placement>,
+    /// OCR で読んだブロック（窓の枠からの相対位置で覚える。窓が動いても読み直さない）
+    pub ocr: Vec<UiaBlock>,
+    next: PieceId,
+    next_container: ContainerId,
+}
+
+impl Map {
+    pub fn new() -> Self {
+        Map {
+            containers: vec![Container { id: ROOT, kind: Kind::Root, clip: Rect::default(), offset: (0, 0) }],
+            pieces: Vec::new(),
+            fresh: Vec::new(),
+            units: HashMap::new(),
+            placements: Vec::new(),
+            ocr: Vec::new(),
+            next: 0,
+            next_container: ROOT,
+        }
+    }
+
+    pub fn read(&mut self, blocks: Vec<UiaBlock>, frame: Rect, scale: f32) -> (Vec<u64>, Vec<ContainerChange>) {
+        self.containers[0].clip = Rect { x: 0, y: 0, w: frame.w, h: frame.h };
+        let mut changes = Vec::new();
+        let boxes: Vec<ContainerId> =
+            blocks.iter().map(|b| self.container_for(b.clip.map(|c| relative(c, frame)), &mut changes)).collect();
+        let prev = std::mem::take(&mut self.pieces);
+        let rels: Vec<Rect> = blocks.iter().map(|b| relative(b.bounds(), frame)).collect();
+        let tols: Vec<i32> = blocks.iter().map(|b| ((0.25 * em_px(b, scale)) as i32).max(3)).collect();
+        let same = |p: &Piece, b: &UiaBlock| p.block.role == b.role && p.block.text == b.text;
+        let mut taken = vec![false; prev.len()];
+        let mut found: Vec<Option<usize>> = vec![None; blocks.len()];
+        // ほぼ同じ場所を先に全部つなぐ（動いた物が、その場に残った別の同じ文の番号を取らないように）
+        for (i, b) in blocks.iter().enumerate() {
+            if let Some(j) =
+                (0..prev.len()).find(|&j| !taken[j] && same(&prev[j], b) && near(prev[j].rel, rels[i], tols[i]))
+            {
+                taken[j] = true;
+                found[i] = Some(j);
+            }
+        }
+        for (i, b) in blocks.iter().enumerate() {
+            if found[i].is_some() {
+                continue;
+            }
+            let dist = |r: Rect| (r.x - rels[i].x).abs() + (r.y - rels[i].y).abs();
+            if let Some(j) = (0..prev.len())
+                .filter(|&j| !taken[j] && same(&prev[j], b) && same_size(prev[j].rel, rels[i], tols[i]))
+                .min_by_key(|&j| dist(prev[j].rel))
+            {
+                taken[j] = true;
+                found[i] = Some(j);
+            }
+        }
+        let mut bars = Vec::new();
+        let mut pieces = Vec::with_capacity(blocks.len());
+        for (((block, rel), j), container) in blocks.into_iter().zip(rels).zip(found).zip(boxes) {
+            let age = j.map_or(1, |j| prev[j].age + 1);
+            let id = match j {
+                Some(j) => {
+                    if prev[j].rel != rel {
+                        if let Some(bar) = self.units.get_mut(&prev[j].id).and_then(|u| u.waiting.as_mut()?.bar.take())
+                        {
+                            bars.push(bar);
+                        }
+                    }
+                    prev[j].id
+                }
+                None => {
+                    self.next += 1;
+                    self.next
+                }
+            };
+            pieces.push(Piece { id, container, block, rel, age });
+        }
+        let alive: HashSet<PieceId> = pieces.iter().map(|p| p.id).collect();
+        self.units.retain(|id, u| {
+            if !alive.contains(id) {
+                bars.extend(u.waiting.as_ref().and_then(|w| w.bar));
+            }
+            alive.contains(id)
+        });
+        self.pieces = pieces;
+        // 欠片も置いた訳も無くなった入れ物を片付ける（OCR の位置が古くて読み直しを待っている間も、訳があれば残す）
+        let used: HashSet<ContainerId> =
+            self.pieces.iter().map(|p| p.container).chain(self.placements.iter().map(|p| p.container)).collect();
+        self.containers.retain(|c| {
+            let keep = c.id == ROOT || used.contains(&c.id);
+            if !keep {
+                changes.push(ContainerChange::Remove(c.id));
+            }
+            keep
+        });
+        (bars, changes)
+    }
+
+    /// 見えている範囲 `clip_rel`（窓の枠からの相対）の入れ物。同じ範囲（大きさが変わったものは、重なりの多いもの）が
+    /// あればそれ、無ければ作る。範囲が無ければ窓そのもの。
+    fn container_for(&mut self, clip_rel: Option<Rect>, changes: &mut Vec<ContainerChange>) -> ContainerId {
+        let Some(c) = clip_rel.filter(|c| c.w > 0 && c.h > 0) else { return ROOT };
+        let overlap = |a: Rect, b: Rect| {
+            let i = clip(a, b);
+            (i.w * i.h) as f32 / ((a.w * a.h).min(b.w * b.h).max(1)) as f32
+        };
+        if let Some(k) = self.containers.iter().position(|k| k.kind == Kind::View && k.clip == c) {
+            return self.containers[k].id;
+        }
+        if let Some(k) = self.containers.iter().position(|k| k.kind == Kind::View && overlap(k.clip, c) > 0.8) {
+            // 窓の大きさが変わった・表示域が少し動いた: 同じ入れ物の外枠を直す
+            self.containers[k].clip = c;
+            changes.push(ContainerChange::Clip(self.containers[k].id, c));
+            return self.containers[k].id;
+        }
+        self.next_container += 1;
+        let id = self.next_container;
+        self.containers.push(Container { id, kind: Kind::View, clip: c, offset: (0, 0) });
+        changes.push(ContainerChange::Add(id, c));
+        id
+    }
+
+    #[cfg(test)]
+    pub fn container(&self, id: ContainerId) -> Option<&Container> {
+        self.containers.iter().find(|c| c.id == id)
+    }
+
+    pub fn container_mut(&mut self, id: ContainerId) -> Option<&mut Container> {
+        self.containers.iter_mut().find(|c| c.id == id)
+    }
+
+    /// 単位の状態（無ければ作る）。
+    pub fn unit(&mut self, id: PieceId) -> &mut Unit {
+        self.units.entry(id).or_default()
+    }
+
+    pub fn gave_up(&self, id: PieceId) -> bool {
+        self.units.get(&id).is_some_and(|u| u.gave_up)
+    }
+
+    pub fn retries(&self, id: PieceId) -> u8 {
+        self.units.get(&id).map_or(0, |u| u.retries)
+    }
+}
+
+pub fn same_size(a: Rect, b: Rect, tol: i32) -> bool {
+    (a.w - b.w).abs() <= tol && (a.h - b.h).abs() <= tol
+}
+
+pub fn near(a: Rect, b: Rect, tol: i32) -> bool {
+    same_size(a, b, tol) && (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(text: &str, x: i32, y: i32) -> UiaBlock {
+        UiaBlock {
+            role: "label",
+            text: text.into(),
+            lines: vec![Rect { x, y, w: 80, h: 16 }],
+            font: None,
+            fg: None,
+            bg: None,
+            ocr: false,
+            clip: None,
+        }
+    }
+
+    const FRAME: Rect = Rect { x: 100, y: 100, w: 800, h: 600 };
+
+    #[test]
+    fn a_piece_keeps_its_number_when_it_moves() {
+        let mut m = Map::new();
+        m.read(vec![block("Save", 110, 120), block("Open", 110, 150)], FRAME, 1.0);
+        let (save, open) = (m.pieces[0].id, m.pieces[1].id);
+        m.unit(save).gave_up = true;
+        // 少しずれた（1 px）・スクロールで 40 px 上へ動いた
+        m.read(vec![block("Open", 110, 110), block("Save", 111, 120)], FRAME, 1.0);
+        assert_eq!(m.pieces[0].id, open);
+        assert_eq!(m.pieces[1].id, save);
+        assert!(m.gave_up(save), "動いても諦めた印は残る");
+        // 消えたら単位も片付く。また出てきたら新しい番号
+        m.read(vec![block("Open", 110, 110)], FRAME, 1.0);
+        assert!(!m.units.contains_key(&save));
+        m.read(vec![block("Open", 110, 110), block("Save", 111, 120)], FRAME, 1.0);
+        assert_ne!(m.pieces[1].id, save);
+    }
+
+    #[test]
+    fn the_same_text_twice_keeps_both_numbers() {
+        // 同じ「Save」が 2 つ。1 つが動いても、その場に残った方の番号を取らない
+        let mut m = Map::new();
+        m.read(vec![block("Save", 110, 120), block("Save", 110, 300)], FRAME, 1.0);
+        let (a, b) = (m.pieces[0].id, m.pieces[1].id);
+        m.read(vec![block("Save", 110, 200), block("Save", 110, 300)], FRAME, 1.0);
+        assert_eq!(m.pieces[0].id, a);
+        assert_eq!(m.pieces[1].id, b);
+    }
+
+    #[test]
+    fn pieces_go_into_the_container_of_their_view() {
+        let page = Rect { x: 100, y: 180, w: 800, h: 500 };
+        let in_page = |text: &str, y: i32| UiaBlock { clip: Some(page), ..block(text, 110, y) };
+        let mut m = Map::new();
+        let (_, ch) = m.read(vec![block("File", 110, 120), in_page("Hello", 300), in_page("World", 340)], FRAME, 1.0);
+        let view = m.pieces[1].container;
+        assert_eq!(m.pieces[0].container, ROOT);
+        assert_eq!(m.pieces[2].container, view);
+        assert_eq!(ch, vec![ContainerChange::Add(view, relative(page, FRAME))]);
+        // 同じ表示域なら同じ入れ物（増減なし）。表示域が少し大きくなったら、外枠を直す
+        let (_, ch) = m.read(vec![in_page("Hello", 280)], FRAME, 1.0);
+        assert!(ch.is_empty());
+        let wider = Rect { w: 820, ..page };
+        let (_, ch) = m.read(vec![UiaBlock { clip: Some(wider), ..block("Hello", 110, 280) }], FRAME, 1.0);
+        assert_eq!(m.pieces[0].container, view);
+        assert_eq!(ch, vec![ContainerChange::Clip(view, relative(wider, FRAME))]);
+        // 欠片が無くなり、置いた訳も無ければ片付ける
+        let (_, ch) = m.read(vec![block("File", 110, 120)], FRAME, 1.0);
+        assert_eq!(ch, vec![ContainerChange::Remove(view)]);
+        assert!(m.container(view).is_none());
+    }
+
+    #[test]
+    fn a_moved_piece_gives_back_its_waiting_bar() {
+        let mut m = Map::new();
+        m.read(vec![block("Save", 110, 120), block("Open", 110, 150)], FRAME, 1.0);
+        let (save, open) = (m.pieces[0].id, m.pieces[1].id);
+        m.unit(save).waiting = Some(Waiting { since: Instant::now(), bar: Some(7) });
+        m.unit(open).waiting = Some(Waiting { since: Instant::now(), bar: Some(8) });
+        // Save は動いた（線は今の位置に出し直す）、Open は消えた（線を片付ける）
+        let (bars, _) = m.read(vec![block("Save", 110, 220)], FRAME, 1.0);
+        assert_eq!(bars, vec![7, 8]);
+        assert!(m.units[&save].waiting.as_ref().is_some_and(|w| w.bar.is_none()));
+    }
+}

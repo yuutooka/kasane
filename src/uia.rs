@@ -68,6 +68,8 @@ pub struct Scan {
     pub documents: Vec<Rect>,
     /// UIA で読めたが訳さない文字（日本語・コード）の矩形。OCR でも読まない
     pub covered: Vec<Rect>,
+    /// 入力欄とパスワード欄（読まない。学習の組を保存するときは、絵を塗りつぶす）。(矩形, "input" | "password")
+    pub masked: Vec<(Rect, &'static str)>,
     pub ms: f64,
 }
 
@@ -164,11 +166,18 @@ impl Uia {
             }
             // 文書の中の部品（ボタンなど）。同じ所を段落としても読めてしまうので、あとで段落を捨てる
             let mut controls: Vec<Rect> = Vec::new();
+            let mut masked: Vec<(Rect, &'static str)> = Vec::new();
             for e in &elements {
-                let Some(role) = role_of(e.CachedControlType()?) else { continue };
-                if e.CachedIsPassword()?.as_bool() {
+                let kind = e.CachedControlType()?;
+                let password = e.CachedIsPassword()?.as_bool();
+                if password || kind == UIA_EditControlTypeId {
+                    let r = rect_of(e.CachedBoundingRectangle()?);
+                    if r.w > 0 && r.h > 0 && intersects(r, visible) {
+                        masked.push((r, if password { "password" } else { "input" }));
+                    }
                     continue;
                 }
+                let Some(role) = role_of(kind) else { continue };
                 let r = rect_of(e.CachedBoundingRectangle()?);
                 // 文書の中の要素は段落で読んでいる。ただしボタンなどの部品は段落から外しているので要素で読む
                 let control = matches!(role, "button" | "checkbox" | "radio" | "tab");
@@ -200,7 +209,7 @@ impl Uia {
             // ボタンの並びを段落として読んだもの（「Sync nowView historyCancel」）は捨てる
             blocks.retain(|b| b.font.is_none() || !b.lines.iter().any(|l| coverage(*l, &controls) > 0.5));
             dedup(&mut blocks);
-            Ok(Scan { blocks, documents, covered, ms: started.elapsed().as_secs_f64() * 1000.0 })
+            Ok(Scan { blocks, documents, covered, masked, ms: started.elapsed().as_secs_f64() * 1000.0 })
         }
     }
 
@@ -229,13 +238,24 @@ impl Uia {
         for _ in 0..MAX_PARAGRAPHS {
             let p = r.Clone()?;
             p.ExpandToEnclosingUnit(TextUnit_Paragraph)?;
-            let lines = merge_lines(line_rects(&p));
+            let mut lines = merge_lines(line_rects(&p));
             let shown = lines.iter().any(|l| intersects(*l, view));
             if shown {
                 seen = true;
                 unseen = 0;
-                covered.extend(lines.iter().copied());
-                let text = strip_bullet(&clean(&p.GetText(MAX_CHARS)?.to_string()));
+                let raw = p.GetText(MAX_CHARS)?.to_string();
+                // 段落の中の埋め込み物（画像・canvas。文字は U+FFFC 1 つ）は段落の行から外す。そこは OCR で読み、
+                // 訳を描く範囲にも入れない
+                if raw.contains('\u{FFFC}') {
+                    let objects = embedded_rects(&p);
+                    lines.retain(|l| coverage(*l, &objects) < 0.5);
+                }
+                let text = strip_bullet(&clean(&raw.replace('\u{FFFC}', " ")));
+                // 文字のある段落だけ OCR から外す（canvas や画像は「文字の無い段落」として返ってくるので、
+                // そこは OCR で読む）
+                if text.chars().any(|c| c.is_alphanumeric()) {
+                    covered.extend(lines.iter().copied());
+                }
                 if worth_translating(&text) && !has_controls(&p) {
                     let (font, fg, bg, heading) = self.attributes(&p);
                     // 等幅の書体の段落はコード（Web ページのコードの欄）。文らしくなければ訳さない
@@ -372,9 +392,10 @@ impl Uia {
     }
 }
 
-/// 読む要素の種類（Document は段落を読む）。
-const WANTED: [UIA_CONTROLTYPE_ID; 13] = [
+/// 読む要素の種類（Document は段落を読む）。Edit は読まない（場所だけ覚えて、学習の組の絵で塗りつぶす）。
+const WANTED: [UIA_CONTROLTYPE_ID; 14] = [
     UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId,
     UIA_ButtonControlTypeId,
     UIA_SplitButtonControlTypeId,
     UIA_MenuItemControlTypeId,
@@ -481,6 +502,18 @@ fn dedup(blocks: &mut Vec<UiaBlock>) {
         }
     }
     *blocks = kept;
+}
+
+/// 段落に埋め込まれた要素（画像・canvas など）の矩形。
+unsafe fn embedded_rects(p: &IUIAutomationTextRange) -> Vec<Rect> {
+    let Ok(children) = p.GetChildren() else { return Vec::new() };
+    let n = children.Length().unwrap_or(0);
+    (0..n)
+        .filter_map(|i| children.GetElement(i).ok())
+        .filter_map(|e| e.CurrentBoundingRectangle().ok())
+        .map(rect_of)
+        .filter(|r| r.w > 0 && r.h > 0)
+        .collect()
 }
 
 /// 段落の中にボタン・入力欄などの部品があるか（Web ページのボタンの並びは段落としても読めるが、

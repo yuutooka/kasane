@@ -6,15 +6,20 @@
 //! `kasane selftest` は自前の窓だけで、その動きを自動で確かめる。
 
 mod capture;
+mod change;
 mod engine;
 mod geom;
 mod gfx;
 mod local;
+mod learn;
 #[allow(dead_code)] // 調査の試作を取り込んだもの。M1 で順に使い始める
 mod look;
+mod map;
 mod net;
+mod observe;
 mod ocr;
 mod overlay;
+mod paint;
 mod panel;
 mod picker;
 mod pipeline;
@@ -23,6 +28,7 @@ mod selftest;
 #[allow(dead_code)]
 mod tl;
 mod tm;
+mod trace;
 mod uia;
 mod wgc;
 
@@ -41,6 +47,7 @@ use overlay::{Event, Overlays, WM_APP_WAKE};
 
 const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_REFRESH: i32 = 2;
+const HOTKEY_MODE: i32 = 3;
 
 fn main() {
     unsafe {
@@ -125,12 +132,12 @@ fn translate_cli(name: &str, texts: &[String]) -> i32 {
     };
     let sent = std::time::Instant::now();
     let mut first: Option<f64> = None;
-    let result = engine.translate(&req, &mut |ids, ja| {
+    let result = engine.translate(&req, &mut |ids, ja, draft| {
         let ms = sent.elapsed().as_secs_f64() * 1000.0;
         first.get_or_insert(ms);
         let role = req.blocks.iter().find(|b| ids.contains(&b.id)).map(|b| b.role).unwrap_or("text");
         let fixed = tl::jastyle::normalize(ja, "", role, tl::jastyle::house_for(req.kind));
-        println!("  {ids:?} {fixed}（{ms:.0} ms）");
+        println!("  {ids:?} {}{fixed}（{ms:.0} ms）", if draft { "下訳: " } else { "" });
     });
     let total = sent.elapsed().as_secs_f64() * 1000.0;
     match result {
@@ -166,6 +173,10 @@ fn uia_dump(part: &str) -> i32 {
     match uia.scan(h, frame) {
         Ok(scan) => {
             println!("{} から {} 個（{:.0} ms）", picker::describe(h), scan.blocks.len(), scan.ms);
+            if std::env::var_os("KASANE_DEBUG").is_some() {
+                println!("  文書 {:?}", scan.documents);
+                println!("  OCR から外す所 {:?}", scan.covered);
+            }
             for b in &scan.blocks {
                 let r = b.bounds();
                 let font = b
@@ -203,7 +214,7 @@ fn uia_dump(part: &str) -> i32 {
 const DEFAULT_ENGINE: &str = "deepl";
 
 /// 操作パネルとのやり取りを見る間隔（ms）。
-const TICK_MS: u32 = 500;
+const TICK_MS: u32 = 250;
 
 struct App {
     overlays: Overlays,
@@ -236,9 +247,13 @@ fn run_app(engine: Option<&str>) -> i32 {
             {
                 eprintln!("Ctrl+Alt+R を登録できません（やり直しは使えません）: {e}");
             }
+            if let Err(e) = RegisterHotKey(None, HOTKEY_MODE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(b'M')) {
+                eprintln!("Ctrl+Alt+M を登録できません（見せ方の切り替えは操作パネルで）: {e}");
+            }
         }
     }
     let settings_seen = panel::settings_mtime();
+    panel::set_options(panel::load_options());
     let engine_name = engine.map(str::to_string).or_else(panel::engine).unwrap_or_else(|| DEFAULT_ENGINE.into());
     let translator = match pipeline::Translator::start(&engine_name) {
         Ok(t) => t,
@@ -274,6 +289,7 @@ fn run_app(engine: Option<&str>) -> i32 {
             match msg.message {
                 WM_HOTKEY if msg.wParam.0 == HOTKEY_TOGGLE as usize => app.toggle_under_cursor(),
                 WM_HOTKEY if msg.wParam.0 == HOTKEY_REFRESH as usize => app.refresh_under_cursor(),
+                WM_HOTKEY if msg.wParam.0 == HOTKEY_MODE as usize => app.next_mode(),
                 WM_APP_WAKE => app.report(),
                 WM_TIMER if msg.hwnd.is_invalid() => app.tick(),
                 _ => {
@@ -362,10 +378,28 @@ impl App {
             }
         }
         let mtime = panel::settings_mtime();
-        if mtime != self.settings_seen && self.switching.is_none() {
-            self.settings_seen = mtime;
-            if let Some(name) = panel::engine().filter(|e| e != self.translator.engine()) {
-                self.switch_engine(name);
+        if mtime != self.settings_seen {
+            // 表示の設定はすぐ当てはめる（文字の大きさ・吹き出しが変われば、出している訳をその場で描き直す）
+            let (new, old) = (panel::load_options(), panel::options());
+            if new != old {
+                panel::set_options(new.clone());
+                if new.scale != old.scale || new.fit != old.fit {
+                    self.readers.restyle_all();
+                }
+                if new.mode != old.mode {
+                    println!("見せ方: {}", new.mode.label());
+                }
+                if new.capture != old.capture {
+                    self.overlays.set_excluded_all(!new.capture);
+                    println!("録画・スクリーンショットに訳を{}", if new.capture { "写します" } else { "写しません" });
+                }
+            }
+            // エンジンは、切り替えの途中でなければ切り替える
+            if self.switching.is_none() {
+                self.settings_seen = mtime;
+                if let Some(name) = panel::engine().filter(|e| e != self.translator.engine()) {
+                    self.switch_engine(name);
+                }
             }
         }
         if let Some((id, cmd)) = panel::command() {
@@ -386,6 +420,22 @@ impl App {
             }
         }
         self.write_status(true);
+    }
+
+    /// 見せ方を次へ（Ctrl+Alt+M）。操作パネルで選んだ見せ方だけを順に回る。
+    fn next_mode(&mut self) {
+        let mut o = panel::options();
+        let list: Vec<panel::Mode> =
+            panel::Mode::ALL.into_iter().filter(|m| o.modes.is_empty() || o.modes.contains(m)).collect();
+        let next = match list.iter().position(|m| *m == o.mode) {
+            Some(i) => list[(i + 1) % list.len()],
+            None => list[0],
+        };
+        o.mode = next;
+        panel::set_options(o);
+        panel::save_mode(next);
+        self.settings_seen = panel::settings_mtime();
+        println!("見せ方: {}", next.label());
     }
 
     fn refresh_all(&self) {
@@ -422,6 +472,7 @@ impl App {
             "engine": self.translator.engine(),
             "state": state,
             "loading": self.switching.as_ref().map(|(n, _)| n.clone()),
+            "mode": panel::mode().name(),
             "message": self.engine_error.clone().unwrap_or_default(),
             "windows": windows,
             "tm": self.tm.lock().map(|t| t.len()).unwrap_or(0),

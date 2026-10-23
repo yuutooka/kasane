@@ -37,6 +37,11 @@ pub struct Source<'a> {
     pub h: usize,
     /// 元の文字の箱（この外側に消すための余白がある）
     pub inner: Bx,
+    /// 文字の行の箱（取り込んだ範囲の座標）。消すのは、これに触れる文字の塊だけ（部品の箱に入ったアイコン・枠は
+    /// 残す）。空なら inner
+    pub boxes: &'a [Bx],
+    /// 背景と書式を推し量る範囲（文字の箱 + 余白。右・下へ伸ばしてよい所は含めない）
+    pub analysis: Bx,
     /// 和文を置いてよい箱（ボタンなら面いっぱい。ふつうは inner と同じか、それより広い）
     pub layout: Bx,
     /// 元の行数
@@ -55,6 +60,15 @@ pub struct Source<'a> {
     pub ocr: bool,
     /// 1 行の文: 右の空いている所まで和文がはみ出してよい（取り込んだ範囲の右端まで）
     pub grow_right: bool,
+    /// 訳の文字の大きさ（元の文字に対する比率。操作パネルで変える。1.0 が標準）
+    pub size: f32,
+    /// 縮めてよい下限（元の文字に対する倍率）。None なら縮めない（設定の大きさのまま）
+    pub shrink: Option<f32>,
+    /// 和文を置く箱のうち、元の文字の箱より下にはみ出してよい分（px。下の空いている所まで）。
+    /// 使ったときは、はみ出した所を地の色で塗る
+    pub spill: usize,
+    /// 和文を置く箱のうち、右にはみ出してよい分（px。右の空いている所まで）
+    pub spill_right: usize,
 }
 
 /// 描き上がった画素（premultiplied BGRA、上から下）。
@@ -62,7 +76,18 @@ pub struct Painted {
     pub w: u32,
     pub h: u32,
     pub pixels: Vec<u8>,
+    /// 元の文字の箱の外（右・下）まで和文を伸ばして描いた（ほかの訳より手前に置く）
+    pub spilled: bool,
+    /// どう割り付けたか（判定の記録に残す: 倍率・行数・右へ伸ばした em・下へはみ出したか）
+    pub fit: String,
 }
+
+/// 割り付けの費用（typeset::fit の費用に足す）。縮小は 12 x (1 − 倍率)、元より増えた行は 1 行 1.5 なので、
+/// 0.9 倍に縮める（1.2）≒ 右へ 3 em 伸ばす ≒ 下へ 1 行増やす（1.5 + 0.5）くらいの釣り合い。
+/// 右へ 1 em 伸ばすごと
+const RIGHT_COST: f32 = 0.4;
+/// 元の文字の箱より下へはみ出した 1 行ごと
+const DOWN_COST: f32 = 0.5;
 
 /// 文字の箱 `inner` の右にある、地だけが続く所の右端（和文がはみ出してよい所。次の文字や線の
 /// `gap` 手前まで）。地の色は背景の推定（`bg`）と比べる。
@@ -82,6 +107,39 @@ fn free_right(img: &Rgb, inner: Bx, gap: usize, bg: impl Fn(usize, usize) -> [f3
         Some(x) => x.saturating_sub(gap).max(x1),
         None => w,
     }
+}
+
+/// 列 `x0..x1` で、行 `y_from` より下に地だけが続く所の下端（和文が下へはみ出してよい所。次の文字や線の
+/// `gap` 手前まで）。
+fn free_below(
+    img: &Rgb,
+    (x0, y_from, x1): (usize, usize, usize),
+    gap: usize,
+    bg: impl Fn(usize, usize) -> [f32; 3],
+) -> usize {
+    let h = img.h;
+    let x1 = x1.min(img.w);
+    if y_from >= h || x0 >= x1 {
+        return y_from.min(h);
+    }
+    let ink = |y: usize| {
+        (x0..x1).any(|x| {
+            let (p, r) = (img.at(x, y), bg(x, y));
+            (0..3).map(|k| (p[k] - r[k]).abs()).sum::<f32>() > 48.0
+        })
+    };
+    match (y_from + 1..h).find(|&y| ink(y)) {
+        Some(y) => y.saturating_sub(gap).max(y_from),
+        None => h,
+    }
+}
+
+/// 絵 `img` の `b`（x0, y0, x1, y1）の部分。はみ出す分は詰める。
+fn crop(img: &Rgb, (x0, y0, x1, y1): Bx) -> Rgb {
+    let (x1, y1) = (x1.min(img.w), y1.min(img.h));
+    let (x0, y0) = (x0.min(x1), y0.min(y1));
+    let px = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| img.at(x, y)).collect();
+    Rgb { w: x1 - x0, h: y1 - y0, px }
 }
 
 /// 和文を置く箱の高さ（px）。
@@ -107,14 +165,45 @@ impl Painter {
         }
     }
 
-    /// 訳 `ja` で 1 ブロックを描く。0.8 倍まで縮めても入らなければ None（英語のまま残す）。
+    /// 訳 `ja` で 1 ブロックを描く。縮めても・伸ばしても入らなければ None（吹き出しか英語のまま）。
     pub fn paint(&self, src: &Source, ja: &str) -> Result<Option<Painted>> {
-        let img = Rgb::from_bgra(src.w, src.h, src.pixels);
-        let er = erase::erase(&img, src.inner, 1);
-        let (ink, plane, _, _) = erase::residual_mask(&img, src.inner);
-        let plane_at =
-            |x: usize, y: usize| [0, 1, 2].map(|k| plane[k][0] + plane[k][1] * x as f32 + plane[k][2] * y as f32);
-        let st = style::estimate(&img, &ink, src.inner, plane_at);
+        let full = Rgb::from_bgra(src.w, src.h, src.pixels);
+        // 背景と書式は、文字の箱 + 余白（analysis）だけで推し量る。地はその範囲の縁の画素から当てはめるので
+        // （erase.rs）、右・下へ伸ばしてよい所まで取り込んだ広い絵で推し量ると、縁が文字から遠くなって別の物の
+        // 色を拾い、ばらつきが大きくなって文字の薄い縁がマスクから漏れる（字がうっすら残る）
+        let (ax, ay) = (src.analysis.0, src.analysis.1);
+        let img = crop(&full, src.analysis);
+        let inner_a = (src.inner.0 - ax, src.inner.1 - ay, src.inner.2 - ax, src.inner.3 - ay);
+        // 消す: 行の箱に触れる文字の塊だけを消し、塊の縁では残差のしきい値を下げて、薄い縁と縁取りの外側まで消す
+        // （docs/research-2026-10-23-ink-precision.md）。余白は行の高さの 1 割（2 px 以上）: 字は行の箱から
+        // 上下に 2 px ほどはみ出すことがある（l・d の上端、i の点、縁取り）
+        let to_a = |b: &Bx| {
+            let x = |v: usize| v.saturating_sub(ax).min(img.w);
+            let y = |v: usize| v.saturating_sub(ay).min(img.h);
+            (x(b.0), y(b.1), x(b.2), y(b.3))
+        };
+        let boxes: Vec<Bx> = if src.boxes.is_empty() { vec![inner_a] } else { src.boxes.iter().map(to_a).collect() };
+        let mut hs: Vec<usize> = boxes.iter().map(|b| b.3.saturating_sub(b.1)).collect();
+        hs.sort_unstable();
+        let near = (hs[hs.len() / 2] as f32 * 0.1).round().max(2.0) as usize;
+        let er = erase::erase_with(&img, inner_a, 1, erase::Hint::Lines(&boxes, near));
+        let (ink, plane, _, _) = erase::residual_mask(&img, inner_a);
+        // 地の面は広い絵の座標でも使う（伸ばした先の空き具合を見るとき。面をそのまま延ばす）
+        let plane_at = |x: usize, y: usize| {
+            let (fx, fy) = (x as f32 - ax as f32, y as f32 - ay as f32);
+            [0, 1, 2].map(|k| plane[k][0] + plane[k][1] * fx + plane[k][2] * fy)
+        };
+        let st = style::estimate(&img, &ink, inner_a, |x, y| plane_at(x + ax, y + ay));
+        // 消した絵と文字のマスクを、広い絵に戻す（推し量る範囲の外は元の絵のまま）
+        let mut erased = full.clone();
+        let mut mask = vec![0u8; src.w * src.h];
+        for y in 0..img.h {
+            for x in 0..img.w {
+                let (i, j) = ((y + ay) * src.w + x + ax, y * img.w + x);
+                erased.px[i] = er.out.px[j];
+                mask[i] = er.mask[j];
+            }
+        }
         let (cx, cy) = ((src.inner.0 + src.inner.2) / 2, (src.inner.1 + src.inner.3) / 2);
         let bg = plane_at(cx, cy);
         // 色は画素の推定が正確（22 例中 21 例が一致: 調査 A）。読めなければ UIA の色、それも無ければ地との対比で
@@ -133,14 +222,25 @@ impl Painter {
         };
         let (cleartype, _) = style::looks_cleartype(&img, &ink, bg, fg);
 
-        // 和文を置く箱。1 行の文は、右に地だけが続く所まで広げてよい（表の欄の短い語・ターミナルの行）
+        // 和文を置く箱。右・下へ伸ばしてよい分（src.spill_right / src.spill）は、画素で地だけが続くと確かめられた
+        // 所までに詰める（隣の文字・線・アイコンにかけない）。1 行の文は、もともと右の空いている所まで広げてよい
         let mut layout = src.layout;
-        if src.grow_right {
-            let gap = (0.5 * inner_h_of(src)).max(4.0) as usize;
-            layout.2 = free_right(&img, layout, gap, plane_at).max(layout.2);
+        let base_right = src.layout.2 - src.spill_right;
+        let base_bottom = src.layout.3 - src.spill;
+        let gap = (0.5 * inner_h_of(src)).max(4.0) as usize;
+        if src.grow_right || src.spill_right > 0 {
+            // 空いているかは元の行の高さだけで見る（下にはみ出してよい所には、下の行の文字がある）
+            let free = free_right(&full, (layout.0, layout.1, base_right, base_bottom), gap, plane_at).max(base_right);
+            layout.2 = if src.grow_right { free } else { free.min(layout.2) };
+        }
+        if src.spill > 0 {
+            // 自分の文字（OCR では g・p・y の下の部分を含めて消す箱を広げてある）より下から見る
+            let from = base_bottom.max(src.inner.3);
+            let free = free_below(&full, (layout.0, from, layout.2), gap, plane_at).max(base_bottom);
+            layout.3 = free.min(layout.3);
         }
         // 高さは和文を置く箱で測る（OCR では消す箱を下に広げてあるので、それより低い）
-        let inner_h = (layout.3 - layout.1) as f32;
+        let inner_h = (base_bottom - layout.1) as f32;
         // 大きさ: UIA の pt があればそれ、無ければ画素から（cap 高 / 0.71、誤差の中央値 7%）
         let mut em = match src.font {
             Some(f) if f.size_pt > 0.0 => f.size_pt * src.scale * 96.0 / 72.0,
@@ -168,37 +268,106 @@ impl Painter {
             // 太さは画素からだと当たらない（22 例中 8 例が外れ: 調査 A）。UIA で分からなければ普通の太さ
             weight: src.font.map(|f| f.weight).unwrap_or(400),
             italic: src.font.map(|f| f.italic).unwrap_or(st.italic),
-            em,
+            // 和文の大きさだけ比率を掛ける（縦の位置は元の文字の大きさで合わせる）
+            em: em * src.size.clamp(0.6, 1.5),
             align,
             pitch,
             ja_scale: 1.0,
             fill: src.paragraph,
         };
-        let max_w = (layout.2 - layout.0) as f32;
-        let max_h = if src.lines > 1 { inner_h + 0.3 * em } else { inner_h + 0.6 * em };
-        let fit = typeset::fit(&self.dw, ja, &style, max_w, max_h, src.lines, 0.8)?;
-        if fit.overflow {
+        // 下へ行を増やすときは、どの文字の間でも折り返してよい（文節の区切りだけだと折り返せないことがある）
+        let style_down = Style { fill: true, ..style.clone() };
+        // 縮めてよい下限（設定の大きさに対する倍率）。大きめの文字を選んでいれば、そこから 0.8 倍までは縮めてよい
+        let min_scale = match src.shrink {
+            Some(m) => (m / src.size.max(0.1)).clamp(0.4, 0.8),
+            None => 1.0,
+        };
+        // 縮める・行数・右へ伸ばす・下へ伸ばすを 1 回で探す: 幅と高さの組ごとに typeset::fit（倍率と行数は
+        // その中で探す）を呼び、伸ばした分の費用を足して、いちばん安いものを採る
+        let base_w = ((base_right - layout.0) as f32).max(em);
+        let full_w = ((layout.2 - layout.0) as f32).max(base_w);
+        let box_h = if src.lines > 1 { inner_h + 0.3 * em } else { inner_h + 0.6 * em };
+        let down_h = (layout.3 - layout.1) as f32;
+        let widths: Vec<f32> = if full_w > base_w + 0.5 * em {
+            (0..=5).map(|j| base_w + (full_w - base_w) * j as f32 / 5.0).collect()
+        } else {
+            vec![full_w]
+        };
+        let mut heights = vec![(box_h, false)];
+        if down_h > box_h + 0.5 * em {
+            heights.push((down_h, true));
+        }
+        // 1 行の文は右へ伸ばすのが自然（表の欄の短い語・ターミナルの行。前から縮めずに伸ばしていた）
+        let right_cost = if src.grow_right { 0.4 * RIGHT_COST } else { RIGHT_COST };
+        let line_pitch = pitch.unwrap_or(1.4 * em);
+        let mut best: Option<(f32, typeset::Fit, f32, bool)> = None;
+        for &(mh, down) in &heights {
+            for &wd in &widths {
+                let f =
+                    typeset::fit(&self.dw, ja, if down { &style_down } else { &style }, wd, mh, src.lines, min_scale)?;
+                if f.overflow {
+                    continue;
+                }
+                let extra_w = (f.width - base_w).max(0.0) / em;
+                let extra_lines = if down { ((f.height - box_h).max(0.0) / line_pitch).ceil() } else { 0.0 };
+                let total = f.cost + right_cost * extra_w + DOWN_COST * extra_lines;
+                if best.as_ref().is_none_or(|b| total < b.0) {
+                    best = Some((total, f, wd, down));
+                }
+            }
+        }
+        let Some((_, fit, max_w, chose_down)) = best else {
+            if std::env::var_os("KASANE_DEBUG").is_some() {
+                eprintln!(
+                    "    （入らない: 幅 {base_w:.0}〜{full_w:.0} 高さ {box_h:.0}〜{down_h:.0} 下限 {min_scale:.2} 倍）"
+                );
+            }
             return Ok(None);
+        };
+        if std::env::var_os("KASANE_DEBUG").is_some() {
+            eprintln!(
+                "    （割り付け: {:.2} 倍 {} 行、右へ {:.1} em、高さ {:.0}/{:.0}）",
+                fit.scale,
+                fit.lines,
+                (fit.width - base_w).max(0.0) / em,
+                fit.height,
+                box_h
+            );
         }
         // 縦の位置: 欧文の cap の中心（ベースライン − 0.35 em）と和文の em 箱の中心（− 0.38 em）を揃える
         let line_h = inner_h / src.lines.max(1) as f32;
-        let orig_base = st.lines.first().map(|l| l.base as f32).unwrap_or(src.inner.1 as f32 + 0.8 * line_h);
+        let orig_base = st.lines.first().map(|l| (l.base + ay) as f32).unwrap_or(src.inner.1 as f32 + 0.8 * line_h);
         let em_ja = style.em * fit.scale;
         let mut base = orig_base - 0.35 * em + 0.38 * em_ja;
         if fit.lines < src.lines && !src.paragraph {
             base += (src.lines - fit.lines) as f32 * pitch.unwrap_or(1.4 * em) / 2.0;
         }
+        // 右揃え・中央揃えは元の箱で合わせる（横に伸ばした分は右にしか取り込んでいないので、左へははみ出さない）
+        let right = base_right as f32;
         let x = match align {
             Align::Left => layout.0 as f32,
-            Align::Right => layout.2 as f32 - max_w,
-            Align::Center => (layout.0 + layout.2) as f32 / 2.0 - max_w / 2.0,
+            Align::Right => (right - max_w).max(layout.0 as f32),
+            Align::Center => ((layout.0 as f32 + right) / 2.0 - max_w / 2.0).max(layout.0 as f32),
         };
         unsafe { fit.layout.SetMaxWidth(max_w)? };
         let origin = block::snap_origin(Vector2 { X: x, Y: base - fit.first_baseline }, fit.first_baseline);
         let colour = |c: [f32; 3]| D2D1_COLOR_F { r: c[2] / 255.0, g: c[1] / 255.0, b: c[0] / 255.0, a: 1.0 };
+        // 元の箱より右・下へ伸ばして描いたときは、和文の外接矩形をまるごと不透明にする（ほかの訳より手前に置く）。
+        // 伸ばした先は画素で地だけと確かめてあるので、地の色で塗り直さず、取り込んだ元の絵のまま見せる
+        // （面で塗ると、グラデーションや模様の地で四角く浮く）
+        let x0 = (origin.X - 3.0).floor().max(0.0) as usize;
+        let y0 = (origin.Y - 2.0).floor().max(0.0) as usize;
+        let x1 = ((origin.X + fit.width + 3.0).ceil() as usize).min(src.w);
+        let y1 = ((origin.Y + fit.height + 3.0).ceil() as usize).min(src.h);
+        // 伸ばしたか: 和文の幅が元の箱の幅を超えた、または下へ伸ばす候補を選んで元の箱の高さの許容（box_h）を
+        // 超えた。和文の行の箱は元の行の矩形より少し背が高いので、元の箱の下端とは比べない
+        let grew_right = fit.width > base_w + 1.0;
+        let grew_down = chose_down && fit.height > box_h + 1.0;
+        let spilled = (src.spill_right > 0 || src.spill > 0) && (grew_right || grew_down);
+        let solid = spilled.then_some((x0, y0, x1, y1));
         let b = Block {
-            erased: &er.out,
-            mask: &er.mask,
+            erased: &erased,
+            mask: &mask,
             layout: &fit.layout,
             origin,
             fg: colour(fg),
@@ -207,8 +376,18 @@ impl Painter {
             ja_cleartype: false,
             outline: st.outline.filter(|_| src.ocr).map(|c| (colour(c), src.scale.max(1.0))),
             runs: &[],
+            solid,
         };
-        self.draw(src.w as u32, src.h as u32, &b).map(Some)
+        let mut painted = self.draw(src.w as u32, src.h as u32, &b)?;
+        painted.spilled = spilled;
+        painted.fit = format!(
+            "s={:.2} k={} right={:.1}em down={}",
+            fit.scale,
+            fit.lines,
+            (fit.width - base_w).max(0.0) / em,
+            grew_down
+        );
+        Ok(Some(painted))
     }
 
     /// 吹き出し（和訳を英語の近くに出す。0.8 倍でも入らなかった文などに使う）。
@@ -329,7 +508,7 @@ impl Painter {
                 pixels[y * row..(y + 1) * row].copy_from_slice(src);
             }
             readable.Unmap()?;
-            Ok(Painted { w, h, pixels })
+            Ok(Painted { w, h, pixels, spilled: false, fit: String::new() })
         }
     }
 }
@@ -407,6 +586,53 @@ fn create_d3d(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
 }
 
 #[cfg(test)]
+impl Painter {
+    /// 試験用: Segoe UI で描いた文字の被覆率の正解（B, G, R ごと、0..1）。ClearType は白地に黒で描いて色ごとに読み、
+    /// そうでなければ透明な地に白で描いて不透明度から読む。`at` は書式の箱の左上
+    pub(crate) fn coverage(
+        &self,
+        text: &str,
+        px: f32,
+        weight: i32,
+        cleartype: bool,
+        (w, h): (u32, u32),
+        at: (f32, f32),
+    ) -> Result<Vec<[f32; 3]>> {
+        unsafe {
+            let format = self.dw.CreateTextFormat(
+                &HSTRING::from("Segoe UI"),
+                None,
+                windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT(weight),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                px,
+                &HSTRING::from("en-US"),
+            )?;
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let layout = self.dw.CreateTextLayout(&utf16, &format, w as f32, h as f32)?;
+            let p = self.render(w, h, |dc| {
+                let (colour, mode) = if cleartype {
+                    dc.Clear(Some(&rgba(1.0, 1.0, 1.0, 1.0)));
+                    (rgba(0.0, 0.0, 0.0, 1.0), D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE)
+                } else {
+                    (rgba(1.0, 1.0, 1.0, 1.0), D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE)
+                };
+                let brush = dc.CreateSolidColorBrush(&colour, None)?;
+                dc.SetTextAntialiasMode(mode);
+                dc.DrawTextLayout(Vector2 { X: at.0, Y: at.1 }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                Ok(())
+            })?;
+            Ok(p.pixels
+                .chunks(4)
+                .map(
+                    |q| if cleartype { [0, 1, 2].map(|c| 1.0 - q[c] as f32 / 255.0) } else { [q[3] as f32 / 255.0; 3] },
+                )
+                .collect())
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -424,5 +650,131 @@ mod tests {
         }
         assert_eq!(ink_box(&px, w, h, 2, 3), Some((10, 7, 30, 13)));
         assert_eq!(ink_box(&px, w, h, 2, 8), None); // 余白が足りない
+    }
+
+    // ---- 縮める・右へ伸ばす・下へ伸ばすを同時に探す割り付け ----
+
+    const W: usize = 420;
+    const H: usize = 80;
+    /// 元の文字の箱（幅 100、高さ 20 の 1 行。UIA の 12pt = 16 px）
+    const INNER: Bx = (10, 10, 110, 30);
+    /// 8 字（16 px で 128 px）: 0.8 倍弱に縮めれば入る
+    const MID: &str = "設定を保存します";
+    /// 24 字: 0.7 倍に縮めても、元の箱には入らない
+    const LONG: &str = "変更した内容をすべて保存してからこの画面を閉じます";
+
+    /// 白地に、黒い縦線の「文字」が 1 行。`wall` があれば、その x に黒い線（右隣の別の物）。
+    fn canvas(wall: Option<usize>) -> Vec<u8> {
+        let mut px = vec![255u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let text = (INNER.0..INNER.2).contains(&x) && (INNER.1 + 3..INNER.3 - 3).contains(&y) && x % 3 == 0;
+                if text || wall.is_some_and(|wx| (wx..wx + 2).contains(&x)) {
+                    px[(y * W + x) * 4..(y * W + x) * 4 + 3].copy_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        px
+    }
+
+    fn paint(px: &[u8], ja: &str, shrink: Option<f32>, right: usize, down: usize) -> Option<Painted> {
+        paint_with(px, ja, shrink, right, down, (0, 0, INNER.2 + 10, INNER.3 + 10))
+    }
+
+    fn paint_with(
+        px: &[u8],
+        ja: &str,
+        shrink: Option<f32>,
+        right: usize,
+        down: usize,
+        analysis: Bx,
+    ) -> Option<Painted> {
+        let font = Font { family: "Segoe UI".into(), size_pt: 12.0, weight: 400, italic: false };
+        let src = Source {
+            pixels: px,
+            w: W,
+            h: H,
+            inner: INNER,
+            boxes: &[],
+            analysis,
+            layout: (INNER.0, INNER.1, INNER.2 + right, INNER.3 + down),
+            lines: 1,
+            font: Some(&font),
+            fg: None,
+            align: Align::Left,
+            scale: 1.0,
+            web: false,
+            paragraph: false,
+            ocr: false,
+            grow_right: false,
+            size: 1.0,
+            shrink,
+            spill: down,
+            spill_right: right,
+        };
+        Painter::new().unwrap().paint(&src, ja).unwrap()
+    }
+
+    #[test]
+    fn shrinks_by_default_and_can_be_turned_off() {
+        let px = canvas(None);
+        assert!(paint(&px, MID, Some(0.7), 0, 0).is_some_and(|p| !p.spilled));
+        assert!(paint(&px, MID, None, 0, 0).is_none()); // 縮めないなら、伸ばせる所が無いと入らない
+    }
+
+    #[test]
+    fn grows_right_or_down_when_shrinking_is_not_enough() {
+        let px = canvas(None);
+        assert!(paint(&px, LONG, Some(0.7), 0, 0).is_none());
+        assert!(paint(&px, LONG, Some(0.7), 300, 0).is_some_and(|p| p.spilled));
+        assert!(paint(&px, LONG, Some(0.7), 0, 40).is_some_and(|p| p.spilled));
+    }
+
+    #[test]
+    fn background_is_read_only_around_the_text() {
+        // 黒い芯の縦線と、その隣の薄い灰色（文字の縁のアンチエイリアス）。文字の箱 + 余白の外（伸ばしてよい所）は模様
+        let mut px = vec![255u8; W * H * 4];
+        let mut seed = 7u32;
+        for y in 0..H {
+            for x in 0..W {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let in_text = (INNER.0..INNER.2).contains(&x) && (INNER.1 + 3..INNER.3 - 3).contains(&y);
+                let v = if in_text && x % 3 == 0 {
+                    0
+                } else if in_text && x % 3 == 1 {
+                    200
+                } else if x >= INNER.2 + 20 || y >= INNER.3 + 10 {
+                    (seed >> 16) as u8
+                } else {
+                    255
+                };
+                px[(y * W + x) * 4..(y * W + x) * 4 + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        // 和文（2 字）が描かれない箱の右側で、薄い灰色の画素のうち訳で覆われず元の絵が透ける数
+        let left_over = |p: &Painted| {
+            (INNER.1 + 3..INNER.3 - 3)
+                .flat_map(|y| (70..INNER.2).map(move |x| (x, y)))
+                .filter(|&(x, y)| x % 3 == 1 && p.pixels[(y * W + x) * 4 + 3] == 0)
+                .count()
+        };
+        // 伸ばしてよい所まで含めた広い範囲で推し量ると、縁が模様になって、薄い灰色が消し残る（前の誤り）
+        let wide = paint_with(&px, "設定", Some(0.7), 300, 40, (0, 0, W, H)).unwrap();
+        assert!(left_over(&wide) > 0, "広い範囲でも消えている（この試験が誤りを捉えていない）");
+        // 文字の箱 + 余白だけで推し量れば、薄い灰色まで消える
+        let p = paint(&px, "設定", Some(0.7), 300, 40).unwrap();
+        assert_eq!(left_over(&p), 0);
+    }
+
+    #[test]
+    fn does_not_grow_over_the_neighbour() {
+        // 線が無いときに描いた右端を測り、そのすぐ手前に線を置く（線が無ければ線の所まで描く、と確かめた上で）
+        let rightmost = |p: &Painted| (0..W).rev().find(|&x| (0..H).any(|y| p.pixels[(y * W + x) * 4 + 3] != 0));
+        let free = paint(&canvas(None), LONG, Some(0.7), 300, 0).unwrap();
+        let wall = rightmost(&free).unwrap() - 12;
+        assert!(wall > INNER.2 + 20, "線を置く余地が無い: {wall}");
+        // 右へ 300 px 伸ばしてよくても、線の手前で止める（もっと縮めるか、行を増やしてでも）
+        let p = paint(&canvas(Some(wall)), LONG, Some(0.7), 300, 0).expect("縮めて、線の手前まで伸ばせば入る");
+        assert!(rightmost(&p).unwrap() < wall, "線の上に描いた: {:?} >= {wall}", rightmost(&p));
     }
 }

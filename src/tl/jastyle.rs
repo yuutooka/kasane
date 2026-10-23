@@ -146,6 +146,15 @@ pub fn normalize(ja: &str, src: &str, role: &str, house: House) -> String {
         if t.ends_with('。') && !src_t.ends_with('.') {
             t.pop();
         }
+        // ボタンなどの札は依頼の形にしない（役割を伝えられないエンジンは「保存しないでください」と訳す）。
+        // 原文が文（ピリオドで終わる）なら札でも文のまま
+        if !src_t.ends_with(['.', '!', '?']) {
+            if let Some(stem) = t.strip_suffix("しないでください") {
+                t = format!("{stem}しない");
+            } else if let Some(stem) = t.strip_suffix("してください") {
+                t = format!("{stem}する");
+            }
+        }
     }
     if src_t.ends_with("...") || src_t.ends_with('…') {
         for suf in ["...", "…", "・・・", "．．．"] {
@@ -269,6 +278,9 @@ mod tests {
     #[test]
     fn width_spacing_long_vowels() {
         assert_eq!(normalize("Wi-Fiに接続", "", "button", House::Ms), "Wi-Fi に接続");
+        assert_eq!(normalize("保存しないでください", "Don't Save", "button", House::Ms), "保存しない");
+        assert_eq!(normalize("再起動してください", "Restart", "menuitem", House::Ms), "再起動する");
+        assert_eq!(normalize("保存しないでください。", "Please don't save.", "button", House::Ms), "保存しないでください。");
         assert_eq!(normalize("ＵＳＢメモリ", "", "text", House::Ms), "USB メモリ");
         assert_eq!(
             normalize("最終確認日時：本日 午前9時41分", "", "text", House::Ms),

@@ -7,3 +7,5 @@ pub mod erase;
 pub mod render;
 pub mod style;
 pub mod typeset;
+#[cfg(test)]
+mod inkbench;

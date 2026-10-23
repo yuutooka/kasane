@@ -1,7 +1,7 @@
 //! 翻訳メモリ。一度訳した文はアプリごとに覚えておき、次からはすぐ出す（UI は同じ文が何度も出る）。
 //!
 //! キーは tl::tmkey（アプリ×ラベルか本文×正規化した原文）。数字だけ違う文（「3 new messages」と
-//! 「12 new messages」）は数字を穴にした型でも覚える。保存先は `%LOCALAPPDATA%\kasane\tm.jsonl`
+//! 「12 new messages」）は数字を穴にした型でも覚える。保存先は `%USERPROFILE%\.kasane\tm.jsonl`
 //! （1 行 1 件の追記。画面の文字がそのまま残るので、気になる場合は消してよい）。
 //!
 //! 訳ごとにどのエンジンの訳かも覚え、いまのエンジンより質の低いエンジンの訳は使わない
@@ -25,7 +25,7 @@ pub struct Tm {
 pub fn rank(engine: &str) -> u8 {
     match engine {
         "mock" => 0,
-        "local" => 1,
+        "local" | "local-npu" => 1,
         "local-quality" => 2,
         _ => 3,
     }
@@ -112,7 +112,7 @@ fn path() -> Option<String> {
     if let Ok(p) = std::env::var("KASANE_TM") {
         return Some(p);
     }
-    std::env::var("LOCALAPPDATA").ok().map(|d| format!("{d}\\kasane\\tm.jsonl"))
+    Some(crate::panel::dir().join("tm.jsonl").display().to_string())
 }
 
 #[cfg(test)]

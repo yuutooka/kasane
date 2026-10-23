@@ -317,8 +317,10 @@ pub fn fit(
         String::from_utf16_lossy(&u[a..b]).chars().filter(|c| !c.is_whitespace() && !NO_START.contains(*c)).count()
     };
     let mut best: Option<(f32, f32, bool, usize, Vec<usize>)> = None;
-    let scales: Vec<f32> =
-        [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7].into_iter().filter(|s| *s >= min_scale - 1e-3).collect();
+    let scales: Vec<f32> = [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4]
+        .into_iter()
+        .filter(|s| *s >= min_scale - 1e-3)
+        .collect();
     let base: Vec<Measure> = [false, true]
         .iter()
         .map(|&p| make_layout(dw, text, st, st.em, p, maxw).and_then(|l| measure(&l, n)))

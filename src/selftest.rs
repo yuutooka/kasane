@@ -8,9 +8,9 @@ use windows::Win32::Foundation::{
     CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetPixel, ReleaseDC,
-    SelectObject, SetBkMode, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_LEFT, DT_WORDBREAK, FW_NORMAL,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetPixel,
+    InvalidateRect, ReleaseDC, SelectObject, SetBkMode, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DT_LEFT, DT_WORDBREAK, FW_NORMAL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -32,6 +32,8 @@ const TARGET_CLASS: PCWSTR = w!("kasane_selftest_target");
 const COVER_CLASS: PCWSTR = w!("kasane_selftest_cover");
 const EV_HANG: PCWSTR = w!("Local\\kasane_selftest_hang");
 const EV_RAISE: PCWSTR = w!("Local\\kasane_selftest_raise");
+const EV_SHIFT: PCWSTR = w!("Local\\kasane_selftest_shift");
+const EV_EDGE: PCWSTR = w!("Local\\kasane_selftest_edge");
 /// 対象の窓に GDI で直接描く英文（UIA からは読めない。OCR で読む）。
 const GDI_TEXT: &str =
     "kasane selftest target\n\nSave changes to Untitled?\nInventory full\nThe quick brown fox jumps over the lazy dog.";
@@ -43,12 +45,32 @@ const COVER_BG: u32 = 0x00703020;
 
 // ---- 対象の窓（子プロセス） ----
 
-static mut EVENTS: (HANDLE, HANDLE) = (HANDLE(std::ptr::null_mut()), HANDLE(std::ptr::null_mut()));
+static mut EVENTS: (HANDLE, HANDLE, HANDLE, HANDLE) = (
+    HANDLE(std::ptr::null_mut()),
+    HANDLE(std::ptr::null_mut()),
+    HANDLE(std::ptr::null_mut()),
+    HANDLE(std::ptr::null_mut()),
+);
+/// GDI で描く英文のずれ（px）。試験から EV_SHIFT で、ずらす・戻すを切り替える（窓の中身だけが動く）
+static SHIFTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// GDI で描く英文を上へずらして、最初の行の上半分を窓の中身の外へ出す（EV_EDGE で切り替える）
+static AT_EDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 中身をずらす量（px）: 斜め。動きの段が縦横 ±48 px の中で探すので、その中に収める
+fn content_shift(h: HWND) -> (i32, i32) {
+    let s = geom::scale(h);
+    ((24.0 * s).round() as i32, (12.0 * s).round() as i32)
+}
+
+/// 端へのスクロールの量（px）: 上へ。最初の行（窓の中身の上から 24 px）の上半分ほどが窓の中身の外へ出る
+fn edge_shift(h: HWND) -> (i32, i32) {
+    (0, -(24 + (9.0 * geom::scale(h)).round() as i32))
+}
 
 pub fn target() -> i32 {
     unsafe {
         let open = |name| OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE, false, name).unwrap_or_default();
-        EVENTS = (open(EV_HANG), open(EV_RAISE));
+        EVENTS = (open(EV_HANG), open(EV_RAISE), open(EV_SHIFT), open(EV_EDGE));
         let Ok(instance) = GetModuleHandleW(None) else { return 1 };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -121,6 +143,26 @@ unsafe fn add_controls(parent: HWND, instance: HINSTANCE) {
         (w!("BUTTON"), w!("Cancel"), BS_PUSHBUTTON as u32, px(216.0), y0 + px(34.0), px(88.0)),
         (w!("BUTTON"), w!("Don't show this again"), BS_AUTOCHECKBOX as u32, px(24.0), y0 + px(72.0), px(220.0)),
     ];
+    // ユーザーが打った文字の代わり: 入力欄（UIA の Edit）。読まない・訳さない（OCR でも）。右の中ほどに置く
+    // （ほかの訳が右・下へ伸ばす所にかからないように）
+    let edit_x = (c.right as f32 * 0.6) as i32;
+    let edit_y = (c.bottom as f32 * 0.42) as i32;
+    if let Ok(ctl) = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        w!("EDIT"),
+        w!("Typed by the user"),
+        WS_CHILD | WS_VISIBLE,
+        edit_x,
+        edit_y,
+        px(220.0),
+        px(26.0),
+        Some(parent),
+        None,
+        Some(instance),
+        None,
+    ) {
+        SendMessageW(ctl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+    }
     for (class, text, style, x, y, w) in items {
         if let Ok(ctl) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -171,8 +213,15 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             );
             let old = SelectObject(dc, font.into());
             let mut text: Vec<u16> = GDI_TEXT.encode_utf16().collect();
-            r.left += 24;
-            r.top += 24;
+            let (dx, dy) = if SHIFTED.load(std::sync::atomic::Ordering::Relaxed) {
+                content_shift(h)
+            } else if AT_EDGE.load(std::sync::atomic::Ordering::Relaxed) {
+                edge_shift(h)
+            } else {
+                (0, 0)
+            };
+            r.left += 24 + dx;
+            r.top += 24 + dy;
             DrawTextW(dc, &mut text, &mut r, DT_LEFT | DT_WORDBREAK);
             SelectObject(dc, old);
             let _ = DeleteObject(font.into());
@@ -180,7 +229,7 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             LRESULT(0)
         }
         WM_TIMER => {
-            let (hang, raise) = EVENTS;
+            let (hang, raise, shift, edge) = EVENTS;
             if !hang.is_invalid() && WaitForSingleObject(hang, 0) == WAIT_OBJECT_0 {
                 let _ = ResetEvent(hang);
                 std::thread::sleep(Duration::from_millis(HANG_MS));
@@ -188,6 +237,16 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             if !raise.is_invalid() && WaitForSingleObject(raise, 0) == WAIT_OBJECT_0 {
                 let _ = ResetEvent(raise);
                 let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if !shift.is_invalid() && WaitForSingleObject(shift, 0) == WAIT_OBJECT_0 {
+                let _ = ResetEvent(shift);
+                SHIFTED.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = InvalidateRect(Some(h), None, true);
+            }
+            if !edge.is_invalid() && WaitForSingleObject(edge, 0) == WAIT_OBJECT_0 {
+                let _ = ResetEvent(edge);
+                AT_EDGE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = InvalidateRect(Some(h), None, true);
             }
             LRESULT(0)
         }
@@ -366,7 +425,7 @@ pub(crate) fn snapshot(ovs: &Overlays, t: HWND, ov: HWND, path: &std::path::Path
     .join()
     .ok()
     .flatten();
-    ovs.set_excluded_from_capture(t, true);
+    ovs.set_excluded_from_capture(t, !crate::panel::options().capture);
     if let Some((w, h, px)) = shot {
         let mut f = Vec::with_capacity(54 + px.len());
         f.extend_from_slice(b"BM");
@@ -399,12 +458,19 @@ fn overlay_coverage(ovs: &Overlays, t: HWND, ov: HWND, r: Rect) -> f32 {
     .join()
     .ok()
     .flatten();
-    ovs.set_excluded_from_capture(t, true);
+    ovs.set_excluded_from_capture(t, !crate::panel::options().capture);
     let Some(px) = px else { return -1.0 };
     let n = (px.len() / 4).max(1);
     let drawn =
         px.as_chunks::<4>().0.iter().filter(|p| p[3] > 16 || p[0] as u32 + p[1] as u32 + p[2] as u32 > 24).count();
     drawn as f32 / n as f32
+}
+
+/// 動きの段が、そのずれ（`want` = "dx=.. dy=.. "）で訳をずらしたと記録したか（訳ごと・入れ物ごとのどちらでも）。
+fn slid_by(want: &str) -> bool {
+    crate::trace::recent(400)
+        .iter()
+        .any(|e| matches!(e.code, "scroll_move" | "scroll_container") && e.detail.starts_with(want))
 }
 
 fn ms_since(t: Instant) -> f64 {
@@ -431,6 +497,8 @@ pub fn run() -> i32 {
     unsafe {
         let hang = CreateEventW(None, true, false, EV_HANG).expect("CreateEventW");
         let raise = CreateEventW(None, true, false, EV_RAISE).expect("CreateEventW");
+        let shift = CreateEventW(None, true, false, EV_SHIFT).expect("CreateEventW");
+        let edge = CreateEventW(None, true, false, EV_EDGE).expect("CreateEventW");
         let instance = GetModuleHandleW(None).expect("GetModuleHandleW");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -476,6 +544,13 @@ pub fn run() -> i32 {
             }
         };
         let mut readers = Readers::new(translator, Arc::new(Mutex::new(Tm::in_memory())));
+        // 吹き出しの試験のため、はじめは「伸ばさない」設定にする（縮めるのは標準どおり）。あとで標準に戻し、
+        // 同じ訳が空いている所へ伸ばしてその場に描かれることも確かめる
+        let standard = crate::panel::options();
+        crate::panel::set_options(crate::panel::Options {
+            fit: crate::panel::Fit { extend: false, wrap: false, ..standard.fit },
+            ..standard.clone()
+        });
         let mut ovs = Overlays::new();
         // ホットキーを押す時にはツールチップ（最前面の小さな窓）が出ていることが多いので、それを再現しておく
         let f0 = geom::frame_bounds(t).unwrap_or_default();
@@ -631,6 +706,14 @@ pub fn run() -> i32 {
             d > 0.05,
             format!("GDI で描いた文字の {:.0}% に訳の絵（{:.0} ms）", d * 100.0, ms_since(ocr_started)),
         );
+        // 入力欄の文字（ユーザーが打った文字）は、OCR で読めても訳さない
+        let edit = FindWindowExW(Some(t), None, w!("Edit"), None).map(window_rect).unwrap_or_default();
+        let d = overlay_coverage(&ovs, t, ov, edit);
+        rep.check(
+            "入力欄は訳さない",
+            edit.w > 0 && (0.0..0.01).contains(&d),
+            format!("入力欄の {:.1}% に訳の絵", d * 100.0),
+        );
         // 取り込みから外すと、画面の画素には対象そのものが写る（背景はここから読む）
         if screen_ok {
             let excluded = capture::grab(label).unwrap_or_default();
@@ -667,6 +750,34 @@ pub fn run() -> i32 {
             "入らない訳は吹き出しで",
             with - without > 0.15,
             format!("乗せると下の {:.0}%、外すと {:.0}% に絵", with * 100.0, without * 100.0),
+        );
+        // 標準の設定（縮める・右へ伸ばす・下へ伸ばすを同時に探す）に戻すと、同じ訳は吹き出しにせず、空いている
+        // 所へ伸ばしてその場に描く（吹き出しは描き直しで消え、次に読んだときに描き直される）
+        let before = overlay_coverage(&ovs, t, ov, first);
+        crate::panel::set_options(standard.clone());
+        readers.restyle_all();
+        let mut after = before;
+        let placed = pump_until(5000, || {
+            ovs.drain();
+            after = overlay_coverage(&ovs, t, ov, first);
+            after > before + 0.05
+        });
+        ovs.set_fake_cursor(t, Some((first.x + 20, first.y + first.h / 2)));
+        pump(300);
+        let with = overlay_coverage(&ovs, t, ov, under);
+        ovs.set_fake_cursor(t, Some((-30000, -30000)));
+        pump(300);
+        let without = overlay_coverage(&ovs, t, ov, under);
+        rep.check(
+            "入らない訳は伸ばしてその場に",
+            placed && with - without <= 0.15,
+            format!(
+                "文の所の絵 {:.0}% → {:.0}%、乗せると下の {:.0}%（外すと {:.0}%）",
+                before * 100.0,
+                after * 100.0,
+                with * 100.0,
+                without * 100.0
+            ),
         );
         // 見た目の確認用: KASANE_SNAPSHOT=フォルダ を付けると、対象の窓に訳を重ねた絵を保存する
         if let Some(dir) = std::env::var_os("KASANE_SNAPSHOT") {
@@ -725,7 +836,7 @@ pub fn run() -> i32 {
             ovs.set_excluded_from_capture(t, false);
             pump(220);
             let covered = screen_px(cancel.x + cancel.w * 3 / 4, cancel.y + cancel.h / 2);
-            ovs.set_excluded_from_capture(t, true);
+            ovs.set_excluded_from_capture(t, !crate::panel::options().capture);
             rep.check(
                 "かぶさった所は訳も隠れる",
                 near(covered, COVER_BG),
@@ -779,6 +890,61 @@ pub fn run() -> i32 {
         ovs.drain();
         let after = ovs.uploads(t);
         rep.check("動かしても描き直さない", after == uploads_before, format!("貼った回数 {uploads_before} → {after}"));
+        // 窓は動かず、中身（GDI で描いた英文）だけが斜めに動く: 訳は描き直さずに付いてくる（動きの段の縦横の型合わせ。
+        // 読み直しても同じ所に付けられるが、それより前に、隠さずにずらしたことを判定の記録で確かめる）
+        ovs.drain();
+        let uploads_before = ovs.uploads(t);
+        let (dx, dy) = content_shift(t);
+        let c = geom::client_on_screen(t).unwrap_or_default();
+        let line = Rect { x: c.x + 24 + dx, y: c.y + 24 + dy, w: (160.0 * s) as i32, h: (14.0 * s) as i32 };
+        let _ = SetEvent(shift);
+        let want = format!("dx={dx} dy={dy} ");
+        let slid = pump_until(1500, || slid_by(&want));
+        pump(300);
+        ovs.drain();
+        let d = overlay_coverage(&ovs, t, ov, line);
+        let after = ovs.uploads(t);
+        rep.check(
+            "中身が斜めに動いても付いてくる",
+            slid && d > 0.05 && after == uploads_before,
+            format!(
+                "ずらした {}、動いた先の {:.0}% に訳の絵、貼った回数 {uploads_before} → {after}",
+                if slid { "はい" } else { "いいえ" },
+                d * 100.0
+            ),
+        );
+        // 元に戻す（戻るのも同じく付いてくる。次の試験のために落ち着くまで待つ）
+        let _ = SetEvent(shift);
+        pump(800);
+        // 中身が上へスクロールして、最初の行の上半分が見えている範囲（窓の中身）の外へ出る: 訳は端で切れて残り、
+        // 外（題名の帯）には描かない（入れ物の外枠で切る）
+        ovs.drain();
+        let uploads_before = ovs.uploads(t);
+        let (_, ey) = edge_shift(t);
+        let c = geom::client_on_screen(t).unwrap_or_default();
+        let (lw, lh) = ((160.0 * s) as i32, (8.0 * s) as i32);
+        let inside = Rect { x: c.x + 24, y: c.y, w: lw, h: lh };
+        let outside = Rect { x: c.x + 24, y: c.y - lh, w: lw, h: lh };
+        let _ = SetEvent(edge);
+        let want = format!("dx=0 dy={ey} ");
+        let edge_slid = pump_until(1500, || slid_by(&want));
+        pump(300);
+        ovs.drain();
+        let din = overlay_coverage(&ovs, t, ov, inside);
+        let dout = overlay_coverage(&ovs, t, ov, outside);
+        let after = ovs.uploads(t);
+        rep.check(
+            "端で切れても付いてくる",
+            edge_slid && din > 0.05 && dout < 0.01 && after == uploads_before,
+            format!(
+                "ずらした {}、中の {:.0}% と外の {:.1}% に訳の絵、貼った回数 {uploads_before} → {after}",
+                if edge_slid { "はい" } else { "いいえ" },
+                din * 100.0,
+                dout * 100.0
+            ),
+        );
+        let _ = SetEvent(edge);
+        pump(800);
         let start = Instant::now();
         let _ = SetWindowPos(t, None, 0, 0, f.w + 160, f.h + 90, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         let ok = pump_until(1000, || fits(ov, t));

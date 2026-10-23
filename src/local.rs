@@ -1,23 +1,29 @@
-//! ローカルの翻訳モデル（llama.cpp の llama-server を裏で動かす。ネットに文を送らない）。
+//! ローカルの翻訳（ネットに文を送らない）。GPU では llama.cpp の llama-server（Vulkan）、NPU では FastFlowLM を
+//! 裏で動かし、どちらにも OpenAI 互換の HTTP で頼む。
 //!
-//! | 名前 | モデル | 質 | 速さ（この PC、Vulkan、2026-10-04 実測） |
+//! | 名前 | 中身 | 質（評価セット 200 項目） | 速さ（この PC） |
 //! |---|---|---|---|
-//! | `local`（速い） | 短い札・コード混じり → Hy-MT2-1.8B Q4（1.1 GB）、文章 → LFM2-350M ENJP Q8（0.4 GB） | 札は DeepL に近い、文章は意味が通る程度 | 札 0.15〜0.5 秒、段落 0.7 秒 |
-//! | `local-quality` | Hy-MT2-7B Q4（4.6 GB）、画面の全文を背景に | 調査 B で 86.2（使える率 96%） | 1 画面 8 秒前後 |
+//! | `local`（速い） | 札・コード混じり → NPU の Hy-MT2-1.8B、文章 → GPU の LFM2-350M。NPU が無ければ札も GPU の Hy-MT2-1.8B | 64〜67、使える率 87〜89% | 札 0.2 秒、段落 0.55 秒 |
+//! | `local-npu`（GPU を使わない） | 全部 NPU の Hy-MT2-1.8B | 67.5、88.5% | 札 0.2 秒、段落 1.5〜3 秒 |
+//! | `local-quality`（質） | GPU の Hy-MT2-7B（画面の全文を背景に）。NPU があれば下訳を先に出し、7B の訳で差し替える | 86.2、96% | 下訳 0.25 秒、確定は 1 画面 8 秒前後 |
 //!
-//! 振り分けの理由（実測）: LFM2-350M は文章が速くて自然だが、短い札（Save → 救え）とコード混じり
-//! （origin/main → オリジン/メイン）に弱い。Hy-MT2-1.8B は札の役割を書き添えると札が正確（Don't Save →
-//! 保存しない）だが、段落は 2〜3 秒かかり語の取り違え（attachments → アッターント）がある。
-//! 1.8B に画面の文字を背景として渡すと、長い文で背景のほうを訳してしまうので渡さない。
+//! 調査（2026-10-04、docs/handoff/npu/report.md）から:
+//! - NPU は GPU より速くはないが GPU を空ける。ゲームなどで GPU が埋まっていると NPU のほうが速い
+//! - FastFlowLM の Hy-MT2 は 1 本ずつ送る（4 並列は 2.5 倍遅い）。system 文は 1 字も変えない（同じなら前の計算を
+//!   使い回して札が 0.15〜0.25 秒）。役割のヒントを user 文に入れると、ヒントまで訳す。1,024 トークンまで
+//! - 7B には画面の最初の 1 件だけ先に送り（背景の読み込みを 1 回で済ませる）、残りを並列で送る
+//!   （最初の訳 7.1 → 2.4 秒、合計 −12%）
+//! - 小さいモデルは画面まるごとの JSON を壊すので、1 ブロックずつ頼む（調査 B）
 //!
-//! 小さいモデルは画面まるごとの JSON を壊すので、1 ブロックずつ頼む（調査 B）。llama-server は複数の依頼を
-//! 並べて処理できるので、何本か同時に送る。サーバーはジョブオブジェクトに入れ、kasane が落ちても一緒に終わる。
+//! サーバーはジョブオブジェクトに入れ、kasane が落ちても一緒に終わるようにする。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -30,7 +36,7 @@ use windows::Win32::System::JobObjects::{
 use crate::engine::{Engine, ReqBlock, Request};
 use crate::net;
 
-/// 同時に送る依頼の数（llama-server のスロット数と同じ）。
+/// GPU に同時に送る依頼の数（llama-server のスロット数と同じ）。
 const SLOTS: usize = 4;
 /// サーバーの起動を待つ上限。
 const START_TIMEOUT: Duration = Duration::from_secs(90);
@@ -39,66 +45,107 @@ const HY_SMALL: &str = "Hy-MT2-1.8B-Q4_K_M.gguf";
 const HY_LARGE: &str = "Hy-MT2-7B-Q4_K_M.gguf";
 const LFM: &str = "lfm2-enjp-q8.gguf";
 
+/// FastFlowLM のモデル名と、置き場所（`flm_models\models\` の下）のフォルダ名。
+const NPU_MODEL: &str = "hy-mt2-flash:1.8b";
+const NPU_MODEL_DIR: &str = "Hy-MT2-1.8B-NPU2";
+/// NPU に渡す system 文。1 字でも変えると、前の計算が使い回されず毎回 0.45 秒遅くなる（調査）。
+const NPU_SYSTEM: &str = "Translate the user's text from a Windows app or web page into Japanese. Note that you \
+                          should only output the translated result without any additional explanation.";
+/// NPU に送れる長さの目安（英文の文字数。FastFlowLM は 1,024 トークンで打ち切る）。長い文は GPU か諦める。
+const NPU_MAX_CHARS: usize = 1800;
+
 /// ローカルのエンジンの名前か。
 pub fn is_local(name: &str) -> bool {
-    matches!(name, "local" | "local-quality")
+    matches!(name, "local" | "local-npu" | "local-quality")
 }
 
 pub struct Local {
     name: &'static str,
-    /// 札・コード混じり（local）または全部（local-quality）を訳す Hy-MT2
-    hy: Server,
-    /// 文章を訳す LFM2（local だけ）
+    /// GPU の Hy-MT2（local では NPU が無いときの札、local-quality では 7B）
+    hy: Option<Server>,
+    /// GPU の LFM2（local の文章）
     lfm: Option<Server>,
+    /// NPU の Hy-MT2-1.8B（local の札・local-npu の全部・local-quality の下訳）
+    npu: Option<Npu>,
 }
 
 impl Local {
     pub fn new(name: &str) -> Result<Self, String> {
-        let (name, files): (&'static str, &[&str]) = match name {
-            "local" => ("local", &[HY_SMALL, LFM]),
-            "local-quality" => ("local-quality", &[HY_LARGE]),
+        let npu_ok = Npu::available();
+        let (name, gpu_files, use_npu): (&'static str, Vec<&str>, bool) = match name {
+            "local" if npu_ok => ("local", vec![LFM], true),
+            "local" => ("local", vec![HY_SMALL, LFM], false),
+            "local-npu" if npu_ok => ("local-npu", vec![], true),
+            "local-npu" => {
+                return Err(format!(
+                    "NPU の翻訳（FastFlowLM と Hy-MT2-1.8B）がありません: {}",
+                    crate::panel::dir().join("flm").display()
+                ))
+            }
+            "local-quality" => ("local-quality", vec![HY_LARGE], npu_ok),
             other => return Err(format!("知らないエンジンです: {other}")),
         };
-        let paths: Vec<String> = files.iter().map(|f| format!("{}\\{f}", models_dir())).collect();
-        if let Some(missing) = paths.iter().find(|p| !std::path::Path::new(p).exists()) {
+        let paths: Vec<String> = gpu_files.iter().map(|f| models_dir().join(f).display().to_string()).collect();
+        if let Some(missing) = paths.iter().find(|p| !Path::new(p).exists()) {
             return Err(format!("モデルがありません: {missing}"));
         }
-        println!("ローカルの翻訳モデル（{}）を読み込んでいます…", files.join(" と "));
+        let mut what: Vec<String> = gpu_files.iter().map(|f| format!("GPU: {f}")).collect();
+        if use_npu {
+            what.push(format!("NPU: {NPU_MODEL}"));
+        }
+        println!("ローカルの翻訳モデル（{}）を読み込んでいます…", what.join("、"));
         let started = Instant::now();
-        // 2 つあれば同時に読み込む
-        let mut servers: Vec<Result<Server, String>> = std::thread::scope(|s| {
-            let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || Server::start(p))).collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("読み込みの途中で落ちました".into()))).collect()
+        // サーバーは同時に起こす
+        let (mut gpu, npu) = std::thread::scope(|s| {
+            let npu = use_npu.then(|| s.spawn(Npu::start));
+            let gpu: Vec<_> = paths.iter().map(|p| s.spawn(move || Server::start(p))).collect();
+            let gpu: Vec<Result<Server, String>> = gpu
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("読み込みの途中で落ちました".into())))
+                .collect();
+            let npu = npu.map(|h| h.join().unwrap_or_else(|_| Err("NPU の読み込みの途中で落ちました".into())));
+            (gpu, npu)
         });
-        let lfm = if servers.len() > 1 { Some(servers.pop().expect("two servers")?) } else { None };
-        let hy = servers.pop().expect("one server")?;
+        let npu = match npu {
+            Some(Ok(n)) => Some(n),
+            // NPU が起きなくても、GPU だけで動けるなら動く（local-npu だけは動けない）
+            Some(Err(e)) if name == "local-npu" => return Err(e),
+            Some(Err(e)) => {
+                println!("  NPU を使えません（GPU だけで訳します）: {e}");
+                None
+            }
+            None => None,
+        };
+        let (hy, lfm) = match name {
+            "local" if gpu.len() == 2 => {
+                let lfm = gpu.pop().expect("two servers")?;
+                (Some(gpu.pop().expect("two servers")?), Some(lfm))
+            }
+            "local" => (None, Some(gpu.pop().expect("one server")?)),
+            "local-quality" => (Some(gpu.pop().expect("one server")?), None),
+            _ => (None, None),
+        };
+        if name == "local" && npu.is_none() && hy.is_none() {
+            // NPU があるつもりで GPU の 1.8B を読み込まなかったが、NPU が起きなかった
+            return Err("NPU が起動しませんでした。ローカル・速いを使うには GPU の Hy-MT2-1.8B が要ります".into());
+        }
         println!("  準備できました（{:.1} 秒）", started.elapsed().as_secs_f64());
-        Ok(Self { name, hy, lfm })
+        Ok(Self { name, hy, lfm, npu })
     }
 
-    /// 1 ブロックを訳す。
-    fn one(&self, req: &Request, b: &ReqBlock) -> Result<String, String> {
-        if let Some(lfm) = self.lfm.as_ref().filter(|_| is_prose(b)) {
-            return lfm.chat(&json!({
-                "messages": [
-                    { "role": "system", "content": "Translate to Japanese." },
-                    { "role": "user", "content": b.text },
-                ],
-                "max_tokens": max_tokens(&b.text),
-                "temperature": 0.5, "min_p": 0.1, "repeat_penalty": 1.05, "seed": 1,
-            }));
-        }
-        if self.lfm.is_some() {
-            // 速いほう: 背景なしで、札の役割だけ書き添える
-            let content = format!(
-                "Translate the following {} from a Windows app into Japanese. Note that you should only output the \
-                 translated result without any additional explanation:\n\n{}",
-                role_hint(b.role).trim_start_matches("an ").trim_start_matches("a "),
-                b.text
-            );
-            return self.hy.chat(&hy_body(&content, &b.text));
-        }
-        // 質のほう: 画面の全文を背景に（どのブロックでも同じ前置きなので、サーバーが使い回せる: 調査 B）
+    /// GPU の Hy-MT2-1.8B（NPU が無いときの札）: 背景なしで、札の役割だけ書き添える。
+    fn hy_label(&self, hy: &Server, b: &ReqBlock) -> Result<String, String> {
+        let content = format!(
+            "Translate the following {} from a Windows app into Japanese. Note that you should only output the \
+             translated result without any additional explanation:\n\n{}",
+            role_hint(b.role).trim_start_matches("an ").trim_start_matches("a "),
+            b.text
+        );
+        hy.chat(&hy_body(&content, &b.text))
+    }
+
+    /// GPU の Hy-MT2-7B: 画面の全文を背景に（どのブロックでも同じ前置きなので、サーバーが使い回せる: 調査 B）。
+    fn hy_quality(&self, hy: &Server, req: &Request, b: &ReqBlock) -> Result<String, String> {
         let all: Vec<&str> = req.blocks.iter().take(40).map(|o| o.text.as_str()).collect();
         let content = format!(
             "[Background Information]\nApp: {}; window title: \"{}\"; kind: {}. Style: {}. Keep product names, file \
@@ -113,7 +160,7 @@ impl Local {
             role_hint(b.role),
             b.text
         );
-        let ja = self.hy.chat(&hy_body(&content, &b.text))?;
+        let ja = hy.chat(&hy_body(&content, &b.text))?;
         if too_long(&ja, &b.text) {
             // 背景まで訳してしまった: 背景なしで頼み直す
             let plain = format!(
@@ -121,9 +168,21 @@ impl Local {
                  result without any additional explanation:\n\n{}",
                 b.text
             );
-            return self.hy.chat(&hy_body(&plain, &b.text));
+            return hy.chat(&hy_body(&plain, &b.text));
         }
         Ok(ja)
+    }
+
+    /// GPU の LFM2: 「Translate to Japanese.」と本文だけ。
+    fn lfm(&self, lfm: &Server, b: &ReqBlock) -> Result<String, String> {
+        lfm.chat(&json!({
+            "messages": [
+                { "role": "system", "content": "Translate to Japanese." },
+                { "role": "user", "content": b.text },
+            ],
+            "max_tokens": max_tokens(&b.text),
+            "temperature": 0.5, "min_p": 0.1, "repeat_penalty": 1.05, "seed": 1,
+        }))
     }
 }
 
@@ -135,36 +194,120 @@ fn is_prose(b: &ReqBlock) -> bool {
         && !b.text.contains(['`', '/', '\\', '_', '<', '>', '{', '}', '='])
 }
 
+/// 訳した結果 1 つ（ブロックの番号, 訳か失敗, 下訳か）。
+type Done = (u32, Result<String, String>, bool);
+
+/// `items` を `n` 本で並べて訳し、結果を `tx` に送る（このスレッドで待つ）。
+fn pool<'a>(
+    items: Vec<&'a ReqBlock>,
+    n: usize,
+    draft: bool,
+    tx: &Sender<Done>,
+    f: &(dyn Fn(&ReqBlock) -> Result<String, String> + Sync),
+) {
+    let queue: Mutex<VecDeque<&ReqBlock>> = Mutex::new(items.into());
+    std::thread::scope(|s| {
+        for _ in 0..n.max(1) {
+            let (queue, tx) = (&queue, tx.clone());
+            s.spawn(move || {
+                while let Some(b) = queue.lock().ok().and_then(|mut q| q.pop_front()) {
+                    if tx.send((b.id, f(b), draft)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+}
+
 impl Engine for Local {
     fn name(&self) -> &'static str {
         self.name
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str)) -> Result<(), String> {
-        let todo: Mutex<VecDeque<&ReqBlock>> = Mutex::new(req.blocks.iter().filter(|b| !b.ctx).collect());
-        let total = todo.lock().map(|q| q.len()).unwrap_or(0);
-        let (tx, rx) = mpsc::channel::<(u32, Result<String, String>)>();
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+        let todo: Vec<&ReqBlock> = req.blocks.iter().filter(|b| !b.ctx).collect();
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::channel::<Done>();
+        // 確定の訳が届いたブロック（下訳はもう要らない）
+        let finished: Mutex<HashSet<u32>> = Mutex::new(HashSet::new());
         let this = &*self;
         let mut first_error = None;
         std::thread::scope(|s| {
-            for _ in 0..SLOTS.min(total) {
-                let (tx, todo) = (tx.clone(), &todo);
-                s.spawn(move || {
-                    while let Some(b) = todo.lock().ok().and_then(|mut q| q.pop_front()) {
-                        if tx.send((b.id, this.one(req, b))).is_err() {
-                            break;
-                        }
+            match this.name {
+                // 速い: 札は NPU（1 本ずつ）、文章は GPU の LFM2（並列）。NPU が無ければ札も GPU
+                "local" => {
+                    let (prose, labels): (Vec<&ReqBlock>, Vec<&ReqBlock>) = todo.iter().partition(|b| is_prose(b));
+                    if let Some(lfm) = &this.lfm {
+                        let tx = tx.clone();
+                        s.spawn(move || pool(prose, SLOTS, false, &tx, &|b| this.lfm(lfm, b)));
                     }
-                });
+                    let tx = tx.clone();
+                    s.spawn(move || match (&this.npu, &this.hy) {
+                        (Some(npu), _) => pool(labels, 1, false, &tx, &|b| npu.translate(&b.text)),
+                        (None, Some(hy)) => pool(labels, SLOTS, false, &tx, &|b| this.hy_label(hy, b)),
+                        (None, None) => {}
+                    });
+                }
+                // GPU を使わない: 全部 NPU で 1 本ずつ
+                "local-npu" => {
+                    if let Some(npu) = &this.npu {
+                        let (todo, tx) = (todo.clone(), tx.clone());
+                        s.spawn(move || pool(todo, 1, false, &tx, &|b| npu.translate(&b.text)));
+                    }
+                }
+                // 質: GPU の 7B（最初の 1 件だけ先に送り、背景の読み込みを済ませてから残りを並列）。
+                // NPU があれば、その間に下訳を 1 本ずつ出す（確定したブロックは飛ばす）
+                _ => {
+                    if let Some(npu) = &this.npu {
+                        let (todo, tx, finished) = (todo.clone(), tx.clone(), &finished);
+                        s.spawn(move || {
+                            for b in todo {
+                                if finished.lock().is_ok_and(|f| f.contains(&b.id))
+                                    || b.text.chars().count() > NPU_MAX_CHARS
+                                {
+                                    continue;
+                                }
+                                if tx.send((b.id, npu.translate(&b.text), true)).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    if let Some(hy) = &this.hy {
+                        let (todo, tx) = (todo.clone(), tx.clone());
+                        s.spawn(move || {
+                            let mut rest = todo;
+                            let first = rest.remove(0);
+                            if tx.send((first.id, this.hy_quality(hy, req, first), false)).is_err() {
+                                return;
+                            }
+                            pool(rest, SLOTS, false, &tx, &|b| this.hy_quality(hy, req, b));
+                        });
+                    }
+                }
             }
             drop(tx);
-            // 届いた順に知らせる（待たずに 1 つずつ描ける）
-            for (id, result) in rx {
+            // 届いた順に知らせる（待たずに 1 つずつ描ける）。確定のあとの下訳は捨てる
+            for (id, result, draft) in rx {
                 match result {
-                    Ok(ja) => on(&[id], ja.trim()),
-                    Err(e) => {
+                    Ok(ja) if draft => {
+                        if !finished.lock().is_ok_and(|f| f.contains(&id)) {
+                            on(&[id], ja.trim(), true);
+                        }
+                    }
+                    Ok(ja) => {
+                        if let Ok(mut f) = finished.lock() {
+                            f.insert(id);
+                        }
+                        on(&[id], ja.trim(), false);
+                    }
+                    Err(e) if !draft => {
                         first_error.get_or_insert(e);
                     }
+                    Err(_) => {} // 下訳の失敗は気にしない（確定の訳が来る）
                 }
             }
         });
@@ -218,93 +361,66 @@ fn style(kind: &str) -> &'static str {
     }
 }
 
-/// モデルの置き場所（環境変数 KASANE_MODELS があればそこ）。
-fn models_dir() -> String {
-    std::env::var("KASANE_MODELS")
-        .unwrap_or_else(|_| format!("{}\\kasane\\models", std::env::var("LOCALAPPDATA").unwrap_or_default()))
+/// GPU のモデルの置き場所（環境変数 KASANE_MODELS があればそこ）。
+fn models_dir() -> PathBuf {
+    std::env::var("KASANE_MODELS").map(PathBuf::from).unwrap_or_else(|_| crate::panel::dir().join("models"))
 }
 
 /// llama-server の場所（環境変数 KASANE_LLAMA があればそれ）。
-fn server_exe() -> String {
-    std::env::var("KASANE_LLAMA").unwrap_or_else(|_| {
-        format!("{}\\kasane\\llama\\llama-server.exe", std::env::var("LOCALAPPDATA").unwrap_or_default())
-    })
+fn server_exe() -> PathBuf {
+    std::env::var("KASANE_LLAMA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| crate::panel::dir().join("llama").join("llama-server.exe"))
 }
 
-/// 裏で動かす llama-server。drop で終わらせる。
-struct Server {
+/// 裏で動かすプロセス 1 つ。drop で終わらせる。
+struct Proc {
     child: Child,
     job: HANDLE,
-    port: u16,
 }
 
 // HANDLE はスレッドをまたいでよい（ジョブを閉じるだけ）
-unsafe impl Send for Server {}
-unsafe impl Sync for Server {}
+unsafe impl Send for Proc {}
+unsafe impl Sync for Proc {}
 
-impl Server {
-    fn start(model: &str) -> Result<Self, String> {
-        let exe = server_exe();
-        let port = free_port()?;
-        let log = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\kasane\\llama-server.log")).unwrap_or_default();
-        let out = std::fs::File::create(&log).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+impl Proc {
+    fn spawn(mut cmd: Command, log: &Path, what: &str) -> Result<Self, String> {
+        let out = std::fs::File::create(log).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let child = Command::new(&exe)
-            .args(["-m", model, "--port", &port.to_string(), "--host", "127.0.0.1"])
-            .args(["-np", &SLOTS.to_string(), "-c", &(4096 * SLOTS).to_string()])
-            // GPU（Vulkan）に全部載せる。載せられなければ CPU で動く
-            .args(["--jinja", "-ngl", "99", "--no-webui", "-t", "8"])
-            .current_dir(std::path::Path::new(&exe).parent().unwrap_or(std::path::Path::new(".")))
+        let child = cmd
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("llama-server を起動できません（{exe}）: {e}"))?;
+            .map_err(|e| format!("{what} を起動できません: {e}"))?;
         let job = unsafe { tie_to_kasane(&child) };
-        let mut server = Self { child, job, port };
+        Ok(Self { child, job })
+    }
+
+    /// `ready` が true を返すまで待つ。プロセスが終わった・時間切れならエラー。
+    fn wait_ready(&mut self, what: &str, log: &Path, mut ready: impl FnMut() -> bool) -> Result<(), String> {
         let started = Instant::now();
         loop {
-            if let Ok((200, body)) = net::get_local(port, "/health") {
-                if body.contains("ok") {
-                    break;
-                }
+            if ready() {
+                return Ok(());
             }
-            if let Ok(Some(status)) = server.child.try_wait() {
-                return Err(format!("llama-server が終了しました（{status}）。ログ: {log}"));
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Err(format!("{what} が終了しました（{status}）。ログ: {}", log.display()));
             }
             if started.elapsed() > START_TIMEOUT {
-                let _ = server.child.kill();
                 return Err(format!(
-                    "llama-server が {} 秒たっても準備できません。ログ: {log}",
-                    START_TIMEOUT.as_secs()
+                    "{what} が {} 秒たっても準備できません。ログ: {}",
+                    START_TIMEOUT.as_secs(),
+                    log.display()
                 ));
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        // 1 回訳させて温めておく（最初の依頼だけ遅くならないように）
-        let _ = server.chat(&hy_body("Translate the following text into Japanese:\n\nHello", "Hello"));
-        Ok(server)
-    }
-
-    /// 1 回の会話の答え。
-    fn chat(&self, body: &Value) -> Result<String, String> {
-        let (status, text) = net::post_local(self.port, "/v1/chat/completions", &body.to_string())?;
-        if status != 200 {
-            return Err(format!(
-                "llama-server がエラーを返しました（{status}）: {}",
-                text.chars().take(200).collect::<String>()
-            ));
-        }
-        let v: Value = serde_json::from_str(&text).map_err(|e| format!("llama-server の応答を読めません: {e}"))?;
-        v["choices"][0]["message"]["content"]
-            .as_str()
-            .map(|s| s.trim().to_string())
-            .ok_or_else(|| "llama-server の応答に訳がありません".to_string())
     }
 }
 
-impl Drop for Server {
+impl Drop for Proc {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -314,6 +430,111 @@ impl Drop for Server {
             }
         }
     }
+}
+
+/// GPU の llama-server。
+struct Server {
+    _proc: Proc,
+    port: u16,
+}
+
+impl Server {
+    fn start(model: &str) -> Result<Self, String> {
+        let exe = server_exe();
+        let port = free_port()?;
+        let stem = Path::new(model).file_stem().and_then(|s| s.to_str()).unwrap_or("llama");
+        let log = crate::panel::dir().join(format!("llama-server-{stem}.log"));
+        let mut cmd = Command::new(&exe);
+        cmd.args(["-m", model, "--port", &port.to_string(), "--host", "127.0.0.1"])
+            .args(["-np", &SLOTS.to_string(), "-c", &(4096 * SLOTS).to_string()])
+            // GPU（Vulkan）に全部載せる。載せられなければ CPU で動く
+            .args(["--jinja", "-ngl", "99", "--no-webui", "-t", "8"])
+            .current_dir(exe.parent().unwrap_or(Path::new(".")));
+        let mut proc = Proc::spawn(cmd, &log, &format!("llama-server（{}）", exe.display()))?;
+        proc.wait_ready("llama-server", &log, || {
+            net::get_local(port, "/health").is_ok_and(|(status, body)| status == 200 && body.contains("ok"))
+        })?;
+        let server = Self { _proc: proc, port };
+        // 1 回訳させて温めておく（最初の依頼だけ遅くならないように）
+        let _ = server.chat(&hy_body("Translate the following text into Japanese:\n\nHello", "Hello"));
+        Ok(server)
+    }
+
+    /// 1 回の会話の答え。
+    fn chat(&self, body: &Value) -> Result<String, String> {
+        chat(self.port, "llama-server", body)
+    }
+}
+
+/// NPU の FastFlowLM（Hy-MT2-1.8B）。1 本ずつしか訳さない（並べると遅くなる）。
+struct Npu {
+    _proc: Proc,
+    port: u16,
+    one_at_a_time: Mutex<()>,
+}
+
+impl Npu {
+    fn exe() -> PathBuf {
+        crate::panel::dir().join("flm").join("flm.exe")
+    }
+
+    fn models() -> PathBuf {
+        crate::panel::dir().join("flm_models")
+    }
+
+    /// FastFlowLM とモデルがあるか（NPU のドライバーは起動してみて確かめる）。
+    fn available() -> bool {
+        Self::exe().exists() && Self::models().join("models").join(NPU_MODEL_DIR).exists()
+    }
+
+    fn start() -> Result<Self, String> {
+        let port = free_port()?;
+        let log = crate::panel::dir().join("flm.log");
+        let mut cmd = Command::new(Self::exe());
+        cmd.args(["serve", NPU_MODEL, "--port", &port.to_string(), "--host", "127.0.0.1", "--quiet"])
+            .env("FLM_MODEL_PATH", Self::models())
+            .current_dir(Self::exe().parent().unwrap_or(Path::new(".")));
+        let mut proc = Proc::spawn(cmd, &log, "FastFlowLM")?;
+        // FastFlowLM に /health は無い。/api/version が返れば準備できている
+        proc.wait_ready("FastFlowLM", &log, || net::get_local(port, "/api/version").is_ok_and(|(s, _)| s == 200))?;
+        let npu = Self { _proc: proc, port, one_at_a_time: Mutex::new(()) };
+        // 1 回訳させて温めておく（長く放っておいたあとの 1 件目は 2 秒かかる: 調査）
+        let _ = npu.translate("Hello");
+        Ok(npu)
+    }
+
+    fn translate(&self, text: &str) -> Result<String, String> {
+        if text.chars().count() > NPU_MAX_CHARS {
+            return Err("NPU には長すぎる文です（FastFlowLM は 1,024 トークンまで）".into());
+        }
+        let _one = self.one_at_a_time.lock().map_err(|_| "NPU の順番待ちが壊れました".to_string())?;
+        chat(
+            self.port,
+            "FastFlowLM",
+            &json!({
+                "model": NPU_MODEL,
+                "messages": [
+                    { "role": "system", "content": NPU_SYSTEM },
+                    { "role": "user", "content": text },
+                ],
+                "max_tokens": max_tokens(text),
+                "temperature": 0.7, "top_p": 0.6, "top_k": 20,
+            }),
+        )
+    }
+}
+
+/// OpenAI 互換の会話を 1 回して、答えの文を返す。
+fn chat(port: u16, what: &str, body: &Value) -> Result<String, String> {
+    let (status, text) = net::post_local(port, "/v1/chat/completions", &body.to_string())?;
+    if status != 200 {
+        return Err(format!("{what} がエラーを返しました（{status}）: {}", text.chars().take(200).collect::<String>()));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{what} の応答を読めません: {e}"))?;
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| format!("{what} の応答に訳がありません"))
 }
 
 /// サーバーをジョブオブジェクトに入れる。kasane が終わる（落ちる）とジョブが閉じ、サーバーも終わる。
@@ -351,7 +572,7 @@ mod tests {
         assert!(!too_long("保存しますか?", "Save changes?"));
         assert!(too_long(&"あ".repeat(200), "Save"));
         assert!(too_long("[Source Text] 保存", "Save"));
-        assert!(is_local("local") && is_local("local-quality") && !is_local("deepl"));
+        assert!(is_local("local") && is_local("local-npu") && is_local("local-quality") && !is_local("deepl"));
         let b = |role, text: &str| ReqBlock { id: 1, role, text: text.into(), max: None, ctx: false, ja: None };
         assert!(is_prose(&b("text", "The first sync can take a while if you have many files.")));
         assert!(!is_prose(&b("button", "Save changes to the current document before closing it now")));

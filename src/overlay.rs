@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2, IDCompositionVisual3,
 };
@@ -34,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::geom::{self, Rect};
 use crate::gfx::{rgba, Corner, Gfx};
 use crate::look::render::Painted;
+use crate::panel::Mode;
 
 /// メインのスレッドへ: 知らせ（Event）が届いている。
 pub const WM_APP_WAKE: u32 = WM_APP + 10;
@@ -125,6 +127,25 @@ pub enum Cmd {
         y: i32,
         painted: Painted,
         hover: Rect,
+        /// 文字の箱の下にはみ出した訳（ほかの訳より手前に置く）
+        top: bool,
+        /// 置く入れ物（0 = 窓そのもの。それ以外は Container で作った入れ物の子にして、その外枠で切る）
+        container: u32,
+    },
+    /// 入れ物（見えている範囲: 文書・ブラウザの表示域など）を作る・外枠を直す。`clip` は窓の枠からの相対。
+    Container {
+        id: u32,
+        clip: Rect,
+    },
+    /// 入れ物の中身をまとめてずらす（中に置いた訳を全部、1 回で。外枠は動かない）。
+    ScrollContainer {
+        id: u32,
+        dx: i32,
+        dy: i32,
+    },
+    /// 入れ物を片付ける（中に置いた訳も）。
+    RemoveContainer {
+        id: u32,
     },
     /// 吹き出し: 文の右上に小さな印を出し、`hover` にカーソルが入ると和訳の吹き出しを見せる
     /// （0.8 倍でも枠に入らなかった文など）。
@@ -280,6 +301,15 @@ impl Overlays {
     /// 外したままだと画素で描画を確かめられないので、自動テストのときだけ外さない。
     pub fn set_excluded_from_capture(&self, target: HWND, on: bool) {
         self.post(target, WM_APP_EXCLUDE, on as usize, 0);
+    }
+
+    /// すべてのオーバーレイを、画面の取り込みから外す / 写す（操作パネルの「録画に写す」）。
+    pub fn set_excluded_all(&self, on: bool) {
+        for h in self.live.values() {
+            unsafe {
+                let _ = PostThreadMessageW(h.tid, WM_APP_EXCLUDE, WPARAM(on as usize), LPARAM(0));
+            }
+        }
     }
 
     /// テスト用: カーソルがここにあることにする（None で本物のカーソルに戻す）。画面の物理 px。
@@ -557,7 +587,96 @@ struct BlockVisual {
     hovered: bool,
     /// 下の画素が変わったので隠している
     paused: bool,
+    /// いま見せているか（不透明度の行き先）。吹き出しは印と吹き出しそれぞれ
+    shown: bool,
+    chip_shown: bool,
+    /// 下にはみ出した訳（手前の層にある）
+    top: bool,
+    /// 置いた入れ物（0 = 窓そのもの。吹き出しと待ちの線はいつも 0）
+    container: u32,
     kind: Kind,
+}
+
+/// 入れ物 1 つ: ふつうの訳の層と手前の層に 1 つずつ親の visual を置き、どちらも見えている範囲で切る。
+/// 子の訳の位置は、この親からの相対（= 窓の座標 − ずらした量）。
+struct ContainerVisual {
+    normal: IDCompositionVisual2,
+    top: IDCompositionVisual2,
+    /// 見えている範囲（窓の座標）
+    clip: Rect,
+    /// 中身をずらした量の積み上げ（親の visual の位置）
+    ox: i32,
+    oy: i32,
+}
+
+impl ContainerVisual {
+    /// 親の位置と、切る範囲（親からの相対）を当てはめる。
+    fn place(&self) -> Result<()> {
+        let r = D2D_RECT_F {
+            left: (self.clip.x - self.ox) as f32,
+            top: (self.clip.y - self.oy) as f32,
+            right: (self.clip.x + self.clip.w - self.ox) as f32,
+            bottom: (self.clip.y + self.clip.h - self.oy) as f32,
+        };
+        unsafe {
+            for v in [&self.normal, &self.top] {
+                v.SetOffsetX2(self.ox as f32)?;
+                v.SetOffsetY2(self.oy as f32)?;
+                v.SetClip2(&r)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 見せ方（Ctrl+Alt+M）・マウス・隠しているかから、見せるべきか（訳か印, 吹き出し）。
+fn desired(b: &BlockVisual, mode: Mode) -> (bool, bool) {
+    if b.paused || mode == Mode::Off {
+        return (false, false);
+    }
+    match b.kind {
+        Kind::Translation => {
+            let on = match mode {
+                Mode::Replace => !b.hovered,
+                Mode::Always => true,
+                Mode::Hover => b.hovered,
+                Mode::Off => false,
+            };
+            (on, false)
+        }
+        Kind::Note { .. } => (true, b.hovered),
+        Kind::Pending => (true, false),
+    }
+}
+
+/// 見せるべき状態に合わせる（`seconds` 秒でフェード。0 ならすぐ）。変えたら true。Commit は呼び出し側。
+fn sync(dcomp: &IDCompositionDesktopDevice, b: &mut BlockVisual, mode: Mode, seconds: f64) -> bool {
+    if matches!(b.kind, Kind::Pending) {
+        return false; // 待ちの線は自分で明滅している
+    }
+    let (want, chip) = desired(b, mode);
+    let set = |v: &IDCompositionVisual3, on: bool| unsafe {
+        if seconds <= 0.0 {
+            let _ = v.SetOpacity2(if on { 1.0 } else { 0.0 });
+        } else {
+            let (from, to) = if on { (0.0, 1.0) } else { (1.0, 0.0) };
+            let _ = fade(dcomp, v, from, to, seconds);
+        }
+    };
+    let mut changed = false;
+    if want != b.shown {
+        set(&b.visual3, want);
+        b.shown = want;
+        changed = true;
+    }
+    if let Kind::Note { chip3, .. } = &b.kind {
+        if chip != b.chip_shown {
+            set(chip3, chip);
+            b.chip_shown = chip;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 出しているものの種類。マウスを乗せたときの動きが違う。
@@ -586,10 +705,14 @@ struct State {
     root3: IDCompositionVisual3,
     /// 訳を載せる層と、括弧を載せる層（括弧が手前）
     blocks_layer: IDCompositionVisual2,
+    /// 下にはみ出した訳の層（ふつうの訳より手前、吹き出しより奥）
+    top_layer: IDCompositionVisual2,
     /// 吹き出しの層（訳より手前）
     notes_layer: IDCompositionVisual2,
     corners_layer: IDCompositionVisual3,
     blocks: HashMap<u64, BlockVisual>,
+    /// 入れ物（0 = 窓そのものは持たない。層に直接置く）
+    containers: HashMap<u32, ContainerVisual>,
     corners: Vec<CornerVisual>,
     frame: Rect,
     scale: f32,
@@ -648,7 +771,8 @@ impl State {
         let err = |e: windows::core::Error| e.to_string();
         unsafe {
             SetLayeredWindowAttributes(ov, COLORREF(0), 255, LWA_ALPHA).map_err(err)?;
-            exclude_from_capture(ov, true);
+            // 録画・スクリーンショットに写さない（操作パネルで「写す」にしていなければ）
+            exclude_from_capture(ov, !crate::panel::options().capture);
             let gfx = Gfx::new().map_err(err)?;
             let target = gfx.target_for(ov).map_err(err)?;
             let root = gfx.dcomp.CreateVisual().map_err(err)?;
@@ -656,10 +780,12 @@ impl State {
             root3.SetOpacity2(0.0).map_err(err)?;
             target.SetRoot(&root).map_err(err)?;
             let blocks_layer = gfx.dcomp.CreateVisual().map_err(err)?;
+            let top_layer = gfx.dcomp.CreateVisual().map_err(err)?;
             let notes_layer = gfx.dcomp.CreateVisual().map_err(err)?;
             let corners_layer: IDCompositionVisual3 = gfx.dcomp.CreateVisual().and_then(|v| v.cast()).map_err(err)?;
             // (false, None) = 兄弟の一番手前。(true, None) だと一番奥に入る（DComp の仕様）
             root.AddVisual(&blocks_layer, false, None).map_err(err)?;
+            root.AddVisual(&top_layer, false, None).map_err(err)?;
             root.AddVisual(&notes_layer, false, None).map_err(err)?;
             root.AddVisual(&corners_layer, false, None).map_err(err)?;
             let mut st = State {
@@ -670,9 +796,11 @@ impl State {
                 _root: root,
                 root3,
                 blocks_layer,
+                top_layer,
                 notes_layer,
                 corners_layer,
                 blocks: HashMap::new(),
+                containers: HashMap::new(),
                 corners: Vec::new(),
                 frame,
                 scale: 0.0,
@@ -719,11 +847,18 @@ impl State {
     fn apply(&mut self, batch: Vec<Cmd>) -> (usize, u64) {
         for cmd in batch {
             match cmd {
-                Cmd::Show { key, x, y, painted, hover } => {
-                    if let Err(e) = self.show(key, x, y, painted, hover) {
+                Cmd::Show { key, x, y, painted, hover, top, container } => {
+                    if let Err(e) = self.show(key, (x, y), painted, hover, top, container) {
                         eprintln!("訳を出せません: {e}");
                     }
                 }
+                Cmd::Container { id, clip } => {
+                    if let Err(e) = self.container(id, clip) {
+                        eprintln!("入れ物を作れません: {e}");
+                    }
+                }
+                Cmd::ScrollContainer { id, dx, dy } => self.scroll_container(id, dx, dy),
+                Cmd::RemoveContainer { id } => self.remove_container(id),
                 Cmd::Note { key, x, y, marker, chip_x, chip_y, chip, hover } => {
                     if let Err(e) = self.note(key, (x, y, marker), (chip_x, chip_y, chip), hover) {
                         eprintln!("吹き出しを出せません: {e}");
@@ -736,14 +871,15 @@ impl State {
                 }
                 Cmd::Pause { key, paused } => self.pause(key, paused),
                 Cmd::Move { key, dx, dy } => {
+                    let (ox, oy) = self.blocks.get(&key).map_or((0, 0), |b| self.origin(b.container));
                     if let Some(b) = self.blocks.get_mut(&key) {
                         b.x += dx;
                         b.y += dy;
                         b.hover.x += dx;
                         b.hover.y += dy;
                         unsafe {
-                            let _ = b.visual.SetOffsetX2(b.x as f32);
-                            let _ = b.visual.SetOffsetY2(b.y as f32);
+                            let _ = b.visual.SetOffsetX2((b.x - ox) as f32);
+                            let _ = b.visual.SetOffsetY2((b.y - oy) as f32);
                             if let Kind::Note { chip, x, y, .. } = &mut b.kind {
                                 *x += dx;
                                 *y += dy;
@@ -753,21 +889,7 @@ impl State {
                         }
                     }
                 }
-                Cmd::Remove { key } => {
-                    if let Some(b) = self.blocks.remove(&key) {
-                        unsafe {
-                            match &b.kind {
-                                Kind::Note { chip, .. } => {
-                                    let _ = self.notes_layer.RemoveVisual(&b.visual);
-                                    let _ = self.notes_layer.RemoveVisual(chip);
-                                }
-                                _ => {
-                                    let _ = self.blocks_layer.RemoveVisual(&b.visual);
-                                }
-                            }
-                        }
-                    }
-                }
+                Cmd::Remove { key } => self.remove_now(key),
             }
         }
         unsafe {
@@ -777,18 +899,97 @@ impl State {
         (self.blocks.len(), self.uploads)
     }
 
-    fn show(&mut self, key: u64, x: i32, y: i32, painted: Painted, hover: Rect) -> Result<()> {
+    /// 入れ物 `container` の、ふつうの訳（`top` なら手前）の親の visual。入れ物が無ければ層そのもの。
+    fn parent(&self, container: u32, top: bool) -> IDCompositionVisual2 {
+        match self.containers.get(&container) {
+            Some(c) if top => c.top.clone(),
+            Some(c) => c.normal.clone(),
+            None if top => self.top_layer.clone(),
+            None => self.blocks_layer.clone(),
+        }
+    }
+
+    /// 入れ物の中身をずらした量（子の visual の位置は、窓の座標からこれを引いたもの）。
+    fn origin(&self, container: u32) -> (i32, i32) {
+        self.containers.get(&container).map_or((0, 0), |c| (c.ox, c.oy))
+    }
+
+    /// 入れ物を作る・外枠を直す。
+    fn container(&mut self, id: u32, clip: Rect) -> Result<()> {
+        if let Some(c) = self.containers.get_mut(&id) {
+            c.clip = clip;
+            return c.place();
+        }
+        unsafe {
+            let normal = self.gfx.dcomp.CreateVisual()?;
+            let top = self.gfx.dcomp.CreateVisual()?;
+            self.blocks_layer.AddVisual(&normal, false, None)?;
+            self.top_layer.AddVisual(&top, false, None)?;
+            let c = ContainerVisual { normal, top, clip, ox: 0, oy: 0 };
+            c.place()?;
+            self.containers.insert(id, c);
+        }
+        Ok(())
+    }
+
+    /// 入れ物の中身（子の訳）をまとめてずらす。外枠（切る範囲）は窓に対して動かない。
+    fn scroll_container(&mut self, id: u32, dx: i32, dy: i32) {
+        let Some(c) = self.containers.get_mut(&id) else { return };
+        c.ox += dx;
+        c.oy += dy;
+        let _ = c.place();
+        for b in self.blocks.values_mut().filter(|b| b.container == id) {
+            b.x += dx;
+            b.y += dy;
+            b.hover.x += dx;
+            b.hover.y += dy;
+        }
+    }
+
+    /// 入れ物と、その中に置いた訳を片付ける。
+    fn remove_container(&mut self, id: u32) {
+        let Some(c) = self.containers.remove(&id) else { return };
+        self.blocks.retain(|_, b| b.container != id);
+        unsafe {
+            let _ = self.blocks_layer.RemoveVisual(&c.normal);
+            let _ = self.top_layer.RemoveVisual(&c.top);
+        }
+    }
+
+    fn show(
+        &mut self,
+        key: u64,
+        at: (i32, i32),
+        painted: Painted,
+        hover: Rect,
+        top: bool,
+        container: u32,
+    ) -> Result<()> {
+        let (x, y) = at;
+        // 入れ物がまだ無い（作る指示より先に届いた・片付けたあと）なら、窓そのものに置く
+        let container = if self.containers.contains_key(&container) { container } else { 0 };
         let surface = self.gfx.upload(painted.w, painted.h, &painted.pixels)?;
         self.uploads += 1;
+        let (ox, oy) = self.origin(container);
+        let new_parent = self.parent(container, top);
+        let old_parent = self.blocks.get(&key).map(|b| self.parent(b.container, b.top));
         unsafe {
             if let Some(b) = self.blocks.get_mut(&key).filter(|b| matches!(b.kind, Kind::Translation)) {
                 // 同じ場所の差し替え: 中身だけ替える（隠していたら戻す）
-                if std::mem::take(&mut b.paused) && !b.hovered {
-                    fade(&self.gfx.dcomp, &b.visual3, 0.0, 1.0, BLOCK_FADE_IN_S)?;
+                b.paused = false;
+                sync(&self.gfx.dcomp, b, crate::panel::mode(), BLOCK_FADE_IN_S);
+                if b.top != top || b.container != container {
+                    // はみ出すようになった / 収まるようになった・入れ物が変わった: 親を移す
+                    if let Some(from) = &old_parent {
+                        from.RemoveVisual(&b.visual)?;
+                    }
+                    new_parent.AddVisual(&b.visual, false, None)?;
+                    b.top = top;
+                    b.container = container;
                 }
                 b.visual.SetContent(&surface)?;
-                b.visual.SetOffsetX2(x as f32)?;
-                b.visual.SetOffsetY2(y as f32)?;
+                b.visual.SetOffsetX2((x - ox) as f32)?;
+                b.visual.SetOffsetY2((y - oy) as f32)?;
                 b._surface = surface;
                 b.x = x;
                 b.y = y;
@@ -798,24 +999,28 @@ impl State {
             let visual = self.gfx.dcomp.CreateVisual()?;
             let visual3: IDCompositionVisual3 = visual.cast()?;
             visual.SetContent(&surface)?;
-            visual.SetOffsetX2(x as f32)?;
-            visual.SetOffsetY2(y as f32)?;
-            fade(&self.gfx.dcomp, &visual3, 0.0, 1.0, BLOCK_FADE_IN_S)?;
-            self.blocks_layer.AddVisual(&visual, false, None)?;
-            self.blocks.insert(
-                key,
-                BlockVisual {
-                    visual,
-                    visual3,
-                    _surface: surface,
-                    x,
-                    y,
-                    hover,
-                    hovered: false,
-                    paused: false,
-                    kind: Kind::Translation,
-                },
-            );
+            visual.SetOffsetX2((x - ox) as f32)?;
+            visual.SetOffsetY2((y - oy) as f32)?;
+            visual3.SetOpacity2(0.0)?;
+            new_parent.AddVisual(&visual, false, None)?;
+            let mut b = BlockVisual {
+                visual,
+                visual3,
+                _surface: surface,
+                x,
+                y,
+                hover,
+                hovered: false,
+                paused: false,
+                shown: false,
+                chip_shown: false,
+                top,
+                container,
+                kind: Kind::Translation,
+            };
+            // 見せ方が「マウスを乗せたときだけ」「隠す」なら見せないまま
+            sync(&self.gfx.dcomp, &mut b, crate::panel::mode(), BLOCK_FADE_IN_S);
+            self.blocks.insert(key, b);
         }
         Ok(())
     }
@@ -833,7 +1038,7 @@ impl State {
             visual.SetContent(&marker_surface)?;
             visual.SetOffsetX2(mx as f32)?;
             visual.SetOffsetY2(my as f32)?;
-            fade(&self.gfx.dcomp, &visual3, 0.0, 1.0, BLOCK_FADE_IN_S)?;
+            visual3.SetOpacity2(0.0)?;
             let chip_visual = self.gfx.dcomp.CreateVisual()?;
             let chip3: IDCompositionVisual3 = chip_visual.cast()?;
             chip_visual.SetContent(&chip_surface)?;
@@ -843,20 +1048,23 @@ impl State {
             self.notes_layer.AddVisual(&visual, false, None)?;
             self.notes_layer.AddVisual(&chip_visual, false, None)?;
             let kind = Kind::Note { chip: chip_visual, chip3, _surface: chip_surface, x: cx, y: cy };
-            self.blocks.insert(
-                key,
-                BlockVisual {
-                    visual,
-                    visual3,
-                    _surface: marker_surface,
-                    x: mx,
-                    y: my,
-                    hover,
-                    hovered: false,
-                    paused: false,
-                    kind,
-                },
-            );
+            let mut b = BlockVisual {
+                visual,
+                visual3,
+                _surface: marker_surface,
+                x: mx,
+                y: my,
+                hover,
+                hovered: false,
+                paused: false,
+                shown: false,
+                chip_shown: false,
+                top: false,
+                container: 0,
+                kind,
+            };
+            sync(&self.gfx.dcomp, &mut b, crate::panel::mode(), BLOCK_FADE_IN_S);
+            self.blocks.insert(key, b);
         }
         Ok(())
     }
@@ -892,6 +1100,10 @@ impl State {
                     hover,
                     hovered: false,
                     paused: false,
+                    shown: true,
+                    chip_shown: false,
+                    top: false,
+                    container: 0,
                     kind: Kind::Pending,
                 },
             );
@@ -906,41 +1118,22 @@ impl State {
             return;
         }
         b.paused = paused;
-        unsafe {
-            if paused {
-                let _ = b.visual3.SetOpacity2(0.0);
-                if let Kind::Note { chip3, .. } = &b.kind {
-                    let _ = chip3.SetOpacity2(0.0);
-                }
-            } else {
-                match &b.kind {
-                    Kind::Translation if !b.hovered => {
-                        let _ = fade(&self.gfx.dcomp, &b.visual3, 0.0, 1.0, BLOCK_FADE_IN_S);
-                    }
-                    Kind::Note { chip3, .. } => {
-                        let _ = fade(&self.gfx.dcomp, &b.visual3, 0.0, 1.0, BLOCK_FADE_IN_S);
-                        if b.hovered {
-                            let _ = fade(&self.gfx.dcomp, chip3, 0.0, 1.0, BLOCK_FADE_IN_S);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        // 隠すときはすぐ（ずれた所に残さない）、戻すときはフェードで
+        sync(&self.gfx.dcomp, b, crate::panel::mode(), if paused { 0.0 } else { BLOCK_FADE_IN_S });
     }
 
-    /// すぐに片付ける（同じ key で出し直すとき）。
+    /// すぐに片付ける（消す指示・同じ key で出し直すとき）。
     fn remove_now(&mut self, key: u64) {
-        if let Some(b) = self.blocks.remove(&key) {
-            unsafe {
-                match &b.kind {
-                    Kind::Note { chip, .. } => {
-                        let _ = self.notes_layer.RemoveVisual(&b.visual);
-                        let _ = self.notes_layer.RemoveVisual(chip);
-                    }
-                    _ => {
-                        let _ = self.blocks_layer.RemoveVisual(&b.visual);
-                    }
+        let Some(b) = self.blocks.remove(&key) else { return };
+        let parent = self.parent(b.container, b.top);
+        unsafe {
+            match &b.kind {
+                Kind::Note { chip, .. } => {
+                    let _ = self.notes_layer.RemoveVisual(&b.visual);
+                    let _ = self.notes_layer.RemoveVisual(chip);
+                }
+                _ => {
+                    let _ = parent.RemoveVisual(&b.visual);
                 }
             }
         }
@@ -974,30 +1167,13 @@ impl State {
             }
         };
         let (rx, ry) = (cx - self.frame.x, cy - self.frame.y);
+        // 見せ方が変わっていれば（Ctrl+Alt+M・操作パネル）、ここで全部の訳に当てはまる
+        let mode = crate::panel::mode();
         let mut changed = false;
         for b in self.blocks.values_mut() {
             let h = b.hover;
-            let inside = rx >= h.x && rx < h.x + h.w && ry >= h.y && ry < h.y + h.h;
-            if inside != b.hovered {
-                b.hovered = inside;
-                if b.paused {
-                    continue; // 隠している間は何もしない（戻すときに乗っているかを見る）
-                }
-                match &b.kind {
-                    // 訳は消して原文を見せる
-                    Kind::Translation => {
-                        let (from, to) = if inside { (1.0, 0.0) } else { (0.0, 1.0) };
-                        let _ = fade(&self.gfx.dcomp, &b.visual3, from, to, HOVER_FADE_S);
-                    }
-                    // 吹き出しは出す
-                    Kind::Note { chip3, .. } => {
-                        let (from, to) = if inside { (0.0, 1.0) } else { (1.0, 0.0) };
-                        let _ = fade(&self.gfx.dcomp, chip3, from, to, HOVER_FADE_S);
-                    }
-                    Kind::Pending => {}
-                }
-                changed = true;
-            }
+            b.hovered = rx >= h.x && rx < h.x + h.w && ry >= h.y && ry < h.y + h.h;
+            changed |= sync(&self.gfx.dcomp, b, mode, HOVER_FADE_S);
         }
         if changed {
             unsafe {

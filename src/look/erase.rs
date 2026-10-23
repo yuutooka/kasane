@@ -54,6 +54,7 @@ pub struct Erased {
     pub class: BgClass,
     pub sigma: f32,
     pub plane: [[f32; 3]; 3], // per channel: c0 + c1*x + c2*y (x,y in px)
+    pub grain: f32,           // grain std of the band around the text (added back for BgClass::Grain)
 }
 
 /// Weighted least-squares plane per channel.
@@ -437,29 +438,125 @@ pub fn classify(sigma_plane: f32, grain: f32, cv: f32) -> BgClass {
     }
 }
 
+/// What else is known about where the text is (masks are the size of the region, boxes in region coordinates).
+/// Measured in docs/research-2026-10-23-ink-precision.md.
+#[derive(Clone, Copy)]
+pub enum Hint<'a> {
+    /// residual ∪ colour inside the box (the box is the only hint)
+    None,
+    /// the text lines' boxes and a margin `near` (px). Of residual ∪ colour, keep only the 8-connected
+    /// components that touch a line box grown by `near` (icons and frames inside a UIA element's box stay), and
+    /// within `near` of the kept components lower the residual threshold from max(3σ, 10) to max(1.5σ, 6)
+    /// (the faint edge and the outside of an outline sit there; on a textured background 3σ misses them)
+    Lines(&'a [Bx], usize),
+    /// this mask instead of residual ∪ colour (experiments)
+    Only(&'a [u8]),
+    /// residual ∪ colour, kept only where this mask is set (experiments: fragile when the mask misses a part)
+    Within(&'a [u8]),
+    /// residual ∪ colour ∪ this mask (experiments)
+    Plus(&'a [u8]),
+}
+
 /// Full erase of one region. `inner` = text box inside the region. `dil` = mask dilation radius.
 pub fn erase(img: &Rgb, inner: Bx, dil: usize) -> Erased {
+    erase_with(img, inner, dil, Hint::None)
+}
+
+pub fn erase_with(img: &Rgb, inner: Bx, dil: usize, hint: Hint) -> Erased {
     let (w, h) = (img.w, img.h);
-    let (m_res, pl, sigma, _res) = residual_mask(img, inner);
-    let m_col = colour_mask(img, inner);
-    let mut m: Vec<u8> = m_res.iter().zip(&m_col).map(|(a, b)| a | b).collect();
-    remove_specks(&mut m, w, h, 3);
+    let (m_res, pl, sigma, res) = residual_mask(img, inner);
+    let m = if let Hint::Only(k) = hint {
+        k.to_vec()
+    } else {
+        let m_col = colour_mask(img, inner);
+        let mut m: Vec<u8> = m_res.iter().zip(&m_col).map(|(a, b)| a | b).collect();
+        match hint {
+            Hint::Within(k) => m.iter_mut().zip(k).for_each(|(a, b)| *a &= (*b != 0) as u8),
+            Hint::Plus(k) => m.iter_mut().zip(k).for_each(|(a, b)| *a |= (*b != 0) as u8),
+            _ => {}
+        }
+        remove_specks(&mut m, w, h, 3);
+        if let Hint::Lines(lines, near) = hint {
+            let mut boxes = vec![0u8; w * h];
+            for &(x0, y0, x1, y1) in lines {
+                for y in y0.saturating_sub(near)..(y1 + near).min(h) {
+                    for x in x0.saturating_sub(near)..(x1 + near).min(w) {
+                        boxes[y * w + x] = 1;
+                    }
+                }
+            }
+            m = touching(&m, &boxes, w, h);
+            let edge = dilate(&m, w, h, near);
+            let low = (1.5 * sigma).max(6.0);
+            for i in 0..w * h {
+                if edge[i] != 0 && res[i] > low {
+                    m[i] = 1;
+                }
+            }
+        }
+        m
+    };
     let m = dilate(&m, w, h, dil);
     let (grain, cv) = band_texture(img, &m);
     let class = classify(sigma, grain, cv);
-    let out = match class {
+    let out = fill(img, &m, class, &pl, grain);
+    Erased { out, mask: m, class, sigma, plane: pl, grain }
+}
+
+/// The 8-connected components of `m` that overlap `k` somewhere. Unlike cutting `m` pixel by pixel, a glyph
+/// stays whole when `k` misses part of it.
+pub fn touching(m: &[u8], k: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; w * h];
+    let mut seen = vec![false; w * h];
+    let (mut comp, mut stack) = (Vec::new(), Vec::new());
+    for s0 in 0..w * h {
+        if m[s0] == 0 || seen[s0] {
+            continue;
+        }
+        comp.clear();
+        stack.push(s0);
+        seen[s0] = true;
+        let mut hit = false;
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            hit |= k[i] != 0;
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx >= 0 && ny >= 0 && nx < w as i64 && ny < h as i64 {
+                        let j = ny as usize * w + nx as usize;
+                        if m[j] != 0 && !seen[j] {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        if hit {
+            comp.iter().for_each(|&i| out[i] = 1);
+        }
+    }
+    out
+}
+
+/// Fill the masked pixels the way the background class needs.
+pub fn fill(img: &Rgb, m: &[u8], class: BgClass, pl: &[[f32; 3]; 3], grain: f32) -> Rgb {
+    let (w, h) = (img.w, img.h);
+    match class {
         BgClass::Flat => {
             let mut o = img.clone();
             for i in 0..w * h {
                 if m[i] != 0 {
-                    o.px[i] = plane_at(&pl, i % w, i / w);
+                    o.px[i] = plane_at(pl, i % w, i / w);
                 }
             }
             o
         }
-        BgClass::Smooth | BgClass::Structured => push_pull(img, &m),
+        BgClass::Smooth | BgClass::Structured => push_pull(img, m),
         BgClass::Grain => {
-            let mut o = push_pull(img, &m);
+            let mut o = push_pull(img, m);
             let mut rng = Rng(0x9e37_79b9);
             for i in 0..w * h {
                 if m[i] != 0 {
@@ -471,8 +568,7 @@ pub fn erase(img: &Rgb, inner: Bx, dil: usize) -> Erased {
             }
             o
         }
-    };
-    Erased { out, mask: m, class, sigma, plane: pl }
+    }
 }
 
 /// How far the background stays free (no other content) left/right of the box, in px, up to `max`.
@@ -490,4 +586,54 @@ pub fn free_extent(img: &Rgb, pl: &[[f32; 3]; 3], sigma: f32, inner: Bx, max: us
         r += 1;
     }
     (l, r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 粒のある灰色の地に、白い縦線の「文字」と、線から 2 px の薄い画素（地より 20 明るい: 粒の 3σ より小さく 1.5σ より大きい。縁取りの外側のように、
+    /// マスクを 1 px 広げても届かない所）。部品の箱（inner）の中、行の箱の外に青いアイコン
+    fn scene() -> (Rgb, Bx, Bx) {
+        let (w, h) = (80, 30);
+        let mut seed = 12345u32;
+        let px = (0..w * h)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let n = ((seed >> 16) % 25) as f32 - 12.0;
+                let (x, y) = (i % w, i / w);
+                let text = (30..60).contains(&x) && (10..20).contains(&y);
+                if text && x % 4 == 0 {
+                    [255.0; 3]
+                } else if text && x % 4 == 2 {
+                    [148.0; 3]
+                } else if (8..16).contains(&x) && (11..19).contains(&y) {
+                    [215.0, 120.0, 0.0]
+                } else {
+                    [128.0 + n; 3]
+                }
+            })
+            .collect();
+        (Rgb { w, h, px }, (6, 8, 62, 22), (29, 9, 61, 21))
+    }
+
+    #[test]
+    fn keeps_what_does_not_touch_the_lines_and_takes_the_faint_edge() {
+        let (img, inner, line) = scene();
+        let halo = |e: &Erased| {
+            let all: Vec<usize> = (0..img.w * img.h)
+                .filter(|&i| (30..60).contains(&(i % img.w)) && (10..20).contains(&(i / img.w)) && i % img.w % 4 == 2)
+                .collect();
+            all.iter().filter(|&&i| e.mask[i] != 0).count() as f32 / all.len() as f32
+        };
+        let icon = |e: &Erased| (11..19).flat_map(|y| (8..16).map(move |x| y * 80 + x)).any(|i| e.mask[i] != 0);
+        // 箱だけが手がかりだと、アイコンも消し、薄い縁は粒に紛れて半分も取れない
+        let before = erase(&img, inner, 1);
+        assert!(icon(&before));
+        assert!(halo(&before) < 0.5, "薄い縁: {}", halo(&before));
+        // 行の箱を渡すと、アイコンは残し、薄い縁まで消す
+        let after = erase_with(&img, inner, 1, Hint::Lines(&[line], 2));
+        assert!(!icon(&after));
+        assert!(halo(&after) > 0.9, "薄い縁: {}", halo(&after));
+    }
 }
