@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::geom::{self, Rect};
 use crate::gfx::{rgba, Corner, Gfx};
 use crate::look::render::Painted;
-use crate::panel::Mode;
+use crate::panel::{Mode, Motion};
 
 /// メインのスレッドへ: 知らせ（Event）が届いている。
 pub const WM_APP_WAKE: u32 = WM_APP + 10;
@@ -63,6 +63,8 @@ const FADE_IN_S: f64 = 0.12;
 const FADE_OUT_S: f64 = 0.08;
 /// 訳が 1 つ現れるとき（ユーザーの判定: 120 ms）
 const BLOCK_FADE_IN_S: f64 = 0.12;
+/// 訳を片付けるときのフェード（パネルで切れる。切ればすぐ消す）
+const BLOCK_FADE_OUT_S: f64 = 0.15;
 /// マウスを乗せたとき・外したときの原文への切り替え（ユーザーの判定: 0.1 秒）
 const HOVER_FADE_S: f64 = 0.1;
 /// カーソルを見る間隔（ms）。訳が出ている間だけ。
@@ -171,11 +173,19 @@ pub enum Cmd {
         key: u64,
         paused: bool,
     },
-    /// 描き直さずに位置だけずらす（スクロールなど）。
+    /// 描き直さずに位置だけずらす（スクロールなど）。見た目は前の位置からなめらかにつなぐ（§17.3）。
     Move {
         key: u64,
         dx: i32,
         dy: i32,
+    },
+    /// 訳の地の層だけを差し替える（和文はそのまま。§17.2）。`fade` 秒で前の地となじませる（0 ならすぐ）。
+    Ground {
+        key: u64,
+        w: u32,
+        h: u32,
+        pixels: Vec<u8>,
+        fade: f64,
     },
     Remove {
         key: u64,
@@ -489,7 +499,13 @@ fn message_loop(t: HWND, ov: HWND, cmds: &Receiver<Cmd>, send: &dyn Fn(Event), t
                 match msg.wParam.0 {
                     TIMER_ALIVE if !IsWindow(Some(t)).as_bool() => return "対象の窓が閉じた",
                     TIMER_HOVER => {
-                        with_state(|st| st.hover());
+                        with_state(|st| {
+                            st.hover();
+                            if !st.fading.is_empty() {
+                                st.sweep();
+                                st.update_hover_timer();
+                            }
+                        });
                     }
                     _ => {}
                 }
@@ -576,11 +592,175 @@ fn handle_pending() -> Option<&'static str> {
     })
 }
 
+/// 字が動いたときの、訳を次の位置まで動かすのにかける時間の下限・上限（秒。§17.3）。続けて動いているときは、前に
+/// ずらしてからの時間（= 次の絵が届くまでの見込み）でつなぐ
+const GLIDE_MIN_S: f64 = 0.03;
+const GLIDE_MAX_S: f64 = 0.1;
+/// これより間があいたら、動きは続いていない（先読みしない）
+const GLIDE_GAP_S: f64 = 0.15;
+/// 先読みで行き過ぎた分を戻す時間
+const GLIDE_BACK_S: f64 = 0.12;
+/// 先読みする量の上限（物理 px。拡大率を掛ける）
+const GLIDE_LEAD_PX: f32 = 24.0;
+/// 地を差し替えるとき、前の地となじませる長さ（パイプラインが選ぶ。ここでは上限だけ）
+const GROUND_FADE_MAX_S: f64 = 0.5;
+
+/// 位置の動き（§17.3）: いま見えている位置から行き先へ、DComp のアニメーションでつなぐ。先読みしたときは、
+/// 行き先の少し先まで進み、次のずれが届かなければ（止まった）行き先へ戻る。見えている位置はここで計算する
+/// （DComp からは読めない）。
+#[derive(Clone, Copy, Default)]
+struct Glide {
+    t0: Option<Instant>,
+    from: (f32, f32),
+    ahead: (f32, f32),
+    to: (f32, f32),
+    dur: f64,
+    hold: f64,
+    /// 前にずらした時刻（速さを測る）
+    last: Option<Instant>,
+}
+
+impl Glide {
+    /// 止まっている位置 `to` に置いた。
+    fn rest(to: (f32, f32)) -> Self {
+        Glide { to, ahead: to, from: to, ..Default::default() }
+    }
+
+    /// 時刻 `now` に見えている位置。
+    fn at(&self, now: Instant) -> (f32, f32) {
+        let Some(t0) = self.t0 else { return self.to };
+        let t = now.saturating_duration_since(t0).as_secs_f64();
+        let lerp = |a: (f32, f32), b: (f32, f32), k: f64| (a.0 + (b.0 - a.0) * k as f32, a.1 + (b.1 - a.1) * k as f32);
+        if t < self.dur {
+            return lerp(self.from, self.ahead, t / self.dur);
+        }
+        let t = t - self.dur - self.hold;
+        if self.ahead == self.to || t >= GLIDE_BACK_S {
+            return self.to;
+        }
+        if t < 0.0 {
+            return self.ahead;
+        }
+        let u = t / GLIDE_BACK_S;
+        lerp(self.ahead, self.to, 2.0 * u - u * u)
+    }
+}
+
+/// `vs`（同じ位置で動く visual: 訳の和文と地など）を行き先 `to`（親からの相対）へ動かす。1 回のずれは `step`。
+/// Commit は呼び出し側。
+fn glide(
+    dcomp: &IDCompositionDesktopDevice,
+    vs: &[&IDCompositionVisual2],
+    g: &mut Glide,
+    to: (f32, f32),
+    step: (f32, f32),
+    scale: f32,
+) -> Result<()> {
+    let now = Instant::now();
+    let motion = crate::panel::options().motion;
+    if motion == Motion::Jump {
+        *g = Glide { last: Some(now), ..Glide::rest(to) };
+        for v in vs {
+            unsafe {
+                v.SetOffsetX2(to.0)?;
+                v.SetOffsetY2(to.1)?;
+            }
+        }
+        return Ok(());
+    }
+    let from = g.at(now);
+    let gap = g.last.map(|l| now.duration_since(l).as_secs_f64());
+    let going = gap.is_some_and(|s| s < GLIDE_GAP_S);
+    let dur = if going { gap.unwrap_or(0.0).clamp(GLIDE_MIN_S, GLIDE_MAX_S) } else { 0.06 };
+    // 先読み: 同じ速さで、つなぐ時間の 8 割ぶん先へ（上限あり）
+    let lead = |d: f32| {
+        let cap = GLIDE_LEAD_PX * scale.max(1.0);
+        if motion == Motion::Predict && going {
+            (d / gap.unwrap_or(1.0).max(1e-3) as f32 * (0.8 * dur) as f32).clamp(-cap, cap)
+        } else {
+            0.0
+        }
+    };
+    let ahead = (to.0 + lead(step.0), to.1 + lead(step.1));
+    let hold = if ahead == to { 0.0 } else { dur };
+    let curve =
+        |a: f32, b: f32, c: f32| -> Result<windows::Win32::Graphics::DirectComposition::IDCompositionAnimation> {
+            unsafe {
+                let anim = dcomp.CreateAnimation()?;
+                anim.AddCubic(0.0, a, ((b - a) as f64 / dur) as f32, 0.0, 0.0)?;
+                if b == c {
+                    anim.End(dur, c)?;
+                } else {
+                    // 先読みで行き過ぎた所に少しとどまり、行き先へ戻る（ゆっくり止まる 2 次の曲線）
+                    let back = GLIDE_BACK_S;
+                    anim.AddCubic(dur, b, 0.0, 0.0, 0.0)?;
+                    anim.AddCubic(
+                        dur + hold,
+                        b,
+                        (2.0 * (c - b) as f64 / back) as f32,
+                        (-(c - b) as f64 / (back * back)) as f32,
+                        0.0,
+                    )?;
+                    anim.End(dur + hold + back, c)?;
+                }
+                Ok(anim)
+            }
+        };
+    let (ax, ay) = (curve(from.0, ahead.0, to.0)?, curve(from.1, ahead.1, to.1)?);
+    for v in vs {
+        unsafe {
+            v.SetOffsetX(&ax)?;
+            v.SetOffsetY(&ay)?;
+        }
+    }
+    *g = Glide { t0: Some(now), from, ahead, to, dur, hold, last: Some(now) };
+    Ok(())
+}
+
+/// 訳を載せる親 1 組: 地の visual と、その手前の和文の visual。どの訳の地も、どの訳の和文より奥に来る
+/// （近くの訳の地が、別の訳の和文にかぶさらない）。
+#[derive(Clone)]
+struct Pair {
+    grounds: IDCompositionVisual2,
+    texts: IDCompositionVisual2,
+}
+
+impl Pair {
+    /// `grounds_parent`・`texts_parent` の子に作る（同じ親なら、地・和文の順に積む）。
+    fn new(
+        dcomp: &IDCompositionDesktopDevice,
+        grounds_parent: &IDCompositionVisual2,
+        texts_parent: &IDCompositionVisual2,
+    ) -> Result<Self> {
+        unsafe {
+            let (grounds, texts) = (dcomp.CreateVisual()?, dcomp.CreateVisual()?);
+            grounds_parent.AddVisual(&grounds, false, None)?;
+            texts_parent.AddVisual(&texts, false, None)?;
+            Ok(Pair { grounds, texts })
+        }
+    }
+}
+
+/// 訳のブロックの地（§17.2）: 親の地の visual の子に置く根と、その子の地（差し替えるとき前の地と重ねてなじませる
+/// ので 2 枚まで）。和文は BlockVisual::visual の中身。根は和文と同じ位置・不透明度で動かす。
+struct Layers {
+    ground: IDCompositionVisual2,
+    ground3: IDCompositionVisual3,
+    grounds: Vec<(IDCompositionVisual2, IDCompositionVisual3, IDCompositionSurface)>,
+    /// いま見せている地
+    front: usize,
+}
+
 /// 出している訳 1 つ。
 struct BlockVisual {
+    /// 訳（和文）・吹き出しの印・待ちの線の visual
     visual: IDCompositionVisual2,
     visual3: IDCompositionVisual3,
+    /// `visual` の中身の絵
     _surface: IDCompositionSurface,
+    layers: Option<Layers>,
+    /// 位置の動き（親からの相対）
+    glide: Glide,
     x: i32,
     y: i32,
     hover: Rect,
@@ -597,31 +777,34 @@ struct BlockVisual {
     kind: Kind,
 }
 
-/// 入れ物 1 つ: ふつうの訳の層と手前の層に 1 つずつ親の visual を置き、どちらも見えている範囲で切る。
-/// 子の訳の位置は、この親からの相対（= 窓の座標 − ずらした量）。
+/// 入れ物 1 つ: ふつうの訳の層と手前の層の、地と和文に 1 つずつ、見えている範囲で切る visual（窓の座標、動かない）を
+/// 置き、
+/// その子に中身の visual（ずらした量の位置。なめらかに動く）を置く。子の訳の位置は、中身の visual からの相対
+/// （= 窓の座標 − ずらした量）。切る所と動く所を分けるので、動いている途中も外枠は窓に対して動かない。
 struct ContainerVisual {
-    normal: IDCompositionVisual2,
-    top: IDCompositionVisual2,
+    /// 切る visual: [ふつうの地, ふつうの和文, 手前の地, 手前の和文]
+    clips: [IDCompositionVisual2; 4],
+    normal: Pair,
+    top: Pair,
     /// 見えている範囲（窓の座標）
     clip: Rect,
-    /// 中身をずらした量の積み上げ（親の visual の位置）
+    /// 中身をずらした量の積み上げ（中身の visual の位置）
     ox: i32,
     oy: i32,
+    glide: Glide,
 }
 
 impl ContainerVisual {
-    /// 親の位置と、切る範囲（親からの相対）を当てはめる。
+    /// 切る範囲を当てはめる。
     fn place(&self) -> Result<()> {
         let r = D2D_RECT_F {
-            left: (self.clip.x - self.ox) as f32,
-            top: (self.clip.y - self.oy) as f32,
-            right: (self.clip.x + self.clip.w - self.ox) as f32,
-            bottom: (self.clip.y + self.clip.h - self.oy) as f32,
+            left: self.clip.x as f32,
+            top: self.clip.y as f32,
+            right: (self.clip.x + self.clip.w) as f32,
+            bottom: (self.clip.y + self.clip.h) as f32,
         };
         unsafe {
-            for v in [&self.normal, &self.top] {
-                v.SetOffsetX2(self.ox as f32)?;
-                v.SetOffsetY2(self.oy as f32)?;
+            for v in &self.clips {
                 v.SetClip2(&r)?;
             }
         }
@@ -666,6 +849,9 @@ fn sync(dcomp: &IDCompositionDesktopDevice, b: &mut BlockVisual, mode: Mode, sec
     let mut changed = false;
     if want != b.shown {
         set(&b.visual3, want);
+        if let Some(l) = &b.layers {
+            set(&l.ground3, want);
+        }
         b.shown = want;
         changed = true;
     }
@@ -703,14 +889,16 @@ struct State {
     _target: IDCompositionTarget,
     _root: IDCompositionVisual2,
     root3: IDCompositionVisual3,
-    /// 訳を載せる層と、括弧を載せる層（括弧が手前）
-    blocks_layer: IDCompositionVisual2,
+    /// 訳を載せる層（地と和文）と、括弧を載せる層（括弧が手前）
+    blocks_layer: Pair,
     /// 下にはみ出した訳の層（ふつうの訳より手前、吹き出しより奥）
-    top_layer: IDCompositionVisual2,
+    top_layer: Pair,
     /// 吹き出しの層（訳より手前）
     notes_layer: IDCompositionVisual2,
     corners_layer: IDCompositionVisual3,
     blocks: HashMap<u64, BlockVisual>,
+    /// 片付ける途中（フェードしている）の訳と、片付ける時刻
+    fading: Vec<(Instant, BlockVisual)>,
     /// 入れ物（0 = 窓そのものは持たない。層に直接置く）
     containers: HashMap<u32, ContainerVisual>,
     corners: Vec<CornerVisual>,
@@ -779,13 +967,12 @@ impl State {
             let root3: IDCompositionVisual3 = root.cast().map_err(err)?;
             root3.SetOpacity2(0.0).map_err(err)?;
             target.SetRoot(&root).map_err(err)?;
-            let blocks_layer = gfx.dcomp.CreateVisual().map_err(err)?;
-            let top_layer = gfx.dcomp.CreateVisual().map_err(err)?;
+            // (false, None) = 兄弟の一番手前。(true, None) だと一番奥に入る（DComp の仕様）。奥から: ふつうの訳の
+            // 地・和文、はみ出した訳の地・和文、吹き出し、括弧
+            let blocks_layer = Pair::new(&gfx.dcomp, &root, &root).map_err(err)?;
+            let top_layer = Pair::new(&gfx.dcomp, &root, &root).map_err(err)?;
             let notes_layer = gfx.dcomp.CreateVisual().map_err(err)?;
             let corners_layer: IDCompositionVisual3 = gfx.dcomp.CreateVisual().and_then(|v| v.cast()).map_err(err)?;
-            // (false, None) = 兄弟の一番手前。(true, None) だと一番奥に入る（DComp の仕様）
-            root.AddVisual(&blocks_layer, false, None).map_err(err)?;
-            root.AddVisual(&top_layer, false, None).map_err(err)?;
             root.AddVisual(&notes_layer, false, None).map_err(err)?;
             root.AddVisual(&corners_layer, false, None).map_err(err)?;
             let mut st = State {
@@ -800,6 +987,7 @@ impl State {
                 notes_layer,
                 corners_layer,
                 blocks: HashMap::new(),
+                fading: Vec::new(),
                 containers: HashMap::new(),
                 corners: Vec::new(),
                 frame,
@@ -872,26 +1060,40 @@ impl State {
                 Cmd::Pause { key, paused } => self.pause(key, paused),
                 Cmd::Move { key, dx, dy } => {
                     let (ox, oy) = self.blocks.get(&key).map_or((0, 0), |b| self.origin(b.container));
+                    let scale = self.scale;
                     if let Some(b) = self.blocks.get_mut(&key) {
                         b.x += dx;
                         b.y += dy;
                         b.hover.x += dx;
                         b.hover.y += dy;
+                        let to = ((b.x - ox) as f32, (b.y - oy) as f32);
                         unsafe {
-                            let _ = b.visual.SetOffsetX2((b.x - ox) as f32);
-                            let _ = b.visual.SetOffsetY2((b.y - oy) as f32);
                             if let Kind::Note { chip, x, y, .. } = &mut b.kind {
+                                // 吹き出しの印は小さいので跳んでよい
+                                let _ = b.visual.SetOffsetX2(to.0);
+                                let _ = b.visual.SetOffsetY2(to.1);
                                 *x += dx;
                                 *y += dy;
                                 let _ = chip.SetOffsetX2(*x as f32);
                                 let _ = chip.SetOffsetY2(*y as f32);
+                            } else {
+                                let ground = b.layers.as_ref().map(|l| &l.ground);
+                                let vs: Vec<&IDCompositionVisual2> = std::iter::once(&b.visual).chain(ground).collect();
+                                let step = (dx as f32, dy as f32);
+                                let _ = glide(&self.gfx.dcomp, &vs, &mut b.glide, to, step, scale);
                             }
                         }
                     }
                 }
-                Cmd::Remove { key } => self.remove_now(key),
+                Cmd::Ground { key, w, h, pixels, fade } => {
+                    if let Err(e) = self.ground(key, w, h, &pixels, fade) {
+                        eprintln!("地を差し替えられません: {e}");
+                    }
+                }
+                Cmd::Remove { key } => self.remove(key),
             }
         }
+        self.sweep();
         unsafe {
             let _ = self.gfx.dcomp.Commit();
         }
@@ -899,8 +1101,8 @@ impl State {
         (self.blocks.len(), self.uploads)
     }
 
-    /// 入れ物 `container` の、ふつうの訳（`top` なら手前）の親の visual。入れ物が無ければ層そのもの。
-    fn parent(&self, container: u32, top: bool) -> IDCompositionVisual2 {
+    /// 入れ物 `container` の、ふつうの訳（`top` なら手前）の親の visual（地と和文）。入れ物が無ければ層そのもの。
+    fn parent(&self, container: u32, top: bool) -> Pair {
         match self.containers.get(&container) {
             Some(c) if top => c.top.clone(),
             Some(c) => c.normal.clone(),
@@ -920,24 +1122,31 @@ impl State {
             c.clip = clip;
             return c.place();
         }
-        unsafe {
-            let normal = self.gfx.dcomp.CreateVisual()?;
-            let top = self.gfx.dcomp.CreateVisual()?;
-            self.blocks_layer.AddVisual(&normal, false, None)?;
-            self.top_layer.AddVisual(&top, false, None)?;
-            let c = ContainerVisual { normal, top, clip, ox: 0, oy: 0 };
-            c.place()?;
-            self.containers.insert(id, c);
+        let dcomp = &self.gfx.dcomp;
+        let clips =
+            unsafe { [dcomp.CreateVisual()?, dcomp.CreateVisual()?, dcomp.CreateVisual()?, dcomp.CreateVisual()?] };
+        let layers =
+            [&self.blocks_layer.grounds, &self.blocks_layer.texts, &self.top_layer.grounds, &self.top_layer.texts];
+        for (clip, layer) in clips.iter().zip(layers) {
+            unsafe { layer.AddVisual(clip, false, None)? };
         }
+        let normal = Pair::new(dcomp, &clips[0], &clips[1])?;
+        let top = Pair::new(dcomp, &clips[2], &clips[3])?;
+        let c = ContainerVisual { clips, normal, top, clip, ox: 0, oy: 0, glide: Glide::default() };
+        c.place()?;
+        self.containers.insert(id, c);
         Ok(())
     }
 
-    /// 入れ物の中身（子の訳）をまとめてずらす。外枠（切る範囲）は窓に対して動かない。
+    /// 入れ物の中身（子の訳）をまとめてずらす（なめらかに）。外枠（切る範囲）は窓に対して動かない。
     fn scroll_container(&mut self, id: u32, dx: i32, dy: i32) {
+        let scale = self.scale;
         let Some(c) = self.containers.get_mut(&id) else { return };
         c.ox += dx;
         c.oy += dy;
-        let _ = c.place();
+        let to = (c.ox as f32, c.oy as f32);
+        let vs = [&c.normal.grounds, &c.normal.texts, &c.top.grounds, &c.top.texts];
+        let _ = glide(&self.gfx.dcomp, &vs, &mut c.glide, to, (dx as f32, dy as f32), scale);
         for b in self.blocks.values_mut().filter(|b| b.container == id) {
             b.x += dx;
             b.y += dy;
@@ -950,10 +1159,51 @@ impl State {
     fn remove_container(&mut self, id: u32) {
         let Some(c) = self.containers.remove(&id) else { return };
         self.blocks.retain(|_, b| b.container != id);
-        unsafe {
-            let _ = self.blocks_layer.RemoveVisual(&c.normal);
-            let _ = self.top_layer.RemoveVisual(&c.top);
+        self.fading.retain(|(_, b)| b.container != id);
+        let layers =
+            [&self.blocks_layer.grounds, &self.blocks_layer.texts, &self.top_layer.grounds, &self.top_layer.texts];
+        for (clip, layer) in c.clips.iter().zip(layers) {
+            unsafe {
+                let _ = layer.RemoveVisual(clip);
+            }
         }
+    }
+
+    /// 訳の地の層だけを差し替える（§17.2）。`fade` 秒なら、新しい地を前の地の上に重ねて浮かび上がらせ、前の地は
+    /// 消していく（形は同じなので、なじんで替わる）。0 ならいま見せている地の中身だけを替える。
+    fn ground(&mut self, key: u64, w: u32, h: u32, pixels: &[u8], seconds: f64) -> Result<()> {
+        let Some(l) = self.blocks.get_mut(&key).and_then(|b| b.layers.as_mut()) else { return Ok(()) };
+        let surface = self.gfx.upload(w, h, pixels)?;
+        self.uploads += 1;
+        unsafe {
+            if seconds <= 0.0 {
+                let (v, v3, s) = &mut l.grounds[l.front];
+                v.SetContent(&surface)?;
+                v3.SetOpacity2(1.0)?;
+                *s = surface;
+                return Ok(());
+            }
+            let seconds = seconds.min(GROUND_FADE_MAX_S);
+            let back = 1 - l.front;
+            if l.grounds.len() < 2 {
+                let v = self.gfx.dcomp.CreateVisual()?;
+                let v3: IDCompositionVisual3 = v.cast()?;
+                v3.SetOpacity2(0.0)?;
+                v.SetContent(&surface)?;
+                l.ground.AddVisual(&v, false, None)?;
+                l.grounds.push((v, v3, surface));
+            } else {
+                // 後ろに回っていた方を、いまの地の手前へ移す
+                l.ground.RemoveVisual(&l.grounds[back].0)?;
+                l.ground.AddVisual(&l.grounds[back].0, false, None)?;
+                l.grounds[back].0.SetContent(&surface)?;
+                l.grounds[back].2 = surface;
+            }
+            fade(&self.gfx.dcomp, &l.grounds[back].1, 0.0, 1.0, seconds)?;
+            fade(&self.gfx.dcomp, &l.grounds[l.front].1, 1.0, 0.0, seconds)?;
+            l.front = back;
+        }
+        Ok(())
     }
 
     fn show(
@@ -969,44 +1219,98 @@ impl State {
         // 入れ物がまだ無い（作る指示より先に届いた・片付けたあと）なら、窓そのものに置く
         let container = if self.containers.contains_key(&container) { container } else { 0 };
         let surface = self.gfx.upload(painted.w, painted.h, &painted.pixels)?;
+        // 地の層（訳のブロック。無ければ和文の絵だけ）
+        let ground = if painted.ground.is_empty() {
+            None
+        } else {
+            Some(self.gfx.upload(painted.w, painted.h, &painted.ground)?)
+        };
         self.uploads += 1;
         let (ox, oy) = self.origin(container);
+        let at = ((x - ox) as f32, (y - oy) as f32);
         let new_parent = self.parent(container, top);
         let old_parent = self.blocks.get(&key).map(|b| self.parent(b.container, b.top));
+        let dcomp = &self.gfx.dcomp;
         unsafe {
             if let Some(b) = self.blocks.get_mut(&key).filter(|b| matches!(b.kind, Kind::Translation)) {
                 // 同じ場所の差し替え: 中身だけ替える（隠していたら戻す）
                 b.paused = false;
-                sync(&self.gfx.dcomp, b, crate::panel::mode(), BLOCK_FADE_IN_S);
                 if b.top != top || b.container != container {
                     // はみ出すようになった / 収まるようになった・入れ物が変わった: 親を移す
                     if let Some(from) = &old_parent {
-                        from.RemoveVisual(&b.visual)?;
+                        from.texts.RemoveVisual(&b.visual)?;
+                        if let Some(l) = &b.layers {
+                            from.grounds.RemoveVisual(&l.ground)?;
+                        }
                     }
-                    new_parent.AddVisual(&b.visual, false, None)?;
+                    new_parent.texts.AddVisual(&b.visual, false, None)?;
+                    if let Some(l) = &b.layers {
+                        new_parent.grounds.AddVisual(&l.ground, false, None)?;
+                    }
                     b.top = top;
                     b.container = container;
                 }
                 b.visual.SetContent(&surface)?;
-                b.visual.SetOffsetX2((x - ox) as f32)?;
-                b.visual.SetOffsetY2((y - oy) as f32)?;
                 b._surface = surface;
+                match (&mut b.layers, ground) {
+                    (Some(l), Some(g)) => {
+                        let (v, v3, s) = &mut l.grounds[l.front];
+                        v.SetContent(&g)?;
+                        v3.SetOpacity2(1.0)?;
+                        *s = g;
+                        for (k, (_, v3, _)) in l.grounds.iter().enumerate() {
+                            if k != l.front {
+                                v3.SetOpacity2(0.0)?;
+                            }
+                        }
+                    }
+                    (layers, ground) => {
+                        // 地の有る無しが変わった（ふつうは起きない）: 地を作り直す
+                        if let Some(l) = layers.take() {
+                            new_parent.grounds.RemoveVisual(&l.ground)?;
+                        }
+                        if let Some(g) = ground {
+                            *layers = Some(make_layers(dcomp, &new_parent.grounds, g)?);
+                        }
+                    }
+                }
+                let ground = b.layers.as_ref().map(|l| &l.ground);
+                for v in std::iter::once(&b.visual).chain(ground) {
+                    v.SetOffsetX2(at.0)?;
+                    v.SetOffsetY2(at.1)?;
+                }
+                b.glide = Glide::rest(at);
                 b.x = x;
                 b.y = y;
                 b.hover = hover;
+                // 地の不透明度を和文にそろえ直す（作り直した地は透明から始まる）
+                b.shown = false;
+                if let Some(l) = &b.layers {
+                    l.ground3.SetOpacity2(0.0)?;
+                }
+                sync(dcomp, b, crate::panel::mode(), BLOCK_FADE_IN_S);
                 return Ok(());
             }
-            let visual = self.gfx.dcomp.CreateVisual()?;
+            let visual = dcomp.CreateVisual()?;
             let visual3: IDCompositionVisual3 = visual.cast()?;
             visual.SetContent(&surface)?;
-            visual.SetOffsetX2((x - ox) as f32)?;
-            visual.SetOffsetY2((y - oy) as f32)?;
             visual3.SetOpacity2(0.0)?;
-            new_parent.AddVisual(&visual, false, None)?;
+            let layers = match ground {
+                Some(g) => Some(make_layers(dcomp, &new_parent.grounds, g)?),
+                None => None,
+            };
+            let ground = layers.as_ref().map(|l| &l.ground);
+            for v in std::iter::once(&visual).chain(ground) {
+                v.SetOffsetX2(at.0)?;
+                v.SetOffsetY2(at.1)?;
+            }
+            new_parent.texts.AddVisual(&visual, false, None)?;
             let mut b = BlockVisual {
                 visual,
                 visual3,
                 _surface: surface,
+                layers,
+                glide: Glide::rest(at),
                 x,
                 y,
                 hover,
@@ -1019,7 +1323,7 @@ impl State {
                 kind: Kind::Translation,
             };
             // 見せ方が「マウスを乗せたときだけ」「隠す」なら見せないまま
-            sync(&self.gfx.dcomp, &mut b, crate::panel::mode(), BLOCK_FADE_IN_S);
+            sync(dcomp, &mut b, crate::panel::mode(), BLOCK_FADE_IN_S);
             self.blocks.insert(key, b);
         }
         Ok(())
@@ -1052,6 +1356,8 @@ impl State {
                 visual,
                 visual3,
                 _surface: marker_surface,
+                layers: None,
+                glide: Glide::rest((mx as f32, my as f32)),
                 x: mx,
                 y: my,
                 hover,
@@ -1087,7 +1393,7 @@ impl State {
             }
             anim.End(50.0 * half, 0.6)?;
             visual3.SetOpacity(&anim)?;
-            self.blocks_layer.AddVisual(&visual, false, None)?;
+            self.blocks_layer.texts.AddVisual(&visual, false, None)?;
             let hover = Rect::default();
             self.blocks.insert(
                 key,
@@ -1095,6 +1401,8 @@ impl State {
                     visual,
                     visual3,
                     _surface: surface,
+                    layers: None,
+                    glide: Glide::rest((x as f32, y as f32)),
                     x,
                     y,
                     hover,
@@ -1122,9 +1430,40 @@ impl State {
         sync(&self.gfx.dcomp, b, crate::panel::mode(), if paused { 0.0 } else { BLOCK_FADE_IN_S });
     }
 
-    /// すぐに片付ける（消す指示・同じ key で出し直すとき）。
-    fn remove_now(&mut self, key: u64) {
+    /// 消す指示: 見えている訳は短くフェードしてから片付ける（パネルで切ればすぐ）。
+    fn remove(&mut self, key: u64) {
+        let soft = crate::panel::options().fade_out;
         let Some(b) = self.blocks.remove(&key) else { return };
+        if !soft || !b.shown || matches!(b.kind, Kind::Pending) {
+            return self.detach(&b);
+        }
+        let ground = b.layers.as_ref().map(|l| &l.ground3);
+        let chip = if let Kind::Note { chip3, .. } = &b.kind { Some(chip3) } else { None };
+        for v in std::iter::once(&b.visual3).chain(ground).chain(chip) {
+            let _ = fade(&self.gfx.dcomp, v, 1.0, 0.0, BLOCK_FADE_OUT_S);
+        }
+        self.fading.push((Instant::now() + std::time::Duration::from_secs_f64(BLOCK_FADE_OUT_S), b));
+    }
+
+    /// フェードし終わった訳を片付ける。
+    fn sweep(&mut self) {
+        let now = Instant::now();
+        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.fading).into_iter().partition(|(t, _)| *t <= now);
+        self.fading = keep;
+        for (_, b) in done {
+            self.detach(&b);
+        }
+    }
+
+    /// すぐに片付ける（同じ key で出し直すとき）。
+    fn remove_now(&mut self, key: u64) {
+        if let Some(b) = self.blocks.remove(&key) {
+            self.detach(&b);
+        }
+    }
+
+    /// 訳の visual を親から外す。
+    fn detach(&self, b: &BlockVisual) {
         let parent = self.parent(b.container, b.top);
         unsafe {
             match &b.kind {
@@ -1133,15 +1472,18 @@ impl State {
                     let _ = self.notes_layer.RemoveVisual(chip);
                 }
                 _ => {
-                    let _ = parent.RemoveVisual(&b.visual);
+                    let _ = parent.texts.RemoveVisual(&b.visual);
+                    if let Some(l) = &b.layers {
+                        let _ = parent.grounds.RemoveVisual(&l.ground);
+                    }
                 }
             }
         }
     }
 
-    /// 訳が出ている間だけカーソルを見る。
+    /// 訳が出ている間（と、片付けるフェードの間）だけカーソルを見る。
     fn update_hover_timer(&mut self) {
-        let want = !self.blocks.is_empty();
+        let want = !self.blocks.is_empty() || !self.fading.is_empty();
         if want != self.hover_timer {
             unsafe {
                 if want {
@@ -1274,6 +1616,25 @@ impl State {
             }
             self.opacity = to;
         }
+    }
+}
+
+/// 訳のブロックの地を、親の地の visual `grounds` の子に作る（透明から始める。和文と一緒に見せる）。
+fn make_layers(
+    dcomp: &IDCompositionDesktopDevice,
+    grounds: &IDCompositionVisual2,
+    surface: IDCompositionSurface,
+) -> Result<Layers> {
+    unsafe {
+        let ground = dcomp.CreateVisual()?;
+        let ground3: IDCompositionVisual3 = ground.cast()?;
+        ground3.SetOpacity2(0.0)?;
+        let slot = dcomp.CreateVisual()?;
+        let slot3: IDCompositionVisual3 = slot.cast()?;
+        slot.SetContent(&surface)?;
+        ground.AddVisual(&slot, false, None)?;
+        grounds.AddVisual(&ground, false, None)?;
+        Ok(Layers { ground, ground3, grounds: vec![(slot, slot3, surface)], front: 0 })
     }
 }
 

@@ -7,6 +7,7 @@
 //! - あとで「割り付け」「背景を作る」「和文を描く」の 3 つに分ける（architecture-next §5.7）
 
 use crate::geom::{clip, expand, relative, Rect};
+use crate::look::ground::Recipe;
 use crate::look::render::{self, Painted, Painter, Source};
 use crate::look::typeset::Align;
 use crate::panel::Options;
@@ -47,6 +48,10 @@ pub struct Rendered {
     pub region: Rect,
     /// 取り込んだときの画素（あとで背景が変わったかを確かめる）
     pub pixels: Vec<u8>,
+    /// 元の字の画素（取り込んだ範囲の大きさ、1 = 字。look::render::Painted::ink）
+    pub ink: Vec<u8>,
+    /// 地を作り直すのに要る物（形・元の字のマスク。architecture-next §17.2）
+    pub recipe: Option<Recipe>,
     /// 文字の箱の外まで伸ばして描いた（ほかの訳より手前に置く）
     pub top: bool,
 }
@@ -189,7 +194,7 @@ impl Paint {
             (x0, y0, x1, y1)
         };
         // inner = 消す文字の箱、layout = 和文を置いてよい箱
-        let (inner, mut layout) = if is_doc {
+        let (mut inner, mut layout) = if is_doc {
             (rel(bounds), rel(text_box))
         } else {
             let o = rel(own);
@@ -229,6 +234,43 @@ impl Paint {
         } else {
             vec![inner]
         };
+        // OCR が行の終わりの語・句読点を読み落とすと、その字は行の箱の外に残る（「…in the Keep slot.」の「slot.」）。
+        // 行の箱の右に、語の間くらいの隙間（0.6 em）で字の画素が続いていれば、そこまで消す箱を広げる（背景を推し量る
+        // 範囲の中で、隣の文字の箱の手前まで。和文を置く所は変えない）
+        let boxes: Vec<_> = if b.ocr {
+            let analysis_right = rel(standard).2;
+            boxes
+                .into_iter()
+                .map(|bx| {
+                    let limit = i
+                        .obstacles
+                        .iter()
+                        .filter(|o| !b.lines.contains(o))
+                        .map(|o| rel(*o))
+                        .filter(|o| o.1 < bx.3 && bx.1 < o.3 && o.0 >= bx.2)
+                        .map(|o| o.0.saturating_sub(2))
+                        .fold(analysis_right, usize::min);
+                    extend_right(&pixels, w, bx, (0.6 * em) as usize, limit)
+                })
+                .collect()
+        } else {
+            boxes
+        };
+        if b.ocr {
+            inner.2 = boxes.iter().map(|b| b.2).fold(inner.2, usize::max);
+        }
+        // ほかの行の文字の箱（自分の行と半分以上重なる物は除く: 訳さない所として読んだ自分の矩形など）
+        let half_inside = |o: &Rect, l: &Rect| {
+            let c = clip(*o, *l);
+            c.w > 0 && c.h > 0 && c.w * c.h * 2 >= (o.w * o.h).min(l.w * l.h)
+        };
+        let keep_out: Vec<_> = i
+            .obstacles
+            .iter()
+            .filter(|o| !b.lines.iter().any(|l| half_inside(o, l)))
+            .filter(|o| clip(**o, region).w > 0 && clip(**o, region).h > 0)
+            .map(|o| rel(*o))
+            .collect();
         let src = Source {
             pixels: &pixels,
             w,
@@ -242,7 +284,7 @@ impl Paint {
             fg: b.fg,
             align: match b.role {
                 "button" | "tab" => Align::Center,
-                _ => Align::Left,
+                _ => align_of(b, i.obstacles),
             },
             // 2 行以上の本文は、和文の本文のように行いっぱいに詰める（文の切れ目で改行しない）
             paragraph: b.lines.len() >= 2 && (b.ocr || (is_doc && b.role == "text")),
@@ -254,6 +296,10 @@ impl Paint {
             spill_right: right_px,
             scale,
             web: i.web,
+            keep_out: &keep_out,
+            shape: i.options.shape,
+            seed: crate::trace::fingerprint(&b.text),
+            force: i.options.fit.fallback == crate::panel::Fallback::Here,
         };
         // 描画の不具合で読み取りのスレッドごと止まらないように、この 1 ブロックだけ諦める
         let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.painter.paint(&src, i.ja)))
@@ -261,9 +307,11 @@ impl Paint {
                 Err(windows::core::Error::new(windows::core::HRESULT(0x8000FFFFu32 as i32), "描画の途中で落ちた"))
             });
         match painted {
-            Ok(Some(painted)) => {
+            Ok(Some(mut painted)) => {
                 let top = painted.spilled;
-                Ok(Rendered { painted, region, pixels, top })
+                let ink = std::mem::take(&mut painted.ink);
+                let recipe = painted.recipe.take();
+                Ok(Rendered { painted, region, pixels, ink, recipe, top })
             }
             Ok(None) => {
                 let detail = format!("room_right={right_px} room_down={spill_px} ja_chars={}", i.ja.chars().count());
@@ -316,6 +364,99 @@ pub fn room(b: &UiaBlock, frame: Rect, scale: f32, obstacles: &[Rect], options: 
         down = down.min(o.y - gap - by1);
     }
     (down.max(0), right)
+}
+
+/// OCR の行の箱 `bx`（取り込んだ範囲 `px` の中。幅 `w`）の右に字の画素が続いていれば、その右端まで広げた箱。
+/// 字の画素 = 行の高さの真ん中 6 割の帯で、帯の右側の明るさの中央値（地）から 40 を超えて離れた画素。字の画素の無い
+/// 列が `gap` を超えて続いたら、そこで止める。`limit` より右へは広げない。
+fn extend_right(
+    px: &[u8],
+    w: usize,
+    bx: (usize, usize, usize, usize),
+    gap: usize,
+    limit: usize,
+) -> (usize, usize, usize, usize) {
+    let (x0, y0, x1, y1) = bx;
+    let limit = limit.min(w);
+    let (top, bottom) = (y0 + (y1 - y0) / 5, y1 - (y1 - y0) / 5);
+    if limit <= x1 || bottom <= top || px.len() < w * bottom * 4 {
+        return bx;
+    }
+    let luma = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        (px[i] as i32 * 29 + px[i + 1] as i32 * 150 + px[i + 2] as i32 * 77) >> 8
+    };
+    let mut hist = [0u32; 256];
+    for y in top..bottom {
+        for x in x1..limit {
+            hist[luma(x, y) as usize] += 1;
+        }
+    }
+    let half = (hist.iter().sum::<u32>() + 1) / 2;
+    let mut acc = 0;
+    let ground = (0..256).find(|&k| {
+        acc += hist[k];
+        acc >= half
+    });
+    let Some(ground) = ground.map(|g| g as i32) else { return bx };
+    let (mut end, mut blank) = (x1, 0);
+    for x in x1..limit {
+        if (top..bottom).any(|y| (luma(x, y) - ground).abs() > 40) {
+            end = x + 1;
+            blank = 0;
+        } else {
+            blank += 1;
+            if blank > gap {
+                break;
+            }
+        }
+    }
+    (x0, y0, end, y1)
+}
+
+/// ブロックの揃え方（和文を置く位置。M6）。
+/// - 2 行以上: 行の矩形の左端・中心・右端のうち、いちばんそろっている物（左端が 0.3 行高以内でそろえば左）
+/// - OCR の 1 行: すぐ上か下の行（ほかのブロック）と、中心だけがそろっていれば中央（中央揃えの対話の最後の短い行・
+///   字幕など）。描く係は画素からも揃え方を推し量り、中央・右と見えればそちらを使う（look::render）
+pub fn align_of(b: &UiaBlock, obstacles: &[Rect]) -> Align {
+    let lh = |ls: &[Rect]| {
+        let mut hs: Vec<i32> = ls.iter().map(|r| r.h).collect();
+        hs.sort_unstable();
+        hs[hs.len() / 2].max(1) as f32
+    };
+    let spread = |v: &[i32]| (v.iter().max().unwrap_or(&0) - v.iter().min().unwrap_or(&0)) as f32;
+    let edges = |ls: &[Rect]| {
+        let left: Vec<i32> = ls.iter().map(|r| 2 * r.x).collect();
+        let centre: Vec<i32> = ls.iter().map(|r| 2 * r.x + r.w).collect();
+        let right: Vec<i32> = ls.iter().map(|r| 2 * (r.x + r.w)).collect();
+        (spread(&left), spread(&centre), spread(&right))
+    };
+    if b.lines.len() >= 2 {
+        let h = lh(&b.lines);
+        let (l, c, r) = edges(&b.lines);
+        return if l <= 0.6 * h || (l <= c && l <= r) {
+            Align::Left
+        } else if c <= r {
+            Align::Center
+        } else {
+            Align::Right
+        };
+    }
+    let Some(&me) = b.lines.first().filter(|_| b.ocr) else { return Align::Left };
+    let h = me.h.max(1) as f32;
+    let beside = |o: &&Rect| {
+        let gap = if o.y > me.y { o.y - (me.y + me.h) } else { me.y - (o.y + o.h) };
+        **o != me && (gap as f32) <= 1.6 * h && (o.h - me.h).abs() as f32 <= 0.5 * h
+    };
+    let centred = obstacles.iter().filter(beside).any(|o| {
+        let (l, c, _) = edges(&[me, *o]);
+        c <= 1.2 * h && l > 1.2 * h
+    });
+    if centred {
+        Align::Center
+    } else {
+        Align::Left
+    }
 }
 
 /// ブロックの文字の大きさ（em の物理 px）: UIA の pt があればそれ、OCR なら行の高さから、部品なら矩形の高さから。
@@ -407,6 +548,44 @@ mod tests {
     }
 
     #[test]
+    fn an_ocr_box_grows_over_a_last_word_that_the_ocr_missed() {
+        // 白地に黒い「字」: 行の箱は x 10..60、読み落とした語が x 66..80（間 6 px）、離れた別の物が x 120..130
+        let (w, h) = (160usize, 30usize);
+        let mut px = vec![255u8; w * h * 4];
+        for y in 8..22 {
+            for x in (10..60).chain(66..80).chain(120..130) {
+                if x % 3 != 0 {
+                    px[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[20, 20, 20]);
+                }
+            }
+        }
+        let bx = (10, 6, 60, 24);
+        assert_eq!(extend_right(&px, w, bx, 9, w), (10, 6, 80, 24), "語の間くらいなら広げ、離れた物の手前で止める");
+        assert_eq!(extend_right(&px, w, bx, 3, w), bx, "間が広ければ広げない");
+        assert_eq!(extend_right(&px, w, bx, 9, 70), (10, 6, 69, 24), "隣の文字の箱の手前まで（69 は字の間の空き）");
+    }
+
+    #[test]
+    fn alignment_comes_from_the_lines() {
+        let ocr = |lines: Vec<Rect>| UiaBlock { ocr: true, lines, font: None, ..line("x", Rect::default()) };
+        let at = |cx: i32, w: i32, y: i32| Rect { x: cx - w / 2, y, w, h: 36 };
+        // 中央揃えの対話 2 行・左揃えの段落 2 行・右揃えの 2 行
+        let dialogue = ocr(vec![at(960, 1500, 800), at(960, 1460, 840)]);
+        assert_eq!(align_of(&dialogue, &[]), Align::Center);
+        let left = ocr(vec![Rect { x: 100, y: 0, w: 900, h: 36 }, Rect { x: 101, y: 40, w: 500, h: 36 }]);
+        assert_eq!(align_of(&left, &[]), Align::Left);
+        let right = ocr(vec![Rect { x: 100, y: 0, w: 900, h: 36 }, Rect { x: 500, y: 40, w: 500, h: 36 }]);
+        assert_eq!(align_of(&right, &[]), Align::Right);
+        // 対話の下の短い 1 行（Health-20）: すぐ上の行と中心がそろうので中央。離れていれば左
+        let short = ocr(vec![at(960, 150, 880)]);
+        assert_eq!(align_of(&short, &dialogue.lines), Align::Center);
+        assert_eq!(align_of(&ocr(vec![at(960, 150, 1100)]), &dialogue.lines), Align::Left);
+        // UIA の 1 行は左のまま
+        let uia = UiaBlock { lines: vec![at(960, 150, 880)], ..line("x", Rect::default()) };
+        assert_eq!(align_of(&uia, &dialogue.lines), Align::Left);
+    }
+
+    #[test]
     fn room_respects_the_switches_and_buttons() {
         let b = line("Settings", Rect { x: 100, y: 100, w: 80, h: 20 });
         let off = Options { fit: Fit { extend: false, wrap: false, ..Fit::default() }, ..Options::default() };
@@ -480,4 +659,5 @@ mod tests {
         assert!(!r.top, "{}", r.painted.fit);
         assert!(r.painted.fit.ends_with("down=false"), "{}", r.painted.fit);
     }
+
 }

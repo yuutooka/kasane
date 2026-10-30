@@ -120,9 +120,22 @@ fn jtf_spacing(s: &str) -> String {
     out
 }
 
+/// 訳の中の改行をなくす（改行の位置は描くときに決める。改行が残ると、和文を詰めたあとに行が 1 つ増え、置く位置が
+/// ずれる）。英字・数字どうしの間の改行は空白にする。
+fn join_lines(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for (k, part) in t.split(['\n', '\r']).map(str::trim).filter(|p| !p.is_empty()).enumerate() {
+        let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+        if k > 0 && latin(out.chars().last()) && latin(part.chars().next()) {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 pub fn normalize(ja: &str, src: &str, role: &str, house: House) -> String {
-    let mut t: String = ja
-        .trim()
+    let mut t: String = join_lines(ja.trim())
         .chars()
         .map(|c| match c {
             '\u{ff10}'..='\u{ff19}' | '\u{ff21}'..='\u{ff3a}' | '\u{ff41}'..='\u{ff5a}' => {
@@ -282,6 +295,10 @@ mod tests {
         assert_eq!(normalize("再起動してください", "Restart", "menuitem", House::Ms), "再起動する");
         assert_eq!(normalize("保存しないでください。", "Please don't save.", "button", House::Ms), "保存しないでください。");
         assert_eq!(normalize("ＵＳＢメモリ", "", "text", House::Ms), "USB メモリ");
+        // 訳の中の改行はなくす（英字どうしの間は空白）
+        assert_eq!(normalize("嵐が甲板を襲い、\n船は沈み始めた。", "", "text", House::Ms), "嵐が甲板を襲い、船は沈み始めた。");
+        assert_eq!(join_lines("Wi-Fi\r\nの設定"), "Wi-Fiの設定");
+        assert_eq!(join_lines("Save\nAll"), "Save All");
         assert_eq!(
             normalize("最終確認日時：本日 午前9時41分", "", "text", House::Ms),
             "最終確認日時: 本日 午前9時41分"

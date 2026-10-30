@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use crate::geom::{clip, relative, Rect};
+use crate::geom::{clip, iou, relative, Rect};
 use crate::paint::em_px;
 use crate::uia::UiaBlock;
 
@@ -74,6 +74,17 @@ pub struct Unit {
     pub traced: bool,
     /// 最後に記録した「描かなかった理由」（読み直しのたびに同じ理由を繰り返し残さない）
     pub last_miss: Option<&'static str>,
+    /// OCR の欠片: 何回の OCR で続けて読めたか（同じ文が同じ所に。2 回なら、地が動いていても字は止まっている）
+    pub reads: u32,
+    /// OCR の欠片: はじめて読んだとき、辺り（字が少しずつ出る先も含む）が止まっていた
+    pub calm: bool,
+}
+
+impl Unit {
+    /// OCR で読んだ文が出きっている（字が少しずつ出ている途中の文を訳さない: architecture-next §17.1）。
+    pub fn steady(&self) -> bool {
+        self.calm || self.reads >= 2
+    }
 }
 
 /// 翻訳を待っている単位。
@@ -102,6 +113,15 @@ pub struct Placement {
     /// 取り込んだ範囲（窓の枠からの相対位置）と、そのときの画素
     pub region: Rect,
     pub sample: Vec<u8>,
+    /// 元の字の画素（`region` の大きさ、1 = 字）。字が変わったかはここだけで、地が変わったかはそれ以外で比べる。
+    /// 空なら（吹き出し・字の画素が少なすぎる）文字の箱の中の全部の画素で比べる
+    pub ink: Vec<u8>,
+    /// 地を作り直すのに要る物（形・元の字のマスク。§17.2。吹き出しには無い）
+    pub recipe: Option<crate::look::ground::Recipe>,
+    /// すぐの地にした訳を、じっくりの地にする時刻（すぐの地のあいだだけ）
+    pub careful_at: Option<Instant>,
+    /// 最後に描いた（地を作り直した）時刻。地だけが変わったときの作り直しの間をあける
+    pub drawn_at: Instant,
     /// この時刻まで、背景が変わっていないか確かめる
     pub verify_until: Option<Instant>,
     /// 吹き出しで見せているもの（背景の確かめ直しはしない）
@@ -128,6 +148,13 @@ pub struct Map {
     pub placements: Vec<Placement>,
     /// OCR で読んだブロック（窓の枠からの相対位置で覚える。窓が動いても読み直さない）
     pub ocr: Vec<UiaBlock>,
+    /// OCR で読んだ回数（読み直すたびに 1 増える。欠片の `Unit::reads` を数える）
+    pub ocr_reads: u64,
+    /// 欠片の `reads` を最後に数えたときの `ocr_reads`
+    counted: u64,
+    /// 前の 2 回の OCR で読めた文（何回目の OCR か・文字の箱・文・続けて読めた回数）。読みのゆれ・読み落としで
+    /// 欠片が新しくなっても、似た文が同じ所にあれば続きとして数える
+    history: Vec<(u64, Rect, String, u32)>,
     next: PieceId,
     next_container: ContainerId,
 }
@@ -141,9 +168,52 @@ impl Map {
             units: HashMap::new(),
             placements: Vec::new(),
             ocr: Vec::new(),
+            ocr_reads: 0,
+            counted: 0,
+            history: Vec::new(),
             next: 0,
             next_container: ROOT,
         }
+    }
+
+    /// 読み直しのたびに呼ぶ: まだ出きったと分からない OCR の欠片のうち、`calm`（読んでから辺りが変わっていない）
+    /// の物は、読んだとき出きっていた（止まった窓は OCR で読み直さないので、ここで確かめる）。
+    pub fn calm_ocr(&mut self, calm: impl Fn(&Piece) -> bool) {
+        for p in self.pieces.iter().filter(|p| p.block.ocr) {
+            let u = self.units.entry(p.id).or_default();
+            if !u.calm && calm(p) {
+                u.calm = true;
+            }
+        }
+    }
+
+    /// OCR で読み直したあとの最初の `read` のあとに呼ぶ: OCR の欠片の、続けて読めた回数を 1 増やす。はじめて
+    /// 読めた欠片は、前の 2 回に似た文（`similar`。伸びていない: 字が少しずつ出ているのではない）が同じ所に
+    /// あれば、その続きとして数える。`calm` で辺りが止まっていたかも決める。読み直していなければ何もしない。
+    pub fn count_reads(&mut self, similar: impl Fn(&str, &str) -> bool, calm: impl Fn(&Piece) -> bool) {
+        if self.counted == self.ocr_reads {
+            return;
+        }
+        let n = self.ocr_reads;
+        self.counted = n;
+        self.history.retain(|h| h.0 + 2 >= n);
+        let mut now = Vec::new();
+        for p in self.pieces.iter().filter(|p| p.block.ocr) {
+            let u = self.units.entry(p.id).or_default();
+            u.reads += 1;
+            if u.reads == 1 {
+                let len = p.block.text.chars().count();
+                let before = self.history.iter().filter(|h| {
+                    iou(h.1, p.rel) >= 0.5 && len <= h.2.chars().count() + 1 && similar(&h.2, &p.block.text)
+                });
+                if let Some(r) = before.map(|h| h.3).max() {
+                    u.reads = r + 1;
+                }
+                u.calm = calm(p);
+            }
+            now.push((n, p.rel, p.block.text.clone(), u.reads));
+        }
+        self.history.extend(now);
     }
 
     pub fn read(&mut self, blocks: Vec<UiaBlock>, frame: Rect, scale: f32) -> (Vec<u64>, Vec<ContainerChange>) {
@@ -345,6 +415,53 @@ mod tests {
         let (_, ch) = m.read(vec![block("File", 110, 120)], FRAME, 1.0);
         assert_eq!(ch, vec![ContainerChange::Remove(view)]);
         assert!(m.container(view).is_none());
+    }
+
+    #[test]
+    fn ocr_text_is_steady_when_read_twice_or_read_while_calm() {
+        let ocr = |text: &str| UiaBlock { ocr: true, ..block(text, 110, 120) };
+        let same = |a: &str, b: &str| a == b;
+        // 似ていると答える物（伸びた文は、似ていても続きにしない）
+        let any = |_: &str, _: &str| true;
+        let mut m = Map::new();
+        // 字が少しずつ出ている対話: 読むたびに文が伸びるので、どれも 1 回しか読めない
+        for text in ["You quicken", "You quicken your pace", "You quicken your pace and try"] {
+            m.ocr_reads += 1;
+            m.read(vec![ocr(text)], FRAME, 1.0);
+            m.count_reads(any, |_| false);
+            assert!(!m.units[&m.pieces[0].id].steady(), "{text}");
+        }
+        // 出きった文を 2 回読めた
+        m.ocr_reads += 1;
+        m.read(vec![ocr("You quicken your pace and try")], FRAME, 1.0);
+        m.count_reads(same, |_| false);
+        assert!(m.units[&m.pieces[0].id].steady());
+        // 読み直していない回（前の OCR の結果をまた使う）は数えない
+        m.read(vec![ocr("Health-20")], FRAME, 1.0);
+        m.count_reads(same, |_| false);
+        assert!(!m.units.contains_key(&m.pieces[0].id) || m.units[&m.pieces[0].id].reads == 0);
+        // 辺りが止まっているときに読めた文は、1 回で出きっている
+        m.ocr_reads += 1;
+        m.read(vec![ocr("Health-20")], FRAME, 1.0);
+        m.count_reads(same, |_| true);
+        assert!(m.units[&m.pieces[0].id].steady());
+        // 読みのゆれ（Settinqs / Settings）と 1 回の読み落としをはさんでも、同じ所の似た文は続きとして数える
+        let misread = |a: &str, b: &str| a.replace('q', "g") == b.replace('q', "g");
+        for (text, steady) in [("Settinqs", false), ("", false), ("Settings", true)] {
+            m.ocr_reads += 1;
+            m.read(if text.is_empty() { vec![] } else { vec![ocr(text)] }, FRAME, 1.0);
+            m.count_reads(misread, |_| false);
+            if !text.is_empty() {
+                assert_eq!(m.units[&m.pieces[0].id].steady(), steady, "{text}");
+            }
+        }
+        // 読んでから辺りが止まっていると分かれば、あとから出きったとする
+        m.ocr_reads += 1;
+        m.read(vec![ocr("Inventory full")], FRAME, 1.0);
+        m.count_reads(same, |_| false);
+        assert!(!m.units[&m.pieces[0].id].steady());
+        m.calm_ocr(|_| true);
+        assert!(m.units[&m.pieces[0].id].steady());
     }
 
     #[test]

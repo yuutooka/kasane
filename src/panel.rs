@@ -117,14 +117,48 @@ pub struct Fit {
     pub extend: bool,
     /// 下の空いている所へ行を増やしてよい
     pub wrap: bool,
-    /// どれでも入らないとき: 吹き出しで見せる（true）か、英語のまま（false）
-    pub note: bool,
+    /// どれでも入らないときの最後の手
+    pub fallback: Fallback,
+}
+
+/// どの手でも入らないときの最後の手（settings.json の `fallback`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// 吹き出しで見せる（英語に印を付け、マウスを乗せると和訳）
+    Note,
+    /// 英語のまま
+    English,
+    /// その場に描く: いちばん小さく（元の 0.4 倍まで）詰めて、はみ出してでも描く
+    Here,
 }
 
 impl Default for Fit {
     fn default() -> Self {
-        Self { shrink: true, min_scale: 0.7, extend: true, wrap: true, note: true }
+        Self { shrink: true, min_scale: 0.7, extend: true, wrap: true, fallback: Fallback::Note }
     }
+}
+
+/// 訳の地の形（settings.json の `shape`。architecture-next §17.2）。
+pub use crate::look::ground::Shape;
+
+/// 描き方の基本（settings.json の `style`）。吹き出しが嫌な人も、吹き出しを基本にしたい人もいる。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    /// 元の文字を消して、その場に重ねる（標準）
+    InPlace,
+    /// 元の英語は残し、印にマウスを乗せると和訳の吹き出し
+    Note,
+}
+
+/// 字が動いたときの付いていき方（settings.json の `motion`。architecture-next §17.3）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motion {
+    /// 次の位置まで、なめらかにつなぐ（標準）
+    Smooth,
+    /// なめらかに、さらに速さから少し先を読む（遅れにくい。止まるとき少し行き過ぎて戻る）
+    Predict,
+    /// すぐ次の位置へ跳ぶ（前の作り）
+    Jump,
 }
 
 impl Fit {
@@ -135,8 +169,8 @@ impl Fit {
         let mut f = Fit::default();
         match v["fit"].as_str() {
             Some("shrink") => f.min_scale = 0.5,
-            Some("english") => f.note = false,
-            None if v["notes"].as_bool() == Some(false) => f.note = false,
+            Some("english") => f.fallback = Fallback::English,
+            None if v["notes"].as_bool() == Some(false) => f.fallback = Fallback::English,
             _ => {}
         }
         if let Some(b) = v["shrink"].as_bool() {
@@ -152,8 +186,9 @@ impl Fit {
             f.wrap = b;
         }
         match v["fallback"].as_str() {
-            Some("english") => f.note = false,
-            Some("note") => f.note = true,
+            Some("english") => f.fallback = Fallback::English,
+            Some("note") => f.fallback = Fallback::Note,
+            Some("here") => f.fallback = Fallback::Here,
             _ => {}
         }
         f
@@ -167,12 +202,20 @@ pub struct Options {
     pub modes: Vec<Mode>,
     /// 入らない訳の扱い
     pub fit: Fit,
+    /// 描き方の基本・地の形・字が動いたときの付いていき方
+    pub style: Style,
+    pub shape: Shape,
+    pub motion: Motion,
     /// 翻訳を待っている文の下に線を出す
     pub pending: bool,
     /// 訳の文字の大きさ（元の文字に対する比率。1.0 が標準）
     pub scale: f32,
     /// 録画・スクリーンショット・画面共有に訳を写す（標準は写さない: 元の画面だけが写る）
     pub capture: bool,
+    /// 文書の見えている所のすぐ下の段落を、スクロールする前に訳しておく（UIA で読める文書だけ。翻訳の量が増える）
+    pub prefetch: bool,
+    /// 訳を片付けるとき、短くフェードする（切ればすぐ消す）
+    pub fade_out: bool,
     /// 学習の組を貯める（learn.rs。標準は切ってある）
     pub learn: Learn,
 }
@@ -238,9 +281,14 @@ impl Default for Options {
             mode: Mode::Replace,
             modes: vec![Mode::Replace, Mode::Off],
             fit: Fit::default(),
+            style: Style::InPlace,
+            shape: Shape::Soft,
+            motion: Motion::Smooth,
             pending: true,
             scale: 1.0,
             capture: false,
+            prefetch: true,
+            fade_out: true,
             learn: Learn::default(),
         }
     }
@@ -278,9 +326,25 @@ pub fn load_options() -> Options {
         mode: v["mode"].as_str().and_then(Mode::parse).unwrap_or(d.mode),
         modes,
         fit: Fit::from_settings(&v),
+        style: match v["style"].as_str() {
+            Some("note") => Style::Note,
+            _ => d.style,
+        },
+        shape: match v["shape"].as_str() {
+            Some("rect") => Shape::Rect,
+            Some("brush") => Shape::Brush,
+            _ => d.shape,
+        },
+        motion: match v["motion"].as_str() {
+            Some("predict") => Motion::Predict,
+            Some("jump") => Motion::Jump,
+            _ => d.motion,
+        },
         pending: v["pending"].as_bool().unwrap_or(d.pending),
         scale: v["scale"].as_f64().map(|s| (s as f32).clamp(0.6, 1.5)).unwrap_or(d.scale),
         capture: v["capture"].as_bool().unwrap_or(d.capture),
+        prefetch: v["prefetch"].as_bool().unwrap_or(d.prefetch),
+        fade_out: v["fade_out"].as_bool().unwrap_or(d.fade_out),
         learn: Learn::from_settings(&v),
     }
 }
@@ -300,15 +364,16 @@ mod tests {
     #[test]
     fn fit_defaults_use_everything_at_once() {
         let f = Fit::from_settings(&json!({}));
-        assert!(f.shrink && f.extend && f.wrap && f.note);
+        assert!(f.shrink && f.extend && f.wrap && f.fallback == Fallback::Note);
         assert_eq!(f.min_scale, 0.7);
+        assert_eq!(Fit::from_settings(&json!({"fallback": "here"})).fallback, Fallback::Here);
     }
 
     #[test]
     fn old_fit_settings_are_carried_over() {
         assert_eq!(Fit::from_settings(&json!({"fit": "shrink"})).min_scale, 0.5);
-        assert!(!Fit::from_settings(&json!({"fit": "english"})).note);
-        assert!(!Fit::from_settings(&json!({"notes": false})).note);
+        assert_eq!(Fit::from_settings(&json!({"fit": "english"})).fallback, Fallback::English);
+        assert_eq!(Fit::from_settings(&json!({"notes": false})).fallback, Fallback::English);
         // 前の「改行」「横に伸ばす」「吹き出し」は、全部入の標準になる
         for old in ["note", "wrap", "extend"] {
             assert_eq!(Fit::from_settings(&json!({ "fit": old })), Fit::default());
@@ -320,7 +385,13 @@ mod tests {
         let f = Fit::from_settings(
             &json!({"fit": "english", "fallback": "note", "shrink": false, "wrap": false, "min_scale": 0.2}),
         );
-        assert!(f.note && !f.shrink && !f.wrap && f.extend);
+        assert!(f.fallback == Fallback::Note && !f.shrink && !f.wrap && f.extend);
         assert_eq!(f.min_scale, 0.4); // 下限より小さい値は 0.4 に
+    }
+
+    #[test]
+    fn style_shape_and_motion_have_defaults() {
+        let d = Options::default();
+        assert_eq!((d.style, d.shape, d.motion), (Style::InPlace, Shape::Soft, Motion::Smooth));
     }
 }

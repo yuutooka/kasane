@@ -7,12 +7,15 @@ description = "画面の英語に日本語訳を重ねる（ライブ版の Goog
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# K2 を NPU で動かす ONNX Runtime の C API の型（DLL は kasane が自分で読む: k2/npu.rs）
+ort-sys = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-22", "disable-linking"] }
 unicode-normalization = "0.1"
 windows-collections = "0.2"
 windows-core = "0.61"
 windows-future = "0.2"
 windows-numerics = "0.2"
 windows = { version = "0.61", features = [
+    "ApplicationModel",
     "Foundation",
     "Foundation_Collections",
     "Globalization",
@@ -21,6 +24,7 @@ windows = { version = "0.61", features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Graphics_Imaging",
+    "Management_Deployment",
     "Media_Ocr",
     "Security_Authorization_AppCapabilityAccess",
     "Security_Cryptography",
@@ -50,9 +54,14 @@ windows = { version = "0.61", features = [
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]
 debug = "line-tables-only"
+
+[dev-dependencies]
+# K2 の復号の試験で、モデル側の場面（np.savez_compressed の .npz）を読む
+miniz_oxide = "0.8"

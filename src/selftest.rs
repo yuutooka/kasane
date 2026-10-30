@@ -8,9 +8,10 @@ use windows::Win32::Foundation::{
     CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetPixel,
-    InvalidateRect, ReleaseDC, SelectObject, SetBkMode, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DT_LEFT, DT_WORDBREAK, FW_NORMAL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, ExcludeClipRect, FillRect, GetDC, GetPixel, InvalidateRect, ReleaseDC,
+    SelectObject, SetBkMode, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER, DT_LEFT, DT_WORDBREAK,
+    FW_NORMAL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -34,6 +35,15 @@ const EV_HANG: PCWSTR = w!("Local\\kasane_selftest_hang");
 const EV_RAISE: PCWSTR = w!("Local\\kasane_selftest_raise");
 const EV_SHIFT: PCWSTR = w!("Local\\kasane_selftest_shift");
 const EV_EDGE: PCWSTR = w!("Local\\kasane_selftest_edge");
+const EV_ANIMATE: PCWSTR = w!("Local\\kasane_selftest_animate");
+/// 地が動き続ける帯に描く英文（3D の場面の上の HUD の代わり）と、字が少しずつ出る英文（ゲームの対話の代わり）
+const HUD_TEXT: &str = "Your health is low";
+const TYPED_TEXT: &str = "The door is locked from the inside";
+/// 中央揃えで 2 行に分かれた 1 つの文（ゲームの対話の代わり。M6: 行ごとでなく 1 つにまとめて訳す）
+const PARAGRAPH_LINES: [&str; 2] = ["The storm swept the deck as you held on,", "and the old ship began to sink."];
+/// 帯の地の色を変える間（ms）と、字が 1 字ずつ出る間（ms）
+const BAND_EVERY_MS: u64 = 60;
+const TYPE_EVERY_MS: u64 = 60;
 /// 対象の窓に GDI で直接描く英文（UIA からは読めない。OCR で読む）。
 const GDI_TEXT: &str =
     "kasane selftest target\n\nSave changes to Untitled?\nInventory full\nThe quick brown fox jumps over the lazy dog.";
@@ -45,12 +55,46 @@ const COVER_BG: u32 = 0x00703020;
 
 // ---- 対象の窓（子プロセス） ----
 
-static mut EVENTS: (HANDLE, HANDLE, HANDLE, HANDLE) = (
+static mut EVENTS: (HANDLE, HANDLE, HANDLE, HANDLE, HANDLE) = (
+    HANDLE(std::ptr::null_mut()),
     HANDLE(std::ptr::null_mut()),
     HANDLE(std::ptr::null_mut()),
     HANDLE(std::ptr::null_mut()),
     HANDLE(std::ptr::null_mut()),
 );
+/// 地が動き続ける帯（EV_ANIMATE で 0 → 1 → 2 → 3 → 0 と進める）: 0 = 無し、1 = HUD の英文、2 = 字が少しずつ出る英文、
+/// 3 = 中央揃えの 2 行の文
+static BAND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 帯を始めた時刻（帯の地の色と、出す字の数を決める）
+static BAND_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// 帯の矩形（窓の中身の座標）: 左、中身の高さの 47% の所。入力欄（右）と部品（62% より下）にかからない。
+/// 字の上下にも地がある高さにする（背景を推し量る範囲が帯の外の窓の地にかからないように）
+fn band_rect(h: HWND) -> RECT {
+    let mut c = RECT::default();
+    unsafe {
+        let _ = GetClientRect(h, &mut c);
+    }
+    let s = geom::scale(h);
+    let top = (c.bottom as f32 * 0.47) as i32;
+    RECT { left: 16, top, right: 16 + (300.0 * s) as i32, bottom: top + (44.0 * s) as i32 }
+}
+
+/// 帯の中の英文の上端（帯の上からの px。14 px の字が帯の高さの中ほどに来る）
+fn band_text_top(h: HWND) -> i32 {
+    (14.0 * geom::scale(h)).round() as i32
+}
+
+/// 帯が出ている間、白黒が入れ替わり続ける四角（窓の中身の右上。字のある所から離す）: 窓全体が止まらない
+fn busy_rect(h: HWND) -> RECT {
+    let mut c = RECT::default();
+    unsafe {
+        let _ = GetClientRect(h, &mut c);
+    }
+    let s = geom::scale(h);
+    let (size, gap) = ((48.0 * s) as i32, (16.0 * s) as i32);
+    RECT { left: c.right - gap - size, top: gap, right: c.right - gap, bottom: gap + size }
+}
 /// GDI で描く英文のずれ（px）。試験から EV_SHIFT で、ずらす・戻すを切り替える（窓の中身だけが動く）
 static SHIFTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// GDI で描く英文を上へずらして、最初の行の上半分を窓の中身の外へ出す（EV_EDGE で切り替える）
@@ -70,7 +114,7 @@ fn edge_shift(h: HWND) -> (i32, i32) {
 pub fn target() -> i32 {
     unsafe {
         let open = |name| OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE, false, name).unwrap_or_default();
-        EVENTS = (open(EV_HANG), open(EV_RAISE), open(EV_SHIFT), open(EV_EDGE));
+        EVENTS = (open(EV_HANG), open(EV_RAISE), open(EV_SHIFT), open(EV_EDGE), open(EV_ANIMATE));
         let Ok(instance) = GetModuleHandleW(None) else { return 1 };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -190,10 +234,6 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             let dc = BeginPaint(h, &mut ps);
             let mut r = RECT::default();
             let _ = GetClientRect(h, &mut r);
-            let bg = CreateSolidBrush(COLORREF(TARGET_BG));
-            FillRect(dc, &r, bg);
-            let _ = DeleteObject(bg.into());
-            SetBkMode(dc, TRANSPARENT);
             // UIA からは読めない文字（OCR で読む）。ふつうの UI と同じくらいの大きさで描く
             let font = CreateFontW(
                 -(14.0 * geom::scale(h)).round() as i32,
@@ -211,6 +251,63 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 0,
                 w!("Segoe UI"),
             );
+            // 地が動き続ける帯と、その上の英文。別の絵に描いてから 1 回で写し、窓の地を塗るときは帯を除く
+            // （ゲームと同じく、描きかけの帯が取り込まれないように）
+            let band = BAND.load(std::sync::atomic::Ordering::Relaxed);
+            let since = BAND_SINCE.lock().ok().and_then(|t| *t).map_or(0, |t| t.elapsed().as_millis() as u64);
+            if band != 0 {
+                let b = band_rect(h);
+                let (bw, bh) = (b.right - b.left, b.bottom - b.top);
+                let mem = CreateCompatibleDC(Some(dc));
+                let bmp = CreateCompatibleBitmap(dc, bw, bh);
+                let old_bmp = SelectObject(mem, bmp.into());
+                // 地: 色が少しずつ大きく変わり続ける（BAND_EVERY_MS ごとに 8 ずつ、165〜245 を行き来する。
+                // 3D の場面の代わり。模様の地は Windows の OCR がばらばらに読むので、一様な色にする）
+                let phase = ((since / BAND_EVERY_MS) as i32 * 8).rem_euclid(160);
+                let v = (165 + if phase < 80 { phase } else { 160 - phase }) as u32;
+                let br = CreateSolidBrush(COLORREF(v | (v.saturating_sub(10) << 8) | (v.saturating_sub(25) << 16)));
+                FillRect(mem, &RECT { left: 0, top: 0, right: bw, bottom: bh }, br);
+                let _ = DeleteObject(br.into());
+                SetBkMode(mem, TRANSPARENT);
+                let old_font = SelectObject(mem, font.into());
+                if band == 3 {
+                    // 中央揃えの 2 行（ゲームの対話と同じく、行送りは字の高さの 1.15 倍ほどに詰める）
+                    let s = geom::scale(h);
+                    let (top, pitch) = ((5.0 * s) as i32, (16.0 * s).round() as i32);
+                    for (k, text) in PARAGRAPH_LINES.iter().enumerate() {
+                        let mut line: Vec<u16> = text.encode_utf16().collect();
+                        let y = top + k as i32 * pitch;
+                        let mut tr = RECT { left: 0, top: y, right: bw, bottom: y + pitch + 4 };
+                        DrawTextW(mem, &mut line, &mut tr, DT_CENTER);
+                    }
+                } else {
+                    let line = if band == 1 {
+                        HUD_TEXT.to_string()
+                    } else {
+                        TYPED_TEXT.chars().take((since / TYPE_EVERY_MS) as usize + 1).collect()
+                    };
+                    let mut line: Vec<u16> = line.encode_utf16().collect();
+                    let mut tr = RECT { left: 8, top: band_text_top(h), right: bw, bottom: bh };
+                    DrawTextW(mem, &mut line, &mut tr, DT_LEFT);
+                }
+                SelectObject(mem, old_font);
+                let _ = BitBlt(dc, b.left, b.top, bw, bh, Some(mem), 0, 0, SRCCOPY);
+                SelectObject(mem, old_bmp);
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(mem);
+                let _ = ExcludeClipRect(dc, b.left, b.top, b.right, b.bottom);
+            }
+            let bg = CreateSolidBrush(COLORREF(TARGET_BG));
+            FillRect(dc, &r, bg);
+            let _ = DeleteObject(bg.into());
+            if band != 0 {
+                // 字のある所から離れた所で白黒が入れ替わる四角（窓全体が止まらない）
+                let br =
+                    CreateSolidBrush(COLORREF(if (since / BAND_EVERY_MS) % 2 == 0 { 0x00202020 } else { 0x00f8f8f8 }));
+                FillRect(dc, &busy_rect(h), br);
+                let _ = DeleteObject(br.into());
+            }
+            SetBkMode(dc, TRANSPARENT);
             let old = SelectObject(dc, font.into());
             let mut text: Vec<u16> = GDI_TEXT.encode_utf16().collect();
             let (dx, dy) = if SHIFTED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -229,7 +326,20 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             LRESULT(0)
         }
         WM_TIMER => {
-            let (hang, raise, shift, edge) = EVENTS;
+            let (hang, raise, shift, edge, animate) = EVENTS;
+            if !animate.is_invalid() && WaitForSingleObject(animate, 0) == WAIT_OBJECT_0 {
+                let _ = ResetEvent(animate);
+                let next = (BAND.load(std::sync::atomic::Ordering::Relaxed) + 1) % 4;
+                BAND.store(next, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut t) = BAND_SINCE.lock() {
+                    *t = Some(Instant::now());
+                }
+                let _ = InvalidateRect(Some(h), None, true);
+            } else if BAND.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                let (b, busy) = (band_rect(h), busy_rect(h));
+                let _ = InvalidateRect(Some(h), Some(&b), false);
+                let _ = InvalidateRect(Some(h), Some(&busy), false);
+            }
             if !hang.is_invalid() && WaitForSingleObject(hang, 0) == WAIT_OBJECT_0 {
                 let _ = ResetEvent(hang);
                 std::thread::sleep(Duration::from_millis(HANG_MS));
@@ -499,6 +609,7 @@ pub fn run() -> i32 {
         let raise = CreateEventW(None, true, false, EV_RAISE).expect("CreateEventW");
         let shift = CreateEventW(None, true, false, EV_SHIFT).expect("CreateEventW");
         let edge = CreateEventW(None, true, false, EV_EDGE).expect("CreateEventW");
+        let animate = CreateEventW(None, true, false, EV_ANIMATE).expect("CreateEventW");
         let instance = GetModuleHandleW(None).expect("GetModuleHandleW");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -945,6 +1056,110 @@ pub fn run() -> i32 {
         );
         let _ = SetEvent(edge);
         pump(800);
+        // 地が動き続ける帯（窓全体が止まらない: ゲームの代わり）の上の英文も訳し、地が変わり続けても隠さない
+        // （architecture-next §17.1: ブロックごとに止まったかを見る。字の画素だけで比べ、地だけなら描き直す）
+        let c = geom::client_on_screen(t).unwrap_or_default();
+        let b = band_rect(t);
+        let band = Rect { x: c.x + b.left, y: c.y + b.top, w: b.right - b.left, h: b.bottom - b.top };
+        let hud = Rect { x: band.x + 8, y: band.y + band_text_top(t), w: (110.0 * s) as i32, h: (14.0 * s) as i32 };
+        let _ = SetEvent(animate);
+        let hud_started = Instant::now();
+        let mut d = 0.0;
+        while hud_started.elapsed() < Duration::from_secs(8) {
+            d = overlay_coverage(&ovs, t, ov, hud);
+            if d > 0.05 {
+                break;
+            }
+            pump(300);
+        }
+        let hud_ms = ms_since(hud_started);
+        // 出たあとも隠れず、地が変わるのに合わせて描き直す（貼った回数が増える）
+        ovs.drain();
+        let uploads_before = ovs.uploads(t);
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            pump(400);
+            kept.push((overlay_coverage(&ovs, t, ov, hud) * 100.0).round());
+        }
+        ovs.drain();
+        let redrawn = ovs.uploads(t) - uploads_before;
+        rep.check(
+            "地が動き続けても訳す",
+            d > 0.05 && kept.iter().all(|k| *k > 5.0) && redrawn > 0,
+            format!(
+                "{hud_ms:.0} ms で {:.0}% に訳の絵、そのあと {kept:?}%、地に合わせて貼り直し {redrawn} 回",
+                d * 100.0
+            ),
+        );
+        // 字が少しずつ出る英文（ゲームの対話。地も動き続ける）: 出ている途中の文は訳さず、出きってから訳す
+        let from = crate::trace::recent(1).last().map_or(0, |e| e.t_ms);
+        let _ = SetEvent(animate);
+        let f = geom::frame_bounds(t).unwrap_or_default();
+        let band_rel = Rect { x: band.x - f.x, y: band.y - f.y, ..band };
+        let full = TYPED_TEXT.chars().count() as u32;
+        let typed_started = Instant::now();
+        let mut shown: Vec<u32> = Vec::new();
+        while typed_started.elapsed() < Duration::from_secs(12) {
+            shown = crate::trace::recent(400)
+                .into_iter()
+                .filter(|e| e.t_ms > from && e.code == "show")
+                .filter(|e| e.rect.is_some_and(|r| geom::clip(r, band_rel).w > 0 && geom::clip(r, band_rel).h > 0))
+                .map(|e| e.chars)
+                .collect();
+            if shown.iter().any(|&n| n + 4 >= full) {
+                break;
+            }
+            pump(200);
+        }
+        let partial = shown.iter().filter(|&&n| n + 4 < full).count();
+        rep.check(
+            "字が少しずつ出る文は出きってから",
+            partial == 0 && shown.iter().any(|&n| n + 4 >= full),
+            format!("描いた {:?} 字（全部で {full} 字、{:.0} ms）", shown, ms_since(typed_started)),
+        );
+        // 中央揃えで 2 行に分かれた 1 つの文（行送りは詰まっている）: 行ごとでなく 1 つにまとめて読み、1 つの訳として
+        // 描く（M6。行ごとに訳すと、大きさと地がばらばらになり、上の行の和文が下の行にかかる）。OCR が 1 回だけ行の
+        // 一部を読み落とすと、その回は行ごとに分かれることがある（中心がそろわない）。次に読めたときに 1 つにまとまり、
+        // 行ごとの訳が片付けば合格
+        let from = crate::trace::recent(1).last().map_or(0, |e| e.t_ms);
+        let _ = SetEvent(animate);
+        let joined = PARAGRAPH_LINES.join(" ").chars().count() as u32;
+        let in_band = |e: &crate::trace::Event| {
+            e.rect.is_some_and(|r| geom::clip(r, band_rel).w > 0 && geom::clip(r, band_rel).h > 0)
+        };
+        let para_started = Instant::now();
+        let (mut drawn, mut removed) = (Vec::new(), Vec::new());
+        let whole = |v: &[u32]| v.iter().any(|&n| n + 4 >= joined);
+        let pieces = |v: &[u32]| v.iter().filter(|&&n| n + 4 < joined).copied().collect::<Vec<u32>>();
+        while para_started.elapsed() < Duration::from_secs(10) {
+            let recent: Vec<_> =
+                crate::trace::recent(400).into_iter().filter(|e| e.t_ms > from && in_band(e)).collect();
+            drawn = recent.iter().filter(|e| matches!(e.code, "show" | "note")).map(|e| e.chars).collect::<Vec<u32>>();
+            removed = recent
+                .iter()
+                .filter(|e| matches!(e.code, "replaced_by_new" | "gone"))
+                .map(|e| e.chars)
+                .collect::<Vec<u32>>();
+            let mut left = pieces(&drawn);
+            left.retain(|n| !removed.contains(n));
+            if whole(&drawn) && left.is_empty() {
+                break;
+            }
+            pump(200);
+        }
+        let mut left = pieces(&drawn);
+        left.retain(|n| !removed.contains(n));
+        rep.check(
+            "中央揃えの 2 行は 1 つの訳",
+            whole(&drawn) && left.is_empty(),
+            format!(
+                "描いた {drawn:?} 字（2 行で {joined} 字）、行ごとの訳 {:?} のうち残った {left:?}（{:.0} ms）",
+                pieces(&drawn),
+                ms_since(para_started)
+            ),
+        );
+        let _ = SetEvent(animate); // 帯を片付ける
+        pump(1200);
         let start = Instant::now();
         let _ = SetWindowPos(t, None, 0, 0, f.w + 160, f.h + 90, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         let ok = pump_until(1000, || fits(ov, t));

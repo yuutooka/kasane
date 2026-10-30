@@ -7,11 +7,13 @@
 
 mod capture;
 mod change;
+mod clicks;
 mod engine;
 mod geom;
 mod gfx;
-mod local;
+mod k2;
 mod learn;
+mod local;
 #[allow(dead_code)] // 調査の試作を取り込んだもの。M1 で順に使い始める
 mod look;
 mod map;
@@ -40,7 +42,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, PostQuitMessage, SetTimer, TranslateMessage, MSG, WM_HOTKEY, WM_TIMER,
+    DispatchMessageW, GetMessageW, PostQuitMessage, SetTimer, TranslateMessage, MSG, WM_HOTKEY, WM_INPUT, WM_TIMER,
 };
 
 use overlay::{Event, Overlays, WM_APP_WAKE};
@@ -68,12 +70,14 @@ fn main() {
         Some("shot") => probe::shot(&args[1..]),
         Some("panel") => open_panel(),
         Some("uia") if args.len() == 2 => uia_dump(&args[1]),
+        Some("k2") if args.len() == 2 => k2_dump(&args[1]),
         Some("translate") if args.len() >= 3 => translate_cli(&args[1], &args[2..]),
         Some(_) => {
             eprintln!(
-                "使い方: kasane [--engine deepl|claude|local|local-quality]   ホットキーで窓を選ぶ（既定は操作パネルの設定、無ければ deepl）\n\
+                "使い方: kasane [--engine deepl|claude|sarashina|local|local-npu|local-quality]   ホットキーで窓を選ぶ（既定は操作パネルの設定、無ければ deepl）\n\
                  \x20      kasane selftest     自前の窓で自動テスト\n\
-                 \x20      kasane uia <題名>   題名にその文字を含む窓から UIA で読んだ文字を表示する"
+                 \x20      kasane uia <題名>   題名にその文字を含む窓から UIA で読んだ文字を表示する\n\
+                 \x20      kasane k2 <題名>    題名にその文字を含む窓の文字の行を、K2（NPU）で見つけて表示する"
             );
             2
         }
@@ -157,6 +161,117 @@ fn translate_cli(name: &str, texts: &[String]) -> i32 {
 }
 
 /// 題名に `part` を含む窓から、UIA で読める文字を表示する（読み取りの確認用）。
+/// BMP（24・32 ビット。`kasane shot` が書く物）を、上から下の BGRA にする。
+fn read_bmp(path: &str) -> Option<(Vec<u8>, usize, usize)> {
+    let b = std::fs::read(path).ok()?;
+    let u32at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let (offset, w, h, bpp) =
+        (u32at(10) as usize, u32at(18) as i32, u32at(22) as i32, u16::from_le_bytes([b[28], b[29]]));
+    let (w, top_down, h) = (w as usize, h < 0, h.unsigned_abs() as usize);
+    let bytes = bpp as usize / 8;
+    if bytes != 3 && bytes != 4 {
+        return None;
+    }
+    let stride = (w * bytes).div_ceil(4) * 4;
+    let mut out = vec![255u8; w * h * 4];
+    for y in 0..h {
+        let src = offset + stride * if top_down { y } else { h - 1 - y };
+        for x in 0..w {
+            out[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(b.get(src + x * bytes..src + x * bytes + 3)?);
+        }
+    }
+    Some((out, w, h))
+}
+
+/// 窓の絵（題名の一部、または BMP のファイル）から K2（NPU）で行を見つけて表示する（M8 の確認用）。
+fn k2_dump(part: &str) -> i32 {
+    let image = if part.to_ascii_lowercase().ends_with(".bmp") {
+        match read_bmp(part) {
+            Some(i) => Some(i),
+            None => {
+                eprintln!("BMP を読めません: {part}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let target = if image.is_none() {
+        let Some(t) = picker::find_by_title(part) else {
+            eprintln!("題名に「{part}」を含む窓が見つかりません");
+            return 1;
+        };
+        Some(t)
+    } else {
+        None
+    };
+    let _ =
+        unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+    let started = std::time::Instant::now();
+    let mut det = match k2::Detector::open() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("K2 を開けません: {e}");
+            return 1;
+        }
+    };
+    println!("K2: {}（{:.2} s）", det.about(), started.elapsed().as_secs_f32());
+    let (bgra, w, h) = match (image, target) {
+        (Some(i), _) => i,
+        (None, Some(t)) => {
+            let mut cap = match wgc::WindowCapture::new(t) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("取り込めません: {e}");
+                    return 1;
+                }
+            };
+            let Some(frame) = cap.latest() else {
+                eprintln!("絵が届きません");
+                return 1;
+            };
+            (frame.bgra.clone(), frame.w as usize, frame.h as usize)
+        }
+        (None, None) => return 1,
+    };
+    // 1 回目は温め
+    let _ = det.detect(&bgra, w, h);
+    match det.detect(&bgra, w, h) {
+        Ok((lines, t)) => {
+            let shown: Vec<_> = lines.iter().filter(|l| l.score >= k2::MIN_SCORE).collect();
+            println!(
+                "{w}x{h}: タイル {} 枚、NPU {:.1} ms、復号 {:.1} ms。行 {}（点数 ≥ {} は {}）",
+                t.tiles,
+                t.npu_ms,
+                t.decode_ms,
+                lines.len(),
+                k2::MIN_SCORE,
+                shown.len()
+            );
+            for l in shown {
+                let q = l.quad_window;
+                println!(
+                    "  {:<8} {:.2}  ({:.0}, {:.0})-({:.0}, {:.0})  x {:.1} px  {:+.1}°{}",
+                    l.script.name(),
+                    l.score,
+                    q[0][0],
+                    q[0][1],
+                    q[2][0],
+                    q[2][1],
+                    l.x_height_window,
+                    l.angle_deg,
+                    if l.stitched { "  つないだ" } else { "" }
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("K2 で見つけられません: {e}");
+            1
+        }
+    }
+}
+
 fn uia_dump(part: &str) -> i32 {
     let Some(h) = picker::find_by_title(part) else {
         eprintln!("題名に「{part}」を含む窓が見つかりません");
@@ -282,11 +397,25 @@ fn run_app(engine: Option<&str>) -> i32 {
         status_written: None,
     };
     app.write_status(true);
+    // 訳している窓の上で右ボタンをダブルクリックしても、やり直し（Ctrl+Alt+R と同じ）
+    let mut clicks = if hotkeys {
+        clicks::RightDoubleClick::install()
+            .inspect_err(|e| eprintln!("右のダブルクリックのやり直しは使えません: {e}"))
+            .ok()
+    } else {
+        None
+    };
     let mut msg = MSG::default();
     unsafe {
         SetTimer(None, 0, TICK_MS, None);
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             match msg.message {
+                WM_INPUT => {
+                    if let Some(target) = clicks.as_mut().and_then(|c| c.on_input(msg.lParam, msg.time)) {
+                        app.refresh_target(target);
+                    }
+                    DispatchMessageW(&msg);
+                }
                 WM_HOTKEY if msg.wParam.0 == HOTKEY_TOGGLE as usize => app.toggle_under_cursor(),
                 WM_HOTKEY if msg.wParam.0 == HOTKEY_REFRESH as usize => app.refresh_under_cursor(),
                 WM_HOTKEY if msg.wParam.0 == HOTKEY_MODE as usize => app.next_mode(),
@@ -304,6 +433,14 @@ fn run_app(engine: Option<&str>) -> i32 {
 }
 
 impl App {
+    /// やり直し（右ボタンのダブルクリック）: その窓を訳していれば、その窓だけ。
+    fn refresh_target(&mut self, target: isize) {
+        if self.readers.targets().contains(&target) {
+            println!("やり直します（右のダブルクリック）");
+            self.readers.refresh(target);
+        }
+    }
+
     /// やり直し: カーソルの下の窓を訳していればその窓、そうでなければ訳しているすべての窓。
     fn refresh_under_cursor(&mut self) {
         let under = picker::window_under_cursor().map(|h| h.0 as isize);
@@ -383,7 +520,7 @@ impl App {
             let (new, old) = (panel::load_options(), panel::options());
             if new != old {
                 panel::set_options(new.clone());
-                if new.scale != old.scale || new.fit != old.fit {
+                if new.scale != old.scale || new.fit != old.fit || new.style != old.style || new.shape != old.shape {
                     self.readers.restyle_all();
                 }
                 if new.mode != old.mode {

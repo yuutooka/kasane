@@ -4,16 +4,18 @@
 //! |---|---|---|---|
 //! | Claude（常駐の `claude -p`、Haiku 4.5） | 95.2 | 最初の訳まで約 1 秒、ブロックごとに届く | サブスクの利用枠を使う |
 //! | DeepL Free（文脈つき） | 94.7 | 1 画面 約 1 秒、全部まとめて届く | 無料版は送った文が保存されうる |
+//! | Sarashina（sarashina3-translate） | 未測定 | 1 画面 0.5〜1.4 秒、まとめて届く | 無料版は送った文が学習に使われる |
 //! | ローカル（`local`: Hy-MT2-1.8B） | 68.2 | 短い札 0.2 秒、文 1〜2 秒 | ネットに送らない（local.rs） |
 //! | ローカル（`local-quality`: Hy-MT2-7B） | 86.2 | 1 画面 8 秒前後 | 〃 |
 //! | Mock | – | すぐ | 自動テスト用。決まった訳を返す |
 //!
 //! 指示文と例は調査 B のもの（tl/system_prompt.txt, tl/examples.json）。
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -76,16 +78,17 @@ pub trait Engine: Send {
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String>;
 }
 
-/// 名前からエンジンを作る（claude / deepl / local / local-quality / local-tiny / mock）。
+/// 名前からエンジンを作る（claude / deepl / sarashina / local / local-npu / local-quality / mock）。
 pub fn create(name: &str) -> Result<Box<dyn Engine>, String> {
     match name {
         "claude" => Ok(Box::new(Claude::new()?)),
         "deepl" => Ok(Box::new(DeepL::new()?)),
+        "sarashina" => Ok(Box::new(Sarashina::new()?)),
         "mock" => Ok(Box::new(Mock)),
         local if crate::local::is_local(local) => Ok(Box::new(crate::local::Local::new(local)?)),
-        other => {
-            Err(format!("知らないエンジンです: {other}（claude / deepl / local / local-quality / local-tiny / mock）"))
-        }
+        other => Err(format!(
+            "知らないエンジンです: {other}（claude / deepl / sarashina / local / local-npu / local-quality / mock）"
+        )),
     }
 }
 
@@ -205,6 +208,141 @@ impl Engine for DeepL {
         }
         Ok(())
     }
+}
+
+// ---- Sarashina ----
+
+/// SB Intuitions の翻訳 API（`/v1/translate`、sarashina3-translate）。
+/// - 1 回に 1 つの文しか送れないので、画面のブロックを空行でつないで 1 回で送り、訳を空行で分けて戻す
+///   （札 18 個で崩れなかった。1.2〜1.4 秒）。数が合わなければ半分ずつ送り直す。
+/// - 文脈・指示・丁寧さは渡せない。ストリームも無い。
+/// - 無料版は 1 分に 30 回まで（60 秒ごとの累計）。超えると 429。
+pub struct Sarashina {
+    auth: String,
+    /// この 60 秒に送った時刻
+    sent: VecDeque<Instant>,
+}
+
+const SARASHINA_HOST: &str = "api.sarashina.ai";
+/// 1 分に送る回数（上限 30 の少し手前）。
+const SARASHINA_PER_MINUTE: usize = 28;
+/// 1 回に送る文字数（上限 5,000 字）。
+const SARASHINA_MAX_CHARS: usize = 4500;
+
+impl Sarashina {
+    pub fn new() -> Result<Self, String> {
+        let key = net::user_env("SARASHINA_API_KEY").ok_or("環境変数 SARASHINA_API_KEY がありません")?;
+        Ok(Self { auth: format!("Bearer {key}"), sent: VecDeque::new() })
+    }
+
+    /// 1 分の回数の上限に届いていたら、空くまで待つ。
+    fn wait_turn(&mut self) {
+        let minute = Duration::from_secs(60);
+        while self.sent.front().is_some_and(|t| t.elapsed() >= minute) {
+            self.sent.pop_front();
+        }
+        if self.sent.len() >= SARASHINA_PER_MINUTE {
+            std::thread::sleep(minute.saturating_sub(self.sent[0].elapsed()));
+            self.sent.pop_front();
+        }
+        self.sent.push_back(Instant::now());
+    }
+
+    fn post(&mut self, text: &str) -> Result<String, String> {
+        let body = json!({ "text": text, "source_lang": "en", "target_lang": "ja" }).to_string();
+        for _ in 0..3 {
+            self.wait_turn();
+            let auth = self.auth.clone();
+            let (status, resp) =
+                net::post_json(SARASHINA_HOST, "/v1/translate", &[("Authorization", auth.as_str())], &body)?;
+            match status {
+                200 => {
+                    let v: Value =
+                        serde_json::from_str(&resp).map_err(|e| format!("Sarashina の応答を読めません: {e}"))?;
+                    return v["translated_text"]
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "Sarashina の応答に translated_text がありません".into());
+                }
+                // ほかの所からも同じキーで送っていると、こちらの数え方より先に上限に届く
+                429 => std::thread::sleep(Duration::from_secs(5)),
+                _ => {
+                    return Err(format!(
+                        "Sarashina がエラーを返しました（{status}）: {}",
+                        resp.chars().take(200).collect::<String>()
+                    ))
+                }
+            }
+        }
+        Err("Sarashina の 1 分の回数の上限に届いています".into())
+    }
+
+    /// `items`（番号と英文）を 1 回で訳す。訳を空行で分けた数が合わなければ、半分ずつ訳し直す。
+    fn translate_items(
+        &mut self,
+        items: &[(u32, String)],
+        on: &mut dyn FnMut(&[u32], &str, bool),
+    ) -> Result<(), String> {
+        let joined = items.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
+        let ja = self.post(&joined)?;
+        if let [(id, _)] = items {
+            on(&[*id], ja.trim(), false);
+            return Ok(());
+        }
+        let parts: Vec<&str> = ja.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
+        if parts.len() == items.len() {
+            for ((id, _), p) in items.iter().zip(parts) {
+                on(&[*id], p, false);
+            }
+            return Ok(());
+        }
+        let (a, b) = items.split_at(items.len() / 2);
+        self.translate_items(a, on)?;
+        self.translate_items(b, on)
+    }
+}
+
+impl Engine for Sarashina {
+    fn name(&self) -> &'static str {
+        "sarashina"
+    }
+
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+        let items: Vec<(u32, String)> = req
+            .blocks
+            .iter()
+            .filter(|b| !b.ctx)
+            .map(|b| (b.id, one_line(&b.text).chars().take(SARASHINA_MAX_CHARS).collect::<String>()))
+            .filter(|(_, t)| !t.is_empty())
+            .collect();
+        // 文字数の上限に収まるように分けて送る（届いた分から出す）
+        let lens: Vec<usize> = items.iter().map(|(_, t)| t.chars().count()).collect();
+        for range in batches(&lens, SARASHINA_MAX_CHARS) {
+            self.translate_items(&items[range], on)?;
+        }
+        Ok(())
+    }
+}
+
+/// ブロックの中の改行を空白にする（ブロックの区切りの空行と紛れないように）。
+fn one_line(text: &str) -> String {
+    text.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// 長さ `lens` のブロックを、空行（2 字）でつないで `max` 字に収まるように前から束ねる。1 つで `max` を超えるブロックは 1 つで送る。
+fn batches(lens: &[usize], max: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < lens.len() {
+        let (mut end, mut chars) = (start + 1, lens[start]);
+        while end < lens.len() && chars + 2 + lens[end] <= max {
+            chars += 2 + lens[end];
+            end += 1;
+        }
+        out.push(start..end);
+        start = end;
+    }
+    out
 }
 
 // ---- Claude（常駐の claude -p） ----
@@ -355,5 +493,25 @@ impl Drop for Claude {
         if let Some(mut p) = self.proc.take() {
             let _ = p.child.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sarashina_sends_each_block_on_one_line() {
+        assert_eq!(one_line("Changes you made\r\n  will be lost.\n"), "Changes you made will be lost.");
+        assert_eq!(one_line("\n\n"), "");
+    }
+
+    #[test]
+    fn sarashina_batches_blocks_under_the_character_limit() {
+        // 10 + 2 + 10 = 22 は 25 に入る、3 つ目を足すと 34
+        assert_eq!(batches(&[10, 10, 10], 25), vec![0..2, 2..3]);
+        // 1 つで上限を超えるブロックは 1 つで送る
+        assert_eq!(batches(&[30, 5, 5], 25), vec![0..1, 1..3]);
+        assert!(batches(&[], 25).is_empty());
     }
 }

@@ -57,10 +57,24 @@ struct Case {
     near: Near,
     /// 文字の箱に隣の物まで入る（UIA の部品の矩形）。false は字にぴったりの箱（OCR・検出器の四辺形）
     loose: bool,
+    /// 凹み文字（地に彫り込んだ字）: 字の 1 px 上に暗い影、1 px 下に明るい光の線（影の色, 光の色）
+    inset: Option<([f32; 3], [f32; 3])>,
 }
 
 const fn case(name: &'static str, text: &'static str, px: f32, fg: [f32; 3], bg: Bg) -> Case {
-    Case { name, text, px, bold: false, cleartype: false, fg, outline: None, bg, near: Near::None, loose: false }
+    Case {
+        name,
+        text,
+        px,
+        bold: false,
+        cleartype: false,
+        fg,
+        outline: None,
+        bg,
+        near: Near::None,
+        loose: false,
+        inset: None,
+    }
 }
 
 const ICON: [f32; 3] = c(0.0, 120.0, 215.0);
@@ -115,6 +129,27 @@ fn cases() -> Vec<Case> {
                 16.0,
                 c(240.0, 240.0, 240.0),
                 Bg::Grain(c(74.0, 80.0, 88.0), 7.0),
+            )
+        },
+        Case {
+            inset: Some((c(90.0, 90.0, 90.0), c(245.0, 245.0, 245.0))),
+            ..case(
+                "凹み文字（灰色の地）14px",
+                "Control Panel",
+                14.0,
+                c(120.0, 120.0, 120.0),
+                Bg::Flat(c(200.0, 200.0, 200.0)),
+            )
+        },
+        Case {
+            bold: true,
+            inset: Some((c(50.0, 50.0, 50.0), c(215.0, 215.0, 215.0))),
+            ..case(
+                "凹み文字（粒の地）16px 太字",
+                "Ancient Gate",
+                16.0,
+                c(85.0, 85.0, 85.0),
+                Bg::Grain(c(150.0, 150.0, 150.0), 6.0),
             )
         },
     ]
@@ -226,7 +261,21 @@ fn scene(p: &Painter, k: &Case) -> Scene {
     } else {
         vec![0.0; n]
     };
-    let t: Vec<f32> = (0..n).map(|i| cmax[i].max(oc[i])).collect();
+    // 凹み文字: 字を 1 px 上へずらした所に影、1 px 下へずらした所に光（字の本体の下に敷く）
+    let shifted = |dy: i64| -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let (x, y) = ((i % CW) as i64, (i / CW) as i64 + dy);
+                if k.inset.is_some() && y >= 0 && y < CH as i64 {
+                    cmax[y as usize * CW + x as usize]
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+    let (shadow, light) = (shifted(1), shifted(-1));
+    let t: Vec<f32> = (0..n).map(|i| cmax[i].max(oc[i]).max(shadow[i]).max(light[i])).collect();
     let tight = bbox(&t, CW, 0.04);
     // x 帯: 同じ書式で "x" を描いた上端と下端（ベースライン）
     let xc = p.coverage("x", k.px, weight, false, (CW as u32, CH as u32), AT).unwrap();
@@ -272,6 +321,10 @@ fn scene(p: &Painter, k: &Case) -> Scene {
             let mut v = clean[i];
             if let Some(o) = k.outline {
                 v = [0, 1, 2].map(|c| v[c] + (o[c] - v[c]) * oc[i]);
+            }
+            if let Some((dark, bright)) = k.inset {
+                v = [0, 1, 2].map(|c| v[c] + (dark[c] - v[c]) * shadow[i]);
+                v = [0, 1, 2].map(|c| v[c] + (bright[c] - v[c]) * light[i]);
             }
             [0, 1, 2].map(|c| cov[i][c] * k.fg[c] + (1.0 - cov[i][c]) * v[c])
         })

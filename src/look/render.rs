@@ -25,6 +25,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use super::block::{self, Block};
 use super::erase::{self, Bx, Rgb};
+use super::ground::{self, Recipe, Shape};
 use super::style;
 use super::typeset::{self, Align, Style};
 use crate::uia::Font;
@@ -69,17 +70,32 @@ pub struct Source<'a> {
     pub spill: usize,
     /// 和文を置く箱のうち、右にはみ出してよい分（px。右の空いている所まで）
     pub spill_right: usize,
+    /// ほかの行の文字の箱（取り込んだ範囲の座標）。地を不透明にしない（隣の行の英語を描き戻さない）
+    pub keep_out: &'a [Bx],
+    /// 地の形（四角・柔らかい縁・刷毛。architecture-next §17.2）と、刷毛の揺らぎの種
+    pub shape: Shape,
+    pub seed: u64,
+    /// どの手でも入らないとき、いちばん小さく詰めて、はみ出してでもその場に描く（パネルの「その場に描く」）
+    pub force: bool,
 }
 
-/// 描き上がった画素（premultiplied BGRA、上から下）。
+/// 描き上がった画素（premultiplied BGRA、上から下）。訳のブロックは 2 つの層: 和文（`pixels`、透明な地に字だけ）と
+/// 地（`ground`、元の字を隠す。architecture-next §17.2）。ほかの絵（吹き出し・待ちの線）は `pixels` だけ。
 pub struct Painted {
     pub w: u32,
     pub h: u32,
     pub pixels: Vec<u8>,
+    /// 地の層（`pixels` と同じ大きさ。空なら無し）
+    pub ground: Vec<u8>,
+    /// 地を作り直すのに要る物（訳のブロックだけ）
+    pub recipe: Option<Recipe>,
     /// 元の文字の箱の外（右・下）まで和文を伸ばして描いた（ほかの訳より手前に置く）
     pub spilled: bool,
     /// どう割り付けたか（判定の記録に残す: 倍率・行数・右へ伸ばした em・下へはみ出したか）
     pub fit: String,
+    /// 元の字の画素（w x h、1 = 字。消したマスクのうち、字の色に近い所。縁の混ざった画素は入れない）。
+    /// あとで「字が変わったか」をここだけで比べる（間の地の揺れでは隠さない）。ブロック以外の絵では空
+    pub ink: Vec<u8>,
 }
 
 /// 割り付けの費用（typeset::fit の費用に足す）。縮小は 12 x (1 − 倍率)、元より増えた行は 1 行 1.5 なので、
@@ -220,7 +236,6 @@ impl Painter {
         } else {
             [255.0; 3]
         };
-        let (cleartype, _) = style::looks_cleartype(&img, &ink, bg, fg);
 
         // 和文を置く箱。右・下へ伸ばしてよい分（src.spill_right / src.spill）は、画素で地だけが続くと確かめられた
         // 所までに詰める（隣の文字・線・アイコンにかけない）。1 行の文は、もともと右の空いている所まで広げてよい
@@ -241,10 +256,12 @@ impl Painter {
         }
         // 高さは和文を置く箱で測る（OCR では消す箱を下に広げてあるので、それより低い）
         let inner_h = (base_bottom - layout.1) as f32;
-        // 大きさ: UIA の pt があればそれ、無ければ画素から（cap 高 / 0.71、誤差の中央値 7%）
+        // 大きさ: UIA の pt があればそれ、無ければ画素から（cap 高 / 0.71、誤差の中央値 7%）。画素からの推定は、行の
+        // 高さの 0.5〜1.6 倍に収める（推し量る範囲に入ったアイコン・飾りを字と取り違えて、和文がとても大きくなった）
+        let line_h = inner_h / src.lines.max(1) as f32;
         let mut em = match src.font {
             Some(f) if f.size_pt > 0.0 => f.size_pt * src.scale * 96.0 / 72.0,
-            _ if st.em > 4.0 => st.em,
+            _ if st.em > 4.0 => st.em.clamp(0.5 * line_h, 1.6 * line_h.max(4.0)),
             _ => inner_h / src.lines.max(1) as f32 * 0.7,
         };
         if src.lines >= 3 {
@@ -316,6 +333,16 @@ impl Painter {
                 }
             }
         }
+        let best = match best {
+            // どの手でも入らない:「その場に描く」なら、いちばん広い所に、いちばん小さく詰めて描く（はみ出してよい）
+            None if src.force => {
+                let &(mh, down) = heights.last().unwrap_or(&(box_h, false));
+                let f =
+                    typeset::fit(&self.dw, ja, if down { &style_down } else { &style }, full_w, mh, src.lines, 0.4)?;
+                Some((0.0, f, full_w, down))
+            }
+            b => b,
+        };
         let Some((_, fit, max_w, chose_down)) = best else {
             if std::env::var_os("KASANE_DEBUG").is_some() {
                 eprintln!(
@@ -365,21 +392,48 @@ impl Painter {
         let grew_down = chose_down && fit.height > box_h + 1.0;
         let spilled = (src.spill_right > 0 || src.spill > 0) && (grew_right || grew_down);
         let solid = spilled.then_some((x0, y0, x1, y1));
+        // 元の字の画素: 消したマスクのうち、地から字の色の方へ 6 割以上寄っていて、地と 40 を超えて違う所。
+        // 字の縁（地と混ざった画素）は、地が変わると一緒に変わるので入れない
+        let far = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max);
+        let ink: Vec<u8> = (0..src.w * src.h)
+            .map(|i| {
+                let (d, c) = (far(full.px[i], erased.px[i]), far(fg, erased.px[i]));
+                u8::from(mask[i] != 0 && d > 40.0 && d >= 0.6 * c)
+            })
+            .collect();
         let b = Block {
-            erased: &erased,
-            mask: &mask,
+            w: src.w,
+            h: src.h,
             layout: &fit.layout,
             origin,
             fg: colour(fg),
             text: &fit.text,
-            latin_cleartype: cleartype,
+            // 和文の層は透明な地なので ClearType では描けない（D2D は何も描かないことがある）: どの字も灰色のにじみで
+            latin_cleartype: false,
             ja_cleartype: false,
             outline: st.outline.filter(|_| src.ocr).map(|c| (colour(c), src.scale.max(1.0))),
             runs: &[],
-            solid,
         };
+        // 地の層: 消した絵を、選んだ形で切り抜く（四角なら和文の行の四角と、伸ばした訳の外接矩形も塗る）
+        let ja_boxes = if src.shape == Shape::Rect { block::line_boxes(&b)? } else { Vec::new() };
+        let lines: Vec<Bx> = if src.boxes.is_empty() { vec![src.inner] } else { src.boxes.to_vec() };
+        let shape = ground::shape(&ground::ShapeInput {
+            w: src.w,
+            h: src.h,
+            mask: &mask,
+            kind: src.shape,
+            em,
+            lines: &lines,
+            ja_boxes: &ja_boxes,
+            solid,
+            keep_out: src.keep_out,
+            seed: src.seed,
+        });
         let mut painted = self.draw(src.w as u32, src.h as u32, &b)?;
+        painted.ground = ground::compose(&erased, &shape);
+        painted.recipe = Some(Recipe { w: src.w, h: src.h, shape, mask, inner: src.inner, analysis: src.analysis, em });
         painted.spilled = spilled;
+        painted.ink = ink;
         painted.fit = format!(
             "s={:.2} k={} right={:.1}em down={}",
             fit.scale,
@@ -508,7 +562,16 @@ impl Painter {
                 pixels[y * row..(y + 1) * row].copy_from_slice(src);
             }
             readable.Unmap()?;
-            Ok(Painted { w, h, pixels, spilled: false, fit: String::new() })
+            Ok(Painted {
+                w,
+                h,
+                pixels,
+                ground: Vec::new(),
+                recipe: None,
+                spilled: false,
+                fit: String::new(),
+                ink: Vec::new(),
+            })
         }
     }
 }
@@ -677,6 +740,11 @@ mod tests {
         px
     }
 
+    /// 和文と地の層を重ねた不透明度。
+    fn alpha(p: &Painted, i: usize) -> u8 {
+        p.pixels[i * 4 + 3].max(p.ground.get(i * 4 + 3).copied().unwrap_or(0))
+    }
+
     fn paint(px: &[u8], ja: &str, shrink: Option<f32>, right: usize, down: usize) -> Option<Painted> {
         paint_with(px, ja, shrink, right, down, (0, 0, INNER.2 + 10, INNER.3 + 10))
     }
@@ -711,6 +779,11 @@ mod tests {
             shrink,
             spill: down,
             spill_right: right,
+            keep_out: &[],
+            // 割り付けの試験は、前の作り（和文の行の四角まで塗る）の形で測る
+            shape: Shape::Rect,
+            seed: 1,
+            force: false,
         };
         Painter::new().unwrap().paint(&src, ja).unwrap()
     }
@@ -755,7 +828,7 @@ mod tests {
         let left_over = |p: &Painted| {
             (INNER.1 + 3..INNER.3 - 3)
                 .flat_map(|y| (70..INNER.2).map(move |x| (x, y)))
-                .filter(|&(x, y)| x % 3 == 1 && p.pixels[(y * W + x) * 4 + 3] == 0)
+                .filter(|&(x, y)| x % 3 == 1 && alpha(p, y * W + x) == 0)
                 .count()
         };
         // 伸ばしてよい所まで含めた広い範囲で推し量ると、縁が模様になって、薄い灰色が消し残る（前の誤り）
@@ -766,10 +839,90 @@ mod tests {
         assert_eq!(left_over(&p), 0);
     }
 
+    /// 見た目の確かめ用（KASANE_SHAPE_DUMP=フォルダ）: 暗いグラデーションの地の英語 2 行に、地の形ごとに和訳を
+    /// 重ねた絵を PPM で書く（shape_rect / shape_soft / shape_brush と、元の絵 shape_source）。
+    #[test]
+    #[ignore]
+    fn shape_gallery() {
+        let Some(dir) = std::env::var_os("KASANE_SHAPE_DUMP").map(std::path::PathBuf::from) else { return };
+        let (w, h) = (520usize, 120usize);
+        let p = Painter::new().unwrap();
+        let mut px: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                // ぼやけた窓枠のような縦の明暗（ゲームの場面の代わり）
+                let bars = 40.0 * ((x / 37.0).sin() * (x / 11.0 + y / 50.0).cos()).max(0.0);
+                [70.0 + 0.08 * x + 0.2 * y + bars, 60.0 + 0.06 * x + 0.15 * y + bars, 50.0 + 0.04 * x + bars]
+            })
+            .collect();
+        let lines = [("You quicken your pace and try to bypass him.", 24.0f32, 28.0f32), ("Health-20", 24.0, 62.0)];
+        for (text, x, y) in lines {
+            let cov = p.coverage(text, 20.0, 400, false, (w as u32, h as u32), (x, y)).unwrap();
+            for (q, c) in px.iter_mut().zip(&cov) {
+                for k in 0..3 {
+                    q[k] = q[k] * (1.0 - c[k]) + 235.0 * c[k];
+                }
+            }
+        }
+        let bgra: Vec<u8> = px.iter().flat_map(|q| [q[0] as u8, q[1] as u8, q[2] as u8, 255]).collect();
+        let write = |name: &str, img: &[[f32; 3]]| {
+            let mut f = format!("P6\n{w} {h}\n255\n").into_bytes();
+            f.extend(img.iter().flat_map(|q| [q[2] as u8, q[1] as u8, q[0] as u8]));
+            std::fs::write(dir.join(format!("{name}.ppm")), f).unwrap();
+        };
+        write("shape_source", &px);
+        let line_box = |y: usize| (20usize, y, 20 + 410, y + 26);
+        let boxes = [line_box(30), line_box(64)];
+        for (shape, name) in [(Shape::Rect, "rect"), (Shape::Soft, "soft"), (Shape::Brush, "brush")] {
+            let src = Source {
+                pixels: &bgra,
+                w,
+                h,
+                inner: (20, 30, 430, 90),
+                boxes: &boxes,
+                analysis: (8, 18, 442, 102),
+                layout: (20, 30, 500, 90),
+                lines: 2,
+                font: None,
+                fg: None,
+                align: Align::Left,
+                scale: 1.0,
+                web: false,
+                paragraph: true,
+                ocr: true,
+                grow_right: false,
+                size: 1.0,
+                shrink: Some(0.7),
+                spill: 0,
+                spill_right: 70,
+                keep_out: &[],
+                shape,
+                seed: 3,
+                force: false,
+            };
+            let painted = p.paint(&src, "足を速めて彼を避けようとする。体力 -20").unwrap().unwrap();
+            // 地を重ね、その上に和文を重ねる（どちらも premultiplied）
+            let over = |base: &[f32; 3], top: &[u8]| {
+                let a = top[3] as f32 / 255.0;
+                [0, 1, 2].map(|k| base[k] * (1.0 - a) + top[k] as f32)
+            };
+            let out: Vec<[f32; 3]> = (0..w * h)
+                .map(|i| over(&over(&px[i], &painted.ground[i * 4..i * 4 + 4]), &painted.pixels[i * 4..i * 4 + 4]))
+                .collect();
+            write(&format!("shape_{name}"), &out);
+            // すぐの地（今の絵の、字の所を周りの平均で埋めた地）
+            let quick = ground::rebuild(&bgra, painted.recipe.as_ref().unwrap(), false);
+            let out: Vec<[f32; 3]> = (0..w * h)
+                .map(|i| over(&over(&px[i], &quick[i * 4..i * 4 + 4]), &painted.pixels[i * 4..i * 4 + 4]))
+                .collect();
+            write(&format!("shape_{name}_quick"), &out);
+        }
+    }
+
     #[test]
     fn does_not_grow_over_the_neighbour() {
         // 線が無いときに描いた右端を測り、そのすぐ手前に線を置く（線が無ければ線の所まで描く、と確かめた上で）
-        let rightmost = |p: &Painted| (0..W).rev().find(|&x| (0..H).any(|y| p.pixels[(y * W + x) * 4 + 3] != 0));
+        let rightmost = |p: &Painted| (0..W).rev().find(|&x| (0..H).any(|y| alpha(p, y * W + x) != 0));
         let free = paint(&canvas(None), LONG, Some(0.7), 300, 0).unwrap();
         let wall = rightmost(&free).unwrap() - 12;
         assert!(wall > INNER.2 + 20, "線を置く余地が無い: {wall}");

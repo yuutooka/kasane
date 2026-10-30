@@ -38,6 +38,18 @@ pub fn union(a: Rect, b: Rect) -> Rect {
     Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
 }
 
+/// 重なりの割合（共通部分 ÷ 合わせた面積）。
+pub fn iou(a: Rect, b: Rect) -> f32 {
+    let c = clip(a, b);
+    let inter = (c.w * c.h) as f32;
+    let union = (a.w * a.h + b.w * b.h) as f32 - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
 /// 四方に `d` px 広げる（負なら縮める）。
 pub fn expand(r: Rect, d: i32) -> Rect {
     Rect { x: r.x - d, y: r.y - d, w: r.w + 2 * d, h: r.h + 2 * d }

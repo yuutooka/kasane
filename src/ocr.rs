@@ -105,9 +105,12 @@ pub fn looks_like_code(text: &str) -> bool {
     symbols * 100 >= total * 15 || (words <= 2 && total >= 16 && t.contains(['/', '\\', '_', '.', '=']))
 }
 
-/// 同じ段落の行をまとめる（調査 B の ocrgroup.py と同じ規則）:
-/// 同じ列（左端の差が 0.6 行高以内）、次の行が 1.45 行高以内に始まる、前の行が文で終わっていない
-/// （終わっていても、次が小文字で始まるか、前がハイフン・カンマで終わるなら続き）。
+/// 同じ段落の行をまとめる（調査 B の ocrgroup.py と同じ規則に、揃え方を足した）:
+/// 同じ列（左端・中心・右端のどれかの差が 0.6 行高以内）、次の行が 1.45 行高以内に始まる、前の行が文で終わって
+/// いない（終わっていても、次が小文字で始まるか、前がハイフン・カンマで終わるなら続き）。
+/// 中央・右揃え（ゲームの対話・字幕・選択肢）は左端がそろわないので、左端だけで見ると 1 行ずつ別の文になり、
+/// 行ごとに訳して大きさも地もばらばらになっていた（architecture-next §17・M6）。ただし中央揃えで並んだメニューの
+/// 項目をつながないよう、中央・右だけでそろうときは、続きの印があるか、前の行が 5 語以上で文で終わっていないこと。
 pub fn group(lines: &[Line]) -> Vec<Vec<Line>> {
     let mut sorted: Vec<&Line> = lines.iter().collect();
     sorted.sort_by_key(|l| (l.rect.y, l.rect.x));
@@ -117,21 +120,21 @@ pub fn group(lines: &[Line]) -> Vec<Vec<Line>> {
         let mut placed = false;
         for g in groups.iter_mut() {
             let last = g.last().expect("groups are never empty");
-            let dx = (last.rect.x - l.rect.x).abs() as f32;
-            let dy = (l.rect.y - last.rect.y) as f32;
-            let lh = last.rect.h.max(l.rect.h) as f32;
+            let (a, b) = (last.rect, l.rect);
+            let dy = (b.y - a.y) as f32;
+            let lh = a.h.max(b.h) as f32;
+            let near = |p: i32, q: i32| ((p - q).abs() as f32) <= 0.6 * lh;
+            let left = near(a.x, b.x);
+            // 中心の差（2 倍の座標で比べる）
+            let centre = ((2 * a.x + a.w - 2 * b.x - b.w).abs() as f32) <= 1.2 * lh;
+            let right = near(a.x + a.w, b.x + b.w);
             let prev = last.text.trim_end();
             let ends = prev.ends_with(['.', '!', '?', ':']) && !prev.ends_with("...");
             let cont = l.text.chars().next().is_some_and(|c| c.is_lowercase()) || prev.ends_with(['-', ',']);
             // 1〜2 語の行（名前・見出し・ラベル）のあとに大文字で始まる行が来たら別の文（チャットの名前と本文）
             let label = prev.split_whitespace().count() <= 2 && !cont;
-            if dx <= 0.6 * lh
-                && !label
-                && dy > 0.0
-                && dy <= 1.45 * lh + 4.0
-                && (!ends || cont)
-                && (h - lh).abs() <= 0.35 * lh
-            {
+            let column = left || ((centre || right) && (cont || prev.split_whitespace().count() >= 5));
+            if column && !label && dy > 0.0 && dy <= 1.45 * lh + 4.0 && (!ends || cont) && (h - lh).abs() <= 0.35 * lh {
                 g.push(l.clone());
                 placed = true;
                 break;
@@ -143,6 +146,45 @@ pub fn group(lines: &[Line]) -> Vec<Vec<Line>> {
     }
     groups.sort_by_key(|g| (g[0].rect.y / 40, g[0].rect.x));
     groups
+}
+
+/// Web ページの OCR では、リンク色などの書式境界で同じ見た目の行が複数の枠に分かれることがある。
+/// 近接して同じ高さにある枠を先に一行へまとめ、その後に折り返し行を段落化する。
+pub fn group_web(lines: &[Line]) -> Vec<Vec<Line>> {
+    let mut sorted: Vec<&Line> = lines.iter().collect();
+    sorted.sort_by_key(|l| (l.rect.y, l.rect.x));
+    let mut rows: Vec<Line> = Vec::new();
+    for line in sorted {
+        let row = rows.iter_mut().rev().find(|row| {
+            let overlap = (row.rect.y + row.rect.h).min(line.rect.y + line.rect.h) - row.rect.y.max(line.rect.y);
+            let min_h = row.rect.h.min(line.rect.h).max(1);
+            let gap = line.rect.x - (row.rect.x + row.rect.w);
+            overlap * 2 >= min_h && gap >= 0 && gap <= row.rect.h.max(line.rect.h) * 2
+        });
+        if let Some(row) = row {
+            append_inline(&mut row.text, &line.text);
+            let x0 = row.rect.x.min(line.rect.x);
+            let y0 = row.rect.y.min(line.rect.y);
+            let x1 = (row.rect.x + row.rect.w).max(line.rect.x + line.rect.w);
+            let y1 = (row.rect.y + row.rect.h).max(line.rect.y + line.rect.h);
+            row.rect = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+        } else {
+            rows.push(line.clone());
+        }
+    }
+    group(&rows)
+}
+
+fn append_inline(out: &mut String, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let attaches_left = text.starts_with(['.', ',', ';', ':', '!', '?', '%', ')', ']', '}', '\'', '’', '”']);
+    if !out.is_empty() && !attaches_left && !out.ends_with(['-', '‐', '‑']) {
+        out.push(' ');
+    }
+    out.push_str(text);
 }
 
 /// ターミナルの行をまとめる。ターミナルの出力は 1 行 1 件のログが多いので、折り返された行だけをつなぐ:
@@ -254,5 +296,66 @@ mod tests {
         );
         assert!(texts.contains(&"Whispering Woods".to_string()));
         assert!(texts.contains(&"Toby".to_string()), "a name line stays apart from the message: {texts:?}");
+    }
+
+    #[test]
+    fn web_ocr_merges_inline_runs_before_grouping_paragraphs() {
+        let l = |text: &str, x, y, w| Line { text: text.into(), rect: Rect { x, y, w, h: 24 } };
+        let lines = vec![
+            l("The first known habitation", 100, 100, 250),
+            l("of the", 355, 100, 58),
+            l("archipelago,", 420, 100, 95),
+            l("dates to the", 522, 100, 100),
+            l("Upper Paleolithic, with the", 100, 128, 270),
+            l("beginning of the", 378, 128, 155),
+            l("Japanese Paleolithic.", 542, 128, 210),
+        ];
+        let groups = group_web(&lines);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            join(&groups[0]),
+            "The first known habitation of the archipelago, dates to the Upper Paleolithic, with the beginning of the Japanese Paleolithic."
+        );
+        assert_eq!(groups[0].len(), 2, "one OCR box per visual line");
+    }
+
+    #[test]
+    fn web_ocr_does_not_merge_distant_columns() {
+        let l = |text: &str, x| Line { text: text.into(), rect: Rect { x, y: 100, w: 100, h: 24 } };
+        let groups = group_web(&[l("Left column text", 100), l("Right column text", 500)]);
+        assert_eq!(groups.len(), 2);
+    }
+
+    #[test]
+    fn centred_dialogue_is_one_paragraph_but_centred_menus_are_not() {
+        // ゲームの対話（中央揃え、行送り 1.1 行高）。2 行目は小文字で始まる続き、最後の短い行は別の文
+        let c = |text: &str, w: i32, y: i32| Line { text: text.into(), rect: Rect { x: 960 - w / 2, y, w, h: 36 } };
+        let lines = vec![
+            c("You quicken your pace and try to bypass him. As you pass him, he suddenly pushes you away", 1500, 800),
+            c("and sprints out of the alley. You got slightly hurt when you were pushed against the wall.", 1460, 840),
+            c("Health-20", 150, 880),
+            // 中央揃えのメニュー（項目ごとに別）
+            c("Return to main menu", 330, 980),
+            c("Quit to desktop", 260, 1020),
+            c("Load the last saved game", 400, 1060),
+        ];
+        let texts: Vec<String> = group(&lines).iter().map(|g| join(g)).collect();
+        assert!(texts.iter().any(|t| t.starts_with("You quicken") && t.ends_with("against the wall.")), "{texts:?}");
+        assert!(texts.contains(&"Health-20".to_string()));
+        for item in ["Return to main menu", "Quit to desktop", "Load the last saved game"] {
+            assert!(texts.contains(&item.to_string()), "{item}: {texts:?}");
+        }
+        // 2 つ並んだ選択肢のボタン（どちらも 2 行、中央揃え）: ボタンごとに 1 つ
+        let b =
+            |text: &str, cx: i32, w: i32, y: i32| Line { text: text.into(), rect: Rect { x: cx - w / 2, y, w, h: 50 } };
+        let lines = vec![
+            b("Maintaining health is the most", 590, 680, 1010),
+            b("important thing.", 590, 360, 1060),
+            b("Maintaining health is the most", 1570, 680, 1010),
+            b("important thing.", 1570, 360, 1060),
+        ];
+        let g = group(&lines);
+        assert_eq!(g.len(), 2, "{:?}", g.iter().map(|g| join(g)).collect::<Vec<_>>());
+        assert!(g.iter().all(|g| join(g) == "Maintaining health is the most important thing."));
     }
 }

@@ -64,6 +64,8 @@ impl UiaBlock {
 /// 1 回の読み取りの結果。
 pub struct Scan {
     pub blocks: Vec<UiaBlock>,
+    /// 文書の見えている所のすぐ下の段落（先に訳しておく。画面には描かない）
+    pub prefetch: Vec<UiaBlock>,
     /// 段落を読んだ文書の見えている所（画面の座標）
     pub documents: Vec<Rect>,
     /// UIA で読めたが訳さない文字（日本語・コード）の矩形。OCR でも読まない
@@ -103,7 +105,6 @@ impl Uia {
                 UIA_BoundingRectanglePropertyId,
                 UIA_ControlTypePropertyId,
                 UIA_IsPasswordPropertyId,
-                UIA_IsTextPatternAvailablePropertyId,
             ] {
                 cache.AddProperty(p)?;
             }
@@ -125,8 +126,14 @@ impl Uia {
 
     /// 窓 `hwnd` の、`visible`（画面座標）に入っている文字を読む。
     pub fn scan(&self, hwnd: HWND, visible: Rect) -> Result<Scan> {
+        self.scan_with_prefetch(hwnd, visible, false)
+    }
+
+    /// `prefetch` なら、文書の見えている所のすぐ下の段落（8 つまで）も読む（スクロールする前に訳しておく）。
+    pub fn scan_with_prefetch(&self, hwnd: HWND, visible: Rect, prefetch: bool) -> Result<Scan> {
         let started = Instant::now();
         let mut blocks = Vec::new();
+        let mut ahead = Vec::new();
         unsafe {
             let root = self.uia.ElementFromHandle(hwnd)?;
             let terminal = is_terminal(hwnd);
@@ -140,12 +147,8 @@ impl Uia {
             let mut documents: Vec<Rect> = Vec::new();
             let mut covered: Vec<Rect> = Vec::new();
             for e in &elements {
-                let has_text = e
-                    .GetCachedPropertyValue(UIA_IsTextPatternAvailablePropertyId)
-                    .ok()
-                    .and_then(|v| bool::try_from(&v).ok())
-                    .unwrap_or(false);
-                if e.CachedControlType()? != UIA_DocumentControlTypeId || !has_text {
+                // TextPattern があるかは、取ってみて確かめる（Firefox の文書は IsTextPatternAvailable を返さない）
+                if e.CachedControlType()? != UIA_DocumentControlTypeId {
                     continue;
                 }
                 let r = rect_of(e.CachedBoundingRectangle()?);
@@ -157,7 +160,7 @@ impl Uia {
                     if terminal {
                         self.terminal_lines(&tp, r, visible, &mut blocks, &mut covered)?;
                     } else {
-                        self.paragraphs(&tp, r, visible, &mut blocks, &mut covered)?;
+                        self.paragraphs(&tp, r, visible, &mut blocks, &mut covered, prefetch.then_some(&mut ahead))?;
                     }
                     if blocks.len() > before {
                         documents.push(clip(r, visible));
@@ -209,7 +212,8 @@ impl Uia {
             // ボタンの並びを段落として読んだもの（「Sync nowView historyCancel」）は捨てる
             blocks.retain(|b| b.font.is_none() || !b.lines.iter().any(|l| coverage(*l, &controls) > 0.5));
             dedup(&mut blocks);
-            Ok(Scan { blocks, documents, covered, masked, ms: started.elapsed().as_secs_f64() * 1000.0 })
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            Ok(Scan { blocks, prefetch: ahead, documents, covered, masked, ms })
         }
     }
 
@@ -221,11 +225,26 @@ impl Uia {
         visible: Rect,
         out: &mut Vec<UiaBlock>,
         covered: &mut Vec<Rect>,
+        mut ahead: Option<&mut Vec<UiaBlock>>,
     ) -> Result<()> {
         let view = clip(doc, visible);
-        let r = match tp.RangeFromPoint(POINT { x: view.x + 4, y: view.y + 4 }) {
-            Ok(r) => r,
-            Err(_) => {
+        // 読み始める所: 見えている所の 9 点（左上・中央・右下など）のうち、その点の段落が見えている所にある最初の点。
+        // 左上の 1 点だけだと、余白や画像の上で文書の頭（見えていない所）に戻ることがある（Firefox）
+        let mut start = None;
+        'points: for y in [view.y + 4, view.y + view.h / 2, view.y + view.h - 4] {
+            for x in [view.x + 4, view.x + view.w / 2, view.x + view.w - 4] {
+                let Ok(candidate) = tp.RangeFromPoint(POINT { x, y }) else { continue };
+                let p = candidate.Clone()?;
+                p.ExpandToEnclosingUnit(TextUnit_Paragraph)?;
+                if line_rects(&p).iter().any(|l| intersects(*l, view)) {
+                    start = Some(candidate);
+                    break 'points;
+                }
+            }
+        }
+        let r = match start {
+            Some(r) => r,
+            None => {
                 let r = tp.DocumentRange()?;
                 r.MoveEndpointByRange(TextPatternRangeEndpoint_End, &r, TextPatternRangeEndpoint_Start)?;
                 r
@@ -278,7 +297,20 @@ impl Uia {
                 }
             } else if seen {
                 unseen += 1;
-                if unseen >= 8 || lines.first().is_some_and(|l| l.y > view.y + view.h) {
+                // 先に訳す段落（見えている所のすぐ下。8 つまで）を集める
+                if let Some(ahead) = ahead.as_deref_mut() {
+                    if unseen >= 8 {
+                        break;
+                    }
+                    let text = strip_bullet(&clean(&p.GetText(MAX_CHARS)?.to_string().replace('\u{FFFC}', " ")));
+                    if worth_translating(&text) && !has_controls(&p) {
+                        let (font, fg, bg, heading) = self.attributes(&p);
+                        if !font.as_ref().is_some_and(|f| is_monospace(&f.family) && !looks_like_prose(&text)) {
+                            let role = if heading { "heading" } else { "text" };
+                            ahead.push(UiaBlock { role, text, lines, font, fg, bg, ocr: false, clip: None });
+                        }
+                    }
+                } else if unseen >= 8 || lines.first().is_some_and(|l| l.y > view.y + view.h) {
                     break; // 見えている所を過ぎた
                 }
             }
@@ -431,8 +463,55 @@ fn role_of(t: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
 
 /// 訳す価値があるか: 英字を含み、すでに日本語ではなく、長すぎない。
 fn worth_translating(text: &str) -> bool {
-    let letters = text.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    letters >= 2 && !text.chars().any(crate::look::typeset::is_ja) && text.chars().count() <= MAX_CHARS as usize
+    english_line(text) && text.chars().count() <= MAX_CHARS as usize
+}
+
+/// 英語の行か（訳す物か）: 引用符・かっこの中（英文の中に引いた日本語: `The sword "村正" is legendary`）を除き、
+/// 残りの英字が 2 字以上で、かな・漢字の 3 倍以上（かな・漢字 1 字は英字 2〜3 字ぶんの意味を持つ）。日本語の UI の
+/// 中の英単語（「Config 設定確認」）は日本語の行。引用符の外に何も無ければ（行ぜんぶが引用）、行の全体で数える。
+/// モデル（K2）の書きの種類の正解も、同じ決め方にそろえる（docs/coordination/to-model-design.md 2026-10-29）。
+pub fn english_line(text: &str) -> bool {
+    let count = |t: &str| {
+        let letters = t.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        (letters, t.chars().filter(|&c| crate::look::typeset::is_ja(c)).count())
+    };
+    let outside = strip_quoted(text);
+    let (letters, ja) = match count(&outside) {
+        (l, j) if l >= 2 || j > 0 => (l, j),
+        _ => count(text),
+    };
+    letters >= 2 && letters >= 3 * ja
+}
+
+/// 引用符・かっこで囲まれた所を除いた文（対になっていない記号はそのまま）。英語の ' は省略（don't）と区別が
+/// つかないので見ない。
+fn strip_quoted(text: &str) -> String {
+    const PAIRS: [(char, char); 9] = [
+        ('"', '"'),
+        ('\u{201c}', '\u{201d}'),
+        ('\u{2018}', '\u{2019}'),
+        ('「', '」'),
+        ('『', '』'),
+        ('(', ')'),
+        ('（', '）'),
+        ('[', ']'),
+        ('【', '】'),
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(&(_, close)) = PAIRS.iter().find(|(open, _)| *open == chars[i]) {
+            if let Some(j) = chars[i + 1..].iter().position(|&c| c == close) {
+                out.push(' ');
+                i += j + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// ターミナルの見えている所の文字を行に分ける。改行があればそこで、無ければ（Windows のコンソール）
@@ -635,6 +714,18 @@ mod tests {
         assert!(worth_translating("Save changes?"));
         assert!(!worth_translating("12:30"));
         assert!(!worth_translating("保存 Save"));
+        // 英文の中に引いた日本語・日本語の名前は英語の行（訳す）。日本語の UI の中の英単語は日本語の行
+        assert!(english_line("The sword \"村正\" is legendary"));
+        assert!(english_line("He said 「こんにちは」 and left."));
+        assert!(english_line("Welcome to 東京 station"));
+        assert!(!english_line("Config 設定確認"));
+        assert!(!english_line("sample-plus リポジトリ初期化"));
+        assert!(!english_line("「保存」をクリックしてください"));
+        // 行ぜんぶが引用なら、中で数える
+        assert!(english_line("\"Run, Forest!\""));
+        assert!(!english_line("「村正」"));
+        // 英語の ' は省略なので、引用とみなさない
+        assert!(english_line("Don't save 'drafts' yet"));
         assert_eq!(clean("  Save\n changes\t?  "), "Save changes ?");
         assert_eq!(strip_bullet("• Back up your notebook."), "Back up your notebook.");
         assert_eq!(strip_bullet("Back up • now"), "Back up • now");

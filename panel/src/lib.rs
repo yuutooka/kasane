@@ -29,9 +29,14 @@ struct KasanePanelExtension;
 unsafe impl ExtensionLibrary for KasanePanelExtension {}
 
 /// 選べる翻訳エンジン: (本体での名前, 見出し, 説明)
-const ENGINES: [(&str, &str, &str); 5] = [
+const ENGINES: [(&str, &str, &str); 6] = [
     ("deepl", "おまかせ（DeepL）", "速くて質も高い（1 画面 約 1 秒）。画面の文をネットに送ります。"),
     ("claude", "Claude Haiku", "質がいちばん高い。Claude の利用枠を使います（最初の訳まで約 1 秒）。"),
+    (
+        "sarashina",
+        "Sarashina（無料ベータ）",
+        "速くて自然（1 画面 0.5〜1.5 秒）。画面の文をネットに送り、無料版では送った文が学習に使われます。個人の情報が映る画面では使わないでください。",
+    ),
     ("local", "ローカル・速い（NPU＋GPU）", "ネットに送りません。札は NPU、文章は GPU で同時に訳します（札 0.2 秒、段落 0.6 秒）。"),
     ("local-npu", "ローカル・NPU", "ネットに送らず、GPU も使いません（ゲーム中向け）。札 0.2 秒、段落 1.5〜3 秒。"),
     ("local-quality", "ローカル・質", "ネットに送りません。NPU の下訳をすぐ出し、GPU の 7B の訳（DeepL に近い質）で差し替えます。"),
@@ -54,8 +59,45 @@ const FIT_FLAGS: [(&str, &str, &str); 3] = [
 ];
 
 /// どの手でも入らないとき（settings.json の fallback）: (値, 見出し)
-const FALLBACKS: [(&str, &str); 2] =
-    [("note", "吹き出しで出す（英語に印を付け、マウスを乗せると和訳）"), ("english", "英語のまま")];
+const FALLBACKS: [(&str, &str); 3] = [
+    ("note", "吹き出しで出す（英語に印を付け、マウスを乗せると和訳）"),
+    ("english", "英語のまま"),
+    ("here", "その場に描く（もっと縮め、はみ出してでも描く）"),
+];
+
+/// 1 つだけ選ぶ表示の項目: (settings.json の項目, 標準の値, 見出し, [(値, 見出し, 説明)])。本体の panel::Options と同じ名前
+type Choice = (&'static str, &'static str, &'static str, &'static [(&'static str, &'static str, &'static str)]);
+const CHOICES: [Choice; 3] = [
+    (
+        "style",
+        "inplace",
+        "描き方の基本（吹き出しが好きな人は、吹き出しを基本にできます）",
+        &[
+            ("inplace", "その場に重ねる", "元の英語を消して、同じ所に和訳を描きます。"),
+            ("note", "吹き出しを基本にする", "元の英語は残し、文の右上の印にマウスを乗せると和訳が出ます。"),
+        ],
+    ),
+    (
+        "shape",
+        "soft",
+        "訳の地（元の英語を隠す所）の形",
+        &[
+            ("soft", "柔らかい縁", "元の字の形に沿って塗り、縁を周りになじませます。"),
+            ("rect", "四角", "和訳の行の四角まで塗ります（前の見た目）。"),
+            ("brush", "刷毛", "字の並びに沿って、刷毛で塗ったような帯にします。"),
+        ],
+    ),
+    (
+        "motion",
+        "smooth",
+        "字が動いたとき（スクロールなど）の付いていき方",
+        &[
+            ("smooth", "なめらか", "次の位置まで、なめらかにつなぎます。"),
+            ("predict", "先読みする", "速さから少し先を読みます。遅れにくく、止まるときに少し行き過ぎて戻ります。"),
+            ("jump", "すぐ跳ぶ", "見つけた位置へすぐ動かします（前の動き）。"),
+        ],
+    ),
+];
 
 /// 文字の大きさの見本（英語と、その比率の和文）。
 const SAMPLE_EN: &str = "Save changes before closing?";
@@ -85,8 +127,12 @@ struct KasanePanel {
     includes: Vec<Gd<CheckBox>>,
     fit_flags: Vec<Gd<CheckBox>>,
     fallbacks: Vec<Gd<CheckBox>>,
+    /// CHOICES の項目ごとの選択肢
+    choices: Vec<Vec<Gd<CheckBox>>>,
     pending: Option<Gd<CheckBox>>,
     capture: Option<Gd<CheckBox>>,
+    prefetch: Option<Gd<CheckBox>>,
+    fade_out: Option<Gd<CheckBox>>,
     slider: Option<Gd<HSlider>>,
     size_label: Option<Gd<Label>>,
     sample_ja: Option<Gd<Label>>,
@@ -119,8 +165,11 @@ impl IControl for KasanePanel {
             includes: Vec::new(),
             fit_flags: Vec::new(),
             fallbacks: Vec::new(),
+            choices: Vec::new(),
             pending: None,
             capture: None,
+            prefetch: None,
+            fade_out: None,
             slider: None,
             size_label: None,
             sample_ja: None,
@@ -278,6 +327,7 @@ impl KasanePanel {
             self.modes.push(cb);
             self.includes.push(inc);
         }
+        self.add_choice(&mut col, &ring, 0);
         col.add_child(&dim_label("枠に入らない訳（チェックした手を同時に使い、いちばん自然な形で描きます）"));
         for (i, (_, label, note)) in FIT_FLAGS.iter().enumerate() {
             let mut cb = CheckBox::new_alloc();
@@ -310,6 +360,8 @@ impl KasanePanel {
             col.add_child(&cb);
             self.fallbacks.push(cb);
         }
+        self.add_choice(&mut col, &ring, 1);
+        self.add_choice(&mut col, &ring, 2);
         let mut pending = CheckBox::new_alloc();
         pending.set_text("翻訳を待っている文の下に線を出す");
         pending.signals().toggled().connect_other(&*self, |_this: &mut Self, on: bool| {
@@ -324,6 +376,24 @@ impl KasanePanel {
         });
         col.add_child(&capture);
         self.capture = Some(capture);
+        let mut prefetch = CheckBox::new_alloc();
+        prefetch.set_text("スクロールの先の段落を先に訳しておく");
+        prefetch.signals().toggled().connect_other(&*self, |_this: &mut Self, on: bool| {
+            update_settings(|s| s["prefetch"] = json!(on))
+        });
+        col.add_child(&prefetch);
+        let mut indent = MarginContainer::new_alloc();
+        indent.add_theme_constant_override("margin_left", 30);
+        indent.add_child(&dim_label("UI Automation で読める文書（ブラウザなど）だけ。翻訳する量が少し増えます。"));
+        col.add_child(&indent);
+        self.prefetch = Some(prefetch);
+        let mut fade_out = CheckBox::new_alloc();
+        fade_out.set_text("訳を消すときに短くフェードする（切るとすぐ消えます）");
+        fade_out.signals().toggled().connect_other(&*self, |_this: &mut Self, on: bool| {
+            update_settings(|s| s["fade_out"] = json!(on))
+        });
+        col.add_child(&fade_out);
+        self.fade_out = Some(fade_out);
 
         col.add_child(&dim_label("訳の文字の大きさ（元の文字に対して。動かすと出ている訳もすぐ描き直されます）"));
         let mut size_row = HBoxContainer::new_alloc();
@@ -515,7 +585,20 @@ impl KasanePanel {
                 cb.set_pressed_no_signal(fallback == *name);
             }
         }
-        for (cb, key, default) in [(self.pending.as_mut(), "pending", true), (self.capture.as_mut(), "capture", false)] {
+        for (boxes, (key, default, _, items)) in self.choices.iter_mut().zip(CHOICES.iter()) {
+            let value = s[*key].as_str().unwrap_or(default);
+            for (cb, (name, _, _)) in boxes.iter_mut().zip(items.iter()) {
+                if cb.is_pressed() != (value == *name) {
+                    cb.set_pressed_no_signal(value == *name);
+                }
+            }
+        }
+        for (cb, key, default) in [
+            (self.pending.as_mut(), "pending", true),
+            (self.capture.as_mut(), "capture", false),
+            (self.prefetch.as_mut(), "prefetch", true),
+            (self.fade_out.as_mut(), "fade_out", true),
+        ] {
             if let Some(cb) = cb {
                 let on = s[key].as_bool().unwrap_or(default);
                 if cb.is_pressed() != on {
@@ -532,6 +615,31 @@ impl KasanePanel {
             }
             self.show_scale(scale * 100.0);
         }
+    }
+
+    /// CHOICES の `k` 番目を、見出しと、説明つきの選択肢（1 つだけ選ぶ）で並べる。選ぶと settings.json に書く。
+    fn add_choice(&mut self, col: &mut Gd<VBoxContainer>, ring: &Gd<ImageTexture>, k: usize) {
+        let (key, _, title, items) = CHOICES[k];
+        col.add_child(&dim_label(title));
+        let group = ButtonGroup::new_gd();
+        let mut boxes = Vec::new();
+        for (i, (_, label, note)) in items.iter().enumerate() {
+            let mut cb = CheckBox::new_alloc();
+            cb.set_text(*label);
+            cb.set_button_group(&group);
+            cb.add_theme_icon_override("radio_unchecked", ring);
+            cb.add_theme_color_override("checkbox_checked_color", Color::from_rgb(0.45, 0.85, 0.6));
+            cb.signals().pressed().connect_other(&*self, move |_this: &mut Self| {
+                update_settings(|s| s[key] = json!(items[i].0))
+            });
+            col.add_child(&cb);
+            let mut indent = MarginContainer::new_alloc();
+            indent.add_theme_constant_override("margin_left", 30);
+            indent.add_child(&dim_label(note));
+            col.add_child(&indent);
+            boxes.push(cb);
+        }
+        self.choices.push(boxes);
     }
 
     fn choose_mode(&mut self, i: usize) {

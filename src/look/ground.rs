@@ -1,0 +1,442 @@
+//! 訳の地（architecture-next §17.2）: 元の字を隠す層。和文（透明な地に字だけ）とは別の層にして、背景が変わったら
+//! 地だけを作り直す（和文は描き直さない）。
+//! - 形（`shape`）: 四角（和文の行の四角まで不透明）・柔らかい縁（元の字の形に沿って、縁を数 px かけて透明へ）・
+//!   刷毛（字の並びに沿って塗ったような帯）。地を作り直しても形は替えない（替わるときに跳ねないように）
+//! - すぐの地（`quick`）: 今の絵の字の所を、周りの地の画素の平均で埋める（積分画像で、毎フレームでも軽い）
+//! - じっくりの地（`careful`）: 今の消す処理（面・push-pull・粒）で、最初と同じマスクを埋める
+use super::erase::{self, dilate, Bx, Rgb};
+
+/// 地の形（操作パネルで選ぶ）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// 元の字と和文の行の四角を塗る（前の作り）
+    Rect,
+    /// 元の字の形に沿って塗り、縁を透明へなじませる（標準）
+    Soft,
+    /// 字の並びに沿って刷毛で塗ったような帯（縁は少し不揃い、行の端は細く）
+    Brush,
+}
+
+/// 地を作り直すのに要る物（最初に描いたときに決める）。座標は取り込んだ範囲（w x h）の中。
+#[derive(Clone)]
+pub struct Recipe {
+    pub w: usize,
+    pub h: usize,
+    /// 地の形（0〜255 の不透明度）
+    pub shape: Vec<u8>,
+    /// 元の字のマスク（1 = 字。作り直すときに埋める所）
+    pub mask: Vec<u8>,
+    /// 元の文字の箱と、背景を推し量る範囲（じっくりの地は、最初と同じ範囲で消す）
+    pub inner: Bx,
+    pub analysis: Bx,
+    /// 文字の大きさ（px。すぐの地のぼかしの半径を決める）
+    pub em: f32,
+}
+
+/// 地の形を作る材料。座標は取り込んだ範囲（w x h）の中。
+pub struct ShapeInput<'a> {
+    pub w: usize,
+    pub h: usize,
+    /// 元の字のマスク（1 = 字）
+    pub mask: &'a [u8],
+    pub kind: Shape,
+    /// 文字の大きさ（px）
+    pub em: f32,
+    /// 元の行の箱（刷毛の帯）
+    pub lines: &'a [Bx],
+    /// 和文の行の四角（四角の形のとき不透明にする）
+    pub ja_boxes: &'a [Bx],
+    /// 伸ばして描いた和文の外接矩形（四角の形のとき不透明にする）
+    pub solid: Option<Bx>,
+    /// ほかの行の文字の箱。自分の元の字のほかは透明にする（隣の行の英語を描き戻さない: §17.1）
+    pub keep_out: &'a [Bx],
+    /// 刷毛の揺らぎの種（同じ文なら同じ形）
+    pub seed: u64,
+}
+
+/// 地の形（0〜255 の不透明度）。
+pub fn shape(i: &ShapeInput) -> Vec<u8> {
+    let (w, h) = (i.w, i.h);
+    // 元の字は、どの形でも縁の混ざった画素まで必ず塗る
+    let own = dilate(i.mask, w, h, 2);
+    let mut a: Vec<f32> = match i.kind {
+        Shape::Rect => {
+            let mut m = own.clone();
+            for b in i.ja_boxes.iter().chain(i.solid.as_ref()) {
+                fill_box(&mut m, w, h, *b);
+            }
+            // 1 px だけ半分の濃さで縁取る（前の作りと同じ）
+            let outer = dilate(&m, w, h, 1);
+            (0..w * h)
+                .map(|k| {
+                    if m[k] != 0 {
+                        1.0
+                    } else if outer[k] != 0 {
+                        0.5
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        }
+        Shape::Soft => soft(&own, w, h, i.em),
+        Shape::Brush => {
+            let mut a = brush(w, h, i.lines, i.em, i.seed);
+            // 帯から出た字（g・y の下・大きな記号）も覆う
+            for (x, s) in a.iter_mut().zip(soft(&own, w, h, i.em)) {
+                *x = x.max(s);
+            }
+            a
+        }
+    };
+    for &(x0, y0, x1, y1) in i.keep_out {
+        for y in y0..y1.min(h) {
+            for x in x0..x1.min(w) {
+                if own[y * w + x] == 0 {
+                    a[y * w + x] = 0.0;
+                }
+            }
+        }
+    }
+    a.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
+}
+
+fn fill_box(m: &mut [u8], w: usize, h: usize, (x0, y0, x1, y1): Bx) {
+    for y in y0..y1.min(h) {
+        for x in x0..x1.min(w) {
+            m[y * w + x] = 1;
+        }
+    }
+}
+
+/// 柔らかい縁: `own`（元の字）を少し太らせた所は不透明、その外は距離で透明へ（x 高さの 3〜4 割の幅）。
+fn soft(own: &[u8], w: usize, h: usize, em: f32) -> Vec<f32> {
+    let grow = (0.12 * em).round().max(1.0) as usize;
+    let core = dilate(own, w, h, grow);
+    let feather = (0.18 * em).max(2.0);
+    distance(&core, w, h, feather + 1.0).iter().map(|d| (1.0 - d / feather).clamp(0.0, 1.0)).collect()
+}
+
+/// `core` の画素からの距離（px、`cap` で打ち切り）。前後 2 回なめる面取りの距離（縦横 1、斜め 1.41）。
+fn distance(core: &[u8], w: usize, h: usize, cap: f32) -> Vec<f32> {
+    let mut d: Vec<f32> = core.iter().map(|&c| if c != 0 { 0.0 } else { cap }).collect();
+    const DIAG: f32 = std::f32::consts::SQRT_2;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let mut v = d[i];
+            if x > 0 {
+                v = v.min(d[i - 1] + 1.0);
+            }
+            if y > 0 {
+                v = v.min(d[i - w] + 1.0);
+                if x > 0 {
+                    v = v.min(d[i - w - 1] + DIAG);
+                }
+                if x + 1 < w {
+                    v = v.min(d[i - w + 1] + DIAG);
+                }
+            }
+            d[i] = v;
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            let mut v = d[i];
+            if x + 1 < w {
+                v = v.min(d[i + 1] + 1.0);
+            }
+            if y + 1 < h {
+                v = v.min(d[i + w] + 1.0);
+                if x + 1 < w {
+                    v = v.min(d[i + w + 1] + DIAG);
+                }
+                if x > 0 {
+                    v = v.min(d[i + w - 1] + DIAG);
+                }
+            }
+            d[i] = v;
+        }
+    }
+    d
+}
+
+/// 刷毛: 行ごとに、字の並びに沿った帯を 1 本。縁は少しうねり（上と下で別に）、行の端は筆の入りと抜けのように
+/// 細くなる。派手にしない（うねりは帯の高さの 1 割ほど、縁は 1.5 px でなじませる）。
+fn brush(w: usize, h: usize, lines: &[Bx], em: f32, seed: u64) -> Vec<f32> {
+    let mut a = vec![0.0f32; w * h];
+    let mut rng = seed | 1;
+    let mut phase = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng % 6283) as f32 / 1000.0
+    };
+    for &(x0, y0, x1, y1) in lines {
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (p1, p2, p3, p4) = (phase(), phase(), phase(), phase());
+        let cy = (y0 + y1) as f32 / 2.0;
+        let half = (y1 - y0) as f32 * 0.55 + 0.08 * em;
+        let (left, right) = (x0 as f32 - 0.35 * em, x1 as f32 + 0.35 * em);
+        let taper = (0.7 * em).max(4.0);
+        let xs = (left.floor().max(0.0) as usize)..(right.ceil() as usize).min(w);
+        for x in xs {
+            let fx = x as f32;
+            // 端からの距離で細くする（入りと抜け）
+            let end = ((fx - left).min(right - fx) / taper).clamp(0.0, 1.0);
+            let thick = half * (0.35 + 0.65 * end.sqrt());
+            let wave = |p: f32, q: f32| 0.07 * (fx / (1.9 * em) + p).sin() + 0.04 * (fx / (0.7 * em) + q).sin();
+            let (top, bottom) = (thick * (1.0 + wave(p1, p2)), thick * (1.0 + wave(p3, p4)));
+            let mid = cy + 0.04 * half * (fx / (3.1 * em) + p1).sin();
+            let ys = ((mid - top - 2.0).floor().max(0.0) as usize)..((mid + bottom + 2.0).ceil() as usize).min(h);
+            for y in ys {
+                let dy = y as f32 + 0.5 - mid;
+                let edge = if dy < 0.0 { top + dy } else { bottom - dy };
+                let v = (edge / 1.5 + 0.5).clamp(0.0, 1.0);
+                let k = y * w + x;
+                a[k] = a[k].max(v);
+            }
+        }
+    }
+    a
+}
+
+/// すぐの地の色: `px`（BGRA、w x h）の、`m` の所（元の字とその縁）を、周りの地（`m` の外）の画素の平均で埋める。
+/// 箱の中の、`m` の外の画素の和 ÷ 数（どちらも積分画像で O(1)）。箱は 2 px から始め、地の画素が箱の 4 分の 1 に
+/// なるまで倍にする（字の縁はすぐ隣の地で、字の真ん中は広く。広い箱だけで均すと、模様の地に煙のような跡が残る）。
+/// 広げるのは `r` の 4 倍まで（それでも足りなければ、地の画素が 1 つでもあればよい）。`m` の外は今の絵のまま。
+pub fn quick(px: &[u8], w: usize, h: usize, m: &[u8], r: usize) -> Rgb {
+    let mut out = Rgb::from_bgra(w, h, px);
+    // 字のある所の外接矩形だけを、ぼかしの届く幅だけ広げて計算する
+    let Some((bx0, by0, bx1, by1)) = bounds(m, w, h) else { return out };
+    let reach = r.max(2) * 4;
+    let (x0, y0) = (bx0.saturating_sub(reach), by0.saturating_sub(reach));
+    let (x1, y1) = ((bx1 + reach).min(w), (by1 + reach).min(h));
+    let (sw, sh) = (x1 - x0, y1 - y0);
+    // 積分画像（1 行・1 列ぶん大きい）: [B, G, R, 数]
+    let mut sat = vec![[0f64; 4]; (sw + 1) * (sh + 1)];
+    for y in 0..sh {
+        let mut row = [0f64; 4];
+        for x in 0..sw {
+            let i = (y0 + y) * w + x0 + x;
+            if m[i] == 0 {
+                let p = out.px[i];
+                row[0] += p[0] as f64;
+                row[1] += p[1] as f64;
+                row[2] += p[2] as f64;
+                row[3] += 1.0;
+            }
+            let above = sat[y * (sw + 1) + x + 1];
+            sat[(y + 1) * (sw + 1) + x + 1] =
+                [above[0] + row[0], above[1] + row[1], above[2] + row[2], above[3] + row[3]];
+        }
+    }
+    let sum = |ax: usize, ay: usize, bx: usize, by: usize| {
+        let at = |x: usize, y: usize| sat[y * (sw + 1) + x];
+        let (a, b, c, d) = (at(bx, by), at(ax, by), at(bx, ay), at(ax, ay));
+        [a[0] - b[0] - c[0] + d[0], a[1] - b[1] - c[1] + d[1], a[2] - b[2] - c[2] + d[2], a[3] - b[3] - c[3] + d[3]]
+    };
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            let i = y * w + x;
+            if m[i] == 0 {
+                continue;
+            }
+            let (lx, ly) = (x - x0, y - y0);
+            let mut rr = 2;
+            loop {
+                let (ax, ay, bx, by) =
+                    (lx.saturating_sub(rr), ly.saturating_sub(rr), (lx + rr + 1).min(sw), (ly + rr + 1).min(sh));
+                let s = sum(ax, ay, bx, by);
+                let enough = s[3] * 4.0 >= ((bx - ax) * (by - ay)) as f64;
+                if s[3] >= 1.0 && (enough || rr * 2 > reach) {
+                    out.px[i] = [(s[0] / s[3]) as f32, (s[1] / s[3]) as f32, (s[2] / s[3]) as f32];
+                    break;
+                }
+                if rr * 2 > reach {
+                    break;
+                }
+                rr *= 2;
+            }
+        }
+    }
+    out
+}
+
+/// `m` の立っている画素の外接矩形（無ければ None）。
+fn bounds(m: &[u8], w: usize, h: usize) -> Option<Bx> {
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            if m[y * w + x] != 0 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    (x1 > x0).then_some((x0, y0, x1, y1))
+}
+
+/// じっくりの地の色: 今の消す処理で、最初と同じマスクを、最初と同じ範囲で埋める（範囲の外は今の絵のまま）。
+pub fn careful(px: &[u8], r: &Recipe) -> Rgb {
+    let mut full = Rgb::from_bgra(r.w, r.h, px);
+    let (ax0, ay0, ax1, ay1) = r.analysis;
+    let (ax1, ay1) = (ax1.min(r.w), ay1.min(r.h));
+    if ax1 <= ax0 || ay1 <= ay0 {
+        return full;
+    }
+    let (aw, ah) = (ax1 - ax0, ay1 - ay0);
+    let mut img = Rgb { w: aw, h: ah, px: Vec::with_capacity(aw * ah) };
+    let mut mask = Vec::with_capacity(aw * ah);
+    for y in ay0..ay1 {
+        for x in ax0..ax1 {
+            img.px.push(full.px[y * r.w + x]);
+            mask.push(r.mask[y * r.w + x]);
+        }
+    }
+    let inner = (
+        r.inner.0.saturating_sub(ax0).min(aw),
+        r.inner.1.saturating_sub(ay0).min(ah),
+        r.inner.2.saturating_sub(ax0).min(aw),
+        r.inner.3.saturating_sub(ay0).min(ah),
+    );
+    let er = erase::erase_with(&img, inner, 0, erase::Hint::Only(&mask));
+    for y in 0..ah {
+        for x in 0..aw {
+            full.px[(y + ay0) * r.w + x + ax0] = er.out.px[y * aw + x];
+        }
+    }
+    full
+}
+
+/// 地を作り直す（`careful` ならじっくりの地、そうでなければすぐの地）。premultiplied BGRA。
+pub fn rebuild(px: &[u8], r: &Recipe, careful_fill: bool) -> Vec<u8> {
+    let c = if careful_fill {
+        careful(px, r)
+    } else {
+        // 字の縁の混ざった画素も地の平均に入れない
+        let m = dilate(&r.mask, r.w, r.h, 2);
+        quick(px, r.w, r.h, &m, (0.35 * r.em).round().max(2.0) as usize)
+    };
+    compose(&c, &r.shape)
+}
+
+/// 色 `c` と形 `shape`（0〜255）から、premultiplied BGRA の地の画素。
+pub fn compose(c: &Rgb, shape: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; c.px.len() * 4];
+    for (k, (p, &s)) in c.px.iter().zip(shape).enumerate() {
+        if s == 0 {
+            continue;
+        }
+        let a = s as f32 / 255.0;
+        for ch in 0..3 {
+            out[k * 4 + ch] = (p[ch].clamp(0.0, 255.0) * a).round() as u8;
+        }
+        out[k * 4 + 3] = s;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: usize = 80;
+    const H: usize = 30;
+
+    /// 地 `ground` に、x 10..60・y 10..20 の 2 px おきの縦線（色 20）の「字」。
+    fn picture(ground: u8) -> (Vec<u8>, Vec<u8>) {
+        let mut px = vec![0u8; W * H * 4];
+        let mut mask = vec![0u8; W * H];
+        for y in 0..H {
+            for x in 0..W {
+                let ink = (10..60).contains(&x) && (10..20).contains(&y) && x % 2 == 0;
+                let v = if ink { 20 } else { ground };
+                px[(y * W + x) * 4..(y * W + x) * 4 + 4].copy_from_slice(&[v, v, v, 255]);
+                mask[y * W + x] = u8::from(ink);
+            }
+        }
+        (px, mask)
+    }
+
+    fn input<'a>(mask: &'a [u8], kind: Shape, keep_out: &'a [Bx]) -> ShapeInput<'a> {
+        ShapeInput {
+            w: W,
+            h: H,
+            mask,
+            kind,
+            em: 14.0,
+            lines: &[(10, 10, 60, 20)],
+            ja_boxes: &[(8, 6, 70, 26)],
+            solid: None,
+            keep_out,
+            seed: 7,
+        }
+    }
+
+    #[test]
+    fn quick_fills_the_text_with_the_ground_around_it() {
+        let (px, mask) = picture(200);
+        let out = quick(&px, W, H, &dilate(&mask, W, H, 2), 4);
+        // 字の所も、字の間も、地の色になる
+        for y in 10..20 {
+            for x in 10..60 {
+                let p = out.px[y * W + x];
+                assert!((p[0] - 200.0).abs() < 1.0, "({x}, {y}) = {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_shape_covers_the_text_and_only_the_rect_covers_the_japanese_boxes() {
+        let (_, mask) = picture(200);
+        for kind in [Shape::Rect, Shape::Soft, Shape::Brush] {
+            let a = shape(&input(&mask, kind, &[]));
+            assert!((0..W * H).filter(|&k| mask[k] != 0).all(|k| a[k] == 255), "{kind:?}");
+            // 和文の行の四角の隅（字から離れた所）は、四角の形だけ塗る
+            assert_eq!(a[7 * W + 68] == 255, kind == Shape::Rect, "{kind:?}");
+        }
+        // 柔らかい縁: 字から離れるほど薄く、遠くは透明
+        let a = shape(&input(&mask, Shape::Soft, &[]));
+        let (near, mid, far) = (a[5 * W + 30], a[4 * W + 30], a[0 * W + 30]);
+        assert!(near > mid && mid > far && far == 0, "{near} {mid} {far}");
+    }
+
+    #[test]
+    fn other_lines_boxes_stay_transparent_but_the_own_text_does_not() {
+        let (_, mask) = picture(200);
+        // 下半分（y 15 より下）に隣の行の文字の箱
+        let keep = [(0, 15, W, H)];
+        for kind in [Shape::Rect, Shape::Soft, Shape::Brush] {
+            let a = shape(&input(&mask, kind, &keep));
+            assert_eq!(a[17 * W + 12], 255, "{kind:?}: 自分の字は塗る");
+            assert_eq!(a[17 * W + 65], 0, "{kind:?}: 隣の箱の中は透明");
+        }
+    }
+
+    #[test]
+    fn a_quick_ground_follows_the_new_background_and_careful_matches_the_flat_one() {
+        let (px, mask) = picture(120);
+        let r = Recipe {
+            w: W,
+            h: H,
+            shape: shape(&input(&mask, Shape::Soft, &[])),
+            mask: dilate(&mask, W, H, 1),
+            inner: (10, 10, 60, 20),
+            analysis: (0, 0, W, H),
+            em: 14.0,
+        };
+        for careful_fill in [false, true] {
+            let g = rebuild(&px, &r, careful_fill);
+            // 字の真ん中の地は、新しい地の色（premultiplied で不透明）
+            let k = (15 * W + 30) * 4;
+            assert_eq!(g[k + 3], 255);
+            assert!((g[k] as i32 - 120).abs() <= 2, "careful={careful_fill}: {}", g[k]);
+        }
+    }
+}
