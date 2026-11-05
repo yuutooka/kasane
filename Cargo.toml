@@ -7,6 +7,8 @@ description = "画面の英語に日本語訳を重ねる（ライブ版の Goog
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 開発用の審判（judge.rs）が、おかしそうな画面を PNG で残す
+png = "0.18"
 # K2 を NPU で動かす ONNX Runtime の C API の型（DLL は kasane が自分で読む: k2/npu.rs）
 ort-sys = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-22", "disable-linking"] }
 unicode-normalization = "0.1"
@@ -40,11 +42,13 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Performance",
     "Win32_System_Registry",
     "Win32_System_JobObjects",
     "Win32_System_Threading",

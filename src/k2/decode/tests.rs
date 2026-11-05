@@ -68,7 +68,7 @@ fn meta_of(v: &Value) -> Meta {
     } else {
         Placement::Native { x: f(&v["tile"][0]), y: f(&v["tile"][1]) }
     };
-    Meta { input, placement }
+    Meta { input, placement, ratios: FontRatios::from_json(&v["font_ratios"]) }
 }
 
 fn quad_of(v: &Value) -> Vec<[f64; 2]> {
@@ -206,7 +206,7 @@ fn decoder_matches_every_reference_case() {
         if [a.len(), b.len()] != per[..] {
             errs.push(format!("タイルごとの行の数 {}, {}（{per:?} のはず）", a.len(), b.len()));
         }
-        let joined = stitch(a.clone(), b);
+        let joined = stitch(a.clone(), b, &FontRatios::from_json(&spec["font_ratios"]));
         errs.extend(match_lines(&joined, spec["lines"].as_array().unwrap(), &spec["tol"]));
         checked += 1;
         if !errs.is_empty() {
@@ -214,7 +214,16 @@ fn decoder_matches_every_reference_case() {
         }
     }
     assert!(report.is_empty(), "{checked} 場面のうち:\n{}", report.join("\n"));
-    assert!(checked >= 19, "場面が {checked} しか無い");
+    assert!(checked >= 20, "場面が {checked} しか無い");
+}
+
+#[test]
+fn font_ratios_overlay_the_standard_ones() {
+    let r = FontRatios::from_json(&serde_json::json!({ "latin": { "up": 0.5 }, "other": { "up": 0.5, "down": 0.4 } }));
+    assert_eq!(r.latin, (0.5, 0.42));
+    assert_eq!(r.other, (0.5, 0.4));
+    assert_eq!(r.japanese, FontRatios::default().japanese);
+    assert_eq!(FontRatios::from_json(&serde_json::Value::Null), FontRatios::default());
 }
 
 #[test]

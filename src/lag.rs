@@ -1,0 +1,229 @@
+//! 遅れの記録（いつも）と、全力の設定（`all_out`）。
+//!
+//! 追尾（出している訳を、動いた字に付けていく）と描画（新しく読んだ字に訳を出す）のどちらが、どこで遅れているかを
+//! 数え、15 秒ごとに判定の記録 `lag` に残す（数だけ）:
+//! - 見張りの間隔（`tick`）: 読み取りのスレッドが UIA・OCR で止まっている間は、訳が字に付いていかない
+//! - 絵の古さ（`age`）: 取り込みの絵が撮られてから、見張りで見るまで
+//! - UIA・OCR（K2・R1 を含む）にかかった時間、OCR の間隔
+//! - 動かした数・隠した数（動いた先が見つからずに隠した）
+//! - 読んでから描くまで（`show`。訳を待つ時間を含む）
+//!
+//! 全力（設定 `all_out`）: この PC の
+//! 力を使い切ってよいときの設定。見張り・読み直しの間隔を詰め、取り込みは毎フレーム、タイマーの刻みを 1 ms にし、
+//! プロセスの優先度を上げる。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// 集計の間隔
+const EVERY: Duration = Duration::from_secs(15);
+
+/// 今の時刻（QueryPerformanceCounter、100 ns 単位。WGC の SystemRelativeTime と同じ物差し）。
+pub fn now_100ns() -> i64 {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut c, mut f) = (0i64, 0i64);
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut c);
+        let _ = QueryPerformanceFrequency(&mut f);
+    }
+    if f <= 0 {
+        return 0;
+    }
+    (c as i128 * 10_000_000 / f as i128) as i64
+}
+
+static ALL_OUT: AtomicBool = AtomicBool::new(false);
+
+/// 全力の設定を、プロセス全体に当てる（タイマーの刻み 1 ms・優先度「高」）。切れば戻す。変わったときだけ何かする。
+pub fn apply_all_out(on: bool) {
+    if ALL_OUT.swap(on, Ordering::AcqRel) == on {
+        return;
+    }
+    use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    };
+    unsafe {
+        if on {
+            timeBeginPeriod(1);
+            let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        } else {
+            timeEndPeriod(1);
+            let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+        }
+    }
+    println!(
+        "全力の設定を{}",
+        if on {
+            "入れました（タイマー 1 ms・優先度 高・間隔を詰める）"
+        } else {
+            "切りました"
+        }
+    );
+}
+
+/// 全力の設定が入っているか。
+pub fn all_out() -> bool {
+    ALL_OUT.load(Ordering::Acquire)
+}
+
+/// 間隔: ふつうのときと全力のとき。
+pub fn pick(normal: Duration, fast: Duration) -> Duration {
+    if all_out() {
+        fast
+    } else {
+        normal
+    }
+}
+
+/// 15 秒ぶんの遅れの記録。
+pub struct Lag {
+    last_tick: Option<Instant>,
+    ticks: Vec<f32>,
+    ages: Vec<f32>,
+    uia: Vec<f32>,
+    ocr: Vec<f32>,
+    last_ocr: Option<Instant>,
+    ocr_gaps: Vec<f32>,
+    moves: u32,
+    hides: u32,
+    shows: Vec<f32>,
+    since: Instant,
+}
+
+impl Default for Lag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn ms(d: Duration) -> f32 {
+    d.as_secs_f32() * 1000.0
+}
+
+impl Lag {
+    pub fn new() -> Self {
+        Self {
+            last_tick: None,
+            ticks: Vec::new(),
+            ages: Vec::new(),
+            uia: Vec::new(),
+            ocr: Vec::new(),
+            last_ocr: None,
+            ocr_gaps: Vec::new(),
+            moves: 0,
+            hides: 0,
+            shows: Vec::new(),
+            since: Instant::now(),
+        }
+    }
+
+    /// 見張りを 1 回した。
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(t) = self.last_tick {
+            self.ticks.push(ms(now - t));
+        }
+        self.last_tick = Some(now);
+    }
+
+    /// 見張りで新しい絵を見た（`time` は撮った時刻、100 ns 単位）。
+    pub fn frame(&mut self, time: i64) {
+        if time > 0 {
+            let age = (now_100ns() - time) as f32 / 10_000.0;
+            if (0.0..10_000.0).contains(&age) {
+                self.ages.push(age);
+            }
+        }
+    }
+
+    pub fn uia(&mut self, d: Duration) {
+        self.uia.push(ms(d));
+    }
+
+    /// OCR で読んだ（K2・R1 を含む時間）。
+    pub fn ocr(&mut self, d: Duration) {
+        let now = Instant::now();
+        if let Some(t) = self.last_ocr {
+            self.ocr_gaps.push(ms(now - t));
+        }
+        self.last_ocr = Some(now);
+        self.ocr.push(ms(d));
+    }
+
+    pub fn moved(&mut self) {
+        self.moves += 1;
+    }
+
+    pub fn hidden(&mut self) {
+        self.hides += 1;
+    }
+
+    /// 訳を描いた（`read` ははじめて読んだ時刻）。
+    pub fn shown(&mut self, read: Option<Instant>) {
+        if let Some(t) = read {
+            self.shows.push(ms(t.elapsed()));
+        }
+    }
+
+    /// 集計の時間がたっていれば、記録に残す中身を返して数え直す（見張りの続きは持ち越す）。
+    pub fn take_due(&mut self) -> Option<String> {
+        if self.since.elapsed() < EVERY {
+            return None;
+        }
+        let out = (self.ticks.len() >= 20).then(|| self.summary());
+        let (tick, ocr) = (self.last_tick, self.last_ocr);
+        *self = Self::new();
+        (self.last_tick, self.last_ocr) = (tick, ocr);
+        out
+    }
+
+    fn summary(&mut self) -> String {
+        // 50%・90% の点と最大
+        let q = |v: &mut Vec<f32>| -> String {
+            if v.is_empty() {
+                return "-".into();
+            }
+            v.sort_by(f32::total_cmp);
+            let at = |p: f32| v[((v.len() - 1) as f32 * p).round() as usize];
+            format!("{:.0}/{:.0}/{:.0}", at(0.5), at(0.9), v[v.len() - 1])
+        };
+        // 見張りが 100 ms を超えて止まった時間の合計（訳が字に付いていかなかった時間）
+        let stalled: f32 = self.ticks.iter().filter(|&&t| t > 100.0).sum();
+        format!(
+            "mode={} ticks={} tick_ms={} stalled_ms={stalled:.0} age_ms={} uia={} uia_ms={} ocr={} ocr_ms={} \
+             ocr_gap_ms={} moves={} hides={} shows={} show_ms={}",
+            if all_out() { "all_out" } else { "normal" },
+            self.ticks.len() + 1,
+            q(&mut self.ticks),
+            q(&mut self.ages),
+            self.uia.len(),
+            q(&mut self.uia),
+            self.ocr.len(),
+            q(&mut self.ocr),
+            q(&mut self.ocr_gaps),
+            self.moves,
+            self.hides,
+            self.shows.len(),
+            q(&mut self.shows)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_summary_counts_stalls_and_quantiles() {
+        let mut l = Lag::new();
+        l.ticks = (0..19).map(|_| 25.0).chain([600.0]).collect();
+        l.shows = vec![300.0, 900.0, 2000.0];
+        let s = l.summary();
+        assert!(s.contains("ticks=21"), "{s}");
+        assert!(s.contains("tick_ms=25/25/600"), "{s}");
+        assert!(s.contains("stalled_ms=600"), "{s}");
+        assert!(s.contains("show_ms=900/2000/2000"), "{s}");
+        assert!(s.contains("age_ms=-"), "{s}");
+    }
+}

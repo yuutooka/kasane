@@ -342,6 +342,7 @@ mod tests {
             bg: None,
             ocr,
             clip: None,
+            hints: Vec::new(),
         }
     }
 

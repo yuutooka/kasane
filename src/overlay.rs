@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -605,6 +605,46 @@ const GLIDE_LEAD_PX: f32 = 24.0;
 /// 地を差し替えるとき、前の地となじませる長さ（パイプラインが選ぶ。ここでは上限だけ）
 const GROUND_FADE_MAX_S: f64 = 0.5;
 
+/// 動きの試し（`kasane bench motion`）の記録の 1 つ（時刻は lag::now_100ns、位置はオーバーレイの (横, 縦) の px）。
+/// 訳の見えている位置 = 入れ物の位置（`Container` の動き。はじめは `Show` の `oy`）+ 入れ物の中の位置（`Show` の `rel`、
+/// `Glide` の動き）。
+#[derive(Clone, Copy, Debug)]
+pub enum MotionEvent {
+    Show { t: i64, key: u64, container: u32, rel: (f32, f32), origin: (f32, f32) },
+    Glide { t: i64, key: u64, from: (f32, f32), ahead: (f32, f32), to: (f32, f32), dur: f64, hold: f64 },
+    Container { t: i64, id: u32, from: (f32, f32), ahead: (f32, f32), to: (f32, f32), dur: f64, hold: f64 },
+    Pause { t: i64, key: u64, paused: bool },
+    Remove { t: i64, key: u64 },
+}
+
+/// 動きの試しの記録（試しのときだけ Some）。
+pub static MOTION_LOG: Mutex<Option<Vec<MotionEvent>>> = Mutex::new(None);
+
+fn log_motion(e: MotionEvent) {
+    if let Ok(mut g) = MOTION_LOG.lock() {
+        if let Some(v) = g.as_mut() {
+            v.push(e);
+        }
+    }
+}
+
+/// `Glide::at` の 1 つの向きの写し（動きの試しで、記録から見えていた位置を計算する）。`t` は動かしてからの秒。
+pub fn glide_pos(from: f32, ahead: f32, to: f32, dur: f64, hold: f64, t: f64) -> f32 {
+    let lerp = |a: f32, b: f32, k: f64| a + (b - a) * k as f32;
+    if t < dur {
+        return lerp(from, ahead, t / dur);
+    }
+    let t = t - dur - hold;
+    if ahead == to || t >= GLIDE_BACK_S {
+        return to;
+    }
+    if t < 0.0 {
+        return ahead;
+    }
+    let u = t / GLIDE_BACK_S;
+    lerp(ahead, to, 2.0 * u - u * u)
+}
+
 /// 位置の動き（§17.3）: いま見えている位置から行き先へ、DComp のアニメーションでつなぐ。先読みしたときは、
 /// 行き先の少し先まで進み、次のずれが届かなければ（止まった）行き先へ戻る。見えている位置はここで計算する
 /// （DComp からは読めない）。
@@ -1038,6 +1078,11 @@ impl State {
                 Cmd::Show { key, x, y, painted, hover, top, container } => {
                     if let Err(e) = self.show(key, (x, y), painted, hover, top, container) {
                         eprintln!("訳を出せません: {e}");
+                    } else {
+                        let (ox, oy) = self.origin(container);
+                        let rel = ((x - ox) as f32, (y - oy) as f32);
+                        let origin = (ox as f32, oy as f32);
+                        log_motion(MotionEvent::Show { t: crate::lag::now_100ns(), key, container, rel, origin });
                     }
                 }
                 Cmd::Container { id, clip } => {
@@ -1081,6 +1126,16 @@ impl State {
                                 let vs: Vec<&IDCompositionVisual2> = std::iter::once(&b.visual).chain(ground).collect();
                                 let step = (dx as f32, dy as f32);
                                 let _ = glide(&self.gfx.dcomp, &vs, &mut b.glide, to, step, scale);
+                                let g = b.glide;
+                                log_motion(MotionEvent::Glide {
+                                    t: crate::lag::now_100ns(),
+                                    key,
+                                    from: g.from,
+                                    ahead: g.ahead,
+                                    to: g.to,
+                                    dur: g.dur,
+                                    hold: g.hold,
+                                });
                             }
                         }
                     }
@@ -1147,6 +1202,16 @@ impl State {
         let to = (c.ox as f32, c.oy as f32);
         let vs = [&c.normal.grounds, &c.normal.texts, &c.top.grounds, &c.top.texts];
         let _ = glide(&self.gfx.dcomp, &vs, &mut c.glide, to, (dx as f32, dy as f32), scale);
+        let g = c.glide;
+        log_motion(MotionEvent::Container {
+            t: crate::lag::now_100ns(),
+            id,
+            from: g.from,
+            ahead: g.ahead,
+            to: g.to,
+            dur: g.dur,
+            hold: g.hold,
+        });
         for b in self.blocks.values_mut().filter(|b| b.container == id) {
             b.x += dx;
             b.y += dy;
@@ -1426,6 +1491,7 @@ impl State {
             return;
         }
         b.paused = paused;
+        log_motion(MotionEvent::Pause { t: crate::lag::now_100ns(), key, paused });
         // 隠すときはすぐ（ずれた所に残さない）、戻すときはフェードで
         sync(&self.gfx.dcomp, b, crate::panel::mode(), if paused { 0.0 } else { BLOCK_FADE_IN_S });
     }
@@ -1434,6 +1500,7 @@ impl State {
     fn remove(&mut self, key: u64) {
         let soft = crate::panel::options().fade_out;
         let Some(b) = self.blocks.remove(&key) else { return };
+        log_motion(MotionEvent::Remove { t: crate::lag::now_100ns(), key });
         if !soft || !b.shown || matches!(b.kind, Kind::Pending) {
             return self.detach(&b);
         }

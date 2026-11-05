@@ -8,10 +8,13 @@
 mod capture;
 mod change;
 mod clicks;
+mod clip;
 mod engine;
 mod geom;
 mod gfx;
+mod judge;
 mod k2;
+mod lag;
 mod learn;
 mod local;
 #[allow(dead_code)] // 調査の試作を取り込んだもの。M1 で順に使い始める
@@ -65,19 +68,29 @@ fn main() {
         None => run_app(None),
         Some("--engine") if args.len() == 2 => run_app(Some(&args[1])),
         Some("selftest") => selftest::run(),
+        Some("selftest-capture") => selftest::capture_check::run(&args[1..]),
         Some("selftest-target") => selftest::target(),
+        Some("bench") if args.get(1).is_some_and(|a| a == "motion") => selftest::motion_bench(&args[2..]),
         Some("probe") => probe::run(&args[1..]),
         Some("shot") => probe::shot(&args[1..]),
         Some("panel") => open_panel(),
         Some("uia") if args.len() == 2 => uia_dump(&args[1]),
+        Some("judge") if args.len() == 2 => judge_file(&args[1]),
+        Some("w1") => w1_file(&args[1..]),
+        Some("clip") => clip::run(&args[1..]),
+        Some("clips") => clip::serve(&args[1..]),
+        Some("judge") => judge::report(),
+        Some("k2") if args.get(1).is_some_and(|a| a == "bench") => k2_bench(&args[2..]),
         Some("k2") if args.len() == 2 => k2_dump(&args[1]),
         Some("translate") if args.len() >= 3 => translate_cli(&args[1], &args[2..]),
         Some(_) => {
             eprintln!(
-                "使い方: kasane [--engine deepl|claude|sarashina|local|local-npu|local-quality]   ホットキーで窓を選ぶ（既定は操作パネルの設定、無ければ deepl）\n\
+                "使い方: kasane [--engine deepl|claude|sarashina|azure|local|local-npu|local-quality]   ホットキーで窓を選ぶ（既定は操作パネルの設定、無ければ deepl）\n\
                  \x20      kasane selftest     自前の窓で自動テスト\n\
+                 \x20      kasane selftest-capture [出力フォルダ]   自前の窓で取り込みと除外を検証\n\
                  \x20      kasane uia <題名>   題名にその文字を含む窓から UIA で読んだ文字を表示する\n\
-                 \x20      kasane k2 <題名>    題名にその文字を含む窓の文字の行を、K2（NPU）で見つけて表示する"
+                 \x20      kasane k2 <題名>    題名にその文字を含む窓の文字の行を、K2（NPU）で見つけて表示する\n\
+                 \x20      kasane k2 bench [BMP] [--model ファイル] [--sessions 1,2] [--repeat N] [--all]   K2 の NPU の速さを測る"
             );
             2
         }
@@ -183,6 +196,264 @@ fn read_bmp(path: &str) -> Option<(Vec<u8>, usize, usize)> {
     Some((out, w, h))
 }
 
+/// K2 の NPU の速さを測る（開発用）。モデルごとに、同じタイルを繰り返し流し、1 回の時間と、いくつかのセッションを
+/// 同時に流したときの量（タイル/秒）を出す。
+/// `kasane k2 bench [BMP] [--model ファイル] [--sessions 1,2,4] [--repeat 200] [--all]`
+/// （`--model` が無ければ置いてある全部の大きさ。`--all` は出力を 5 つとも読む。標準は `text` だけ）
+fn k2_bench(args: &[String]) -> i32 {
+    let (mut sessions, mut repeat, mut all, mut bmp, mut models) = (vec![1usize, 2], 200usize, false, None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--sessions" => {
+                sessions = it.next().map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect()).unwrap_or_default()
+            }
+            "--repeat" => repeat = it.next().and_then(|v| v.parse().ok()).unwrap_or(repeat),
+            "--model" => models.extend(it.next().map(std::path::PathBuf::from)),
+            "--all" => all = true,
+            path => bmp = Some(path.to_string()),
+        }
+    }
+    if models.is_empty() {
+        models = k2::model_paths();
+    }
+    let _ =
+        unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+    let npu = match k2::npu::Npu::open(&models) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("K2 を開けません: {e}");
+            return 1;
+        }
+    };
+    println!("K2: {}", npu.about);
+    let picture = match bmp.as_deref().map(read_bmp) {
+        Some(Some(p)) => Some(p),
+        Some(None) => {
+            eprintln!("BMP を読めません");
+            return 1;
+        }
+        None => None,
+    };
+    for (i, m) in npu.models().iter().enumerate() {
+        let s = m.shape;
+        let outputs: Vec<&str> =
+            if all && m.is_trunk() { vec!["text", "widget", "misc", "feat8", "scene"] } else { vec![m.output()] };
+        // 入力: BMP の左上のタイル（無ければ灰色の縞。NPU の時間は絵の中身にほぼよらない）
+        let mut f32s = vec![0.0f32; s.c * s.w * s.h];
+        let mut u8s = vec![0u8; s.c * s.w * s.h];
+        match &picture {
+            Some((px, w, h)) if s.u8 => k2::tile_input_u8(px, *w, *h, 0, 0, s, &mut u8s),
+            Some((px, w, h)) => k2::tile_input(px, *w, *h, 0, 0, s, &mut f32s),
+            None => {
+                f32s.iter_mut().enumerate().for_each(|(i, v)| *v = ((i / 7) % 13) as f32 / 13.0);
+                u8s.iter_mut().enumerate().for_each(|(i, v)| *v = ((i / 7) % 13 * 19) as u8);
+            }
+        }
+        println!("{}（{}x{}{}）", m.name, s.w, s.h, if s.u8 { "、uint8" } else { "" });
+        for &n in &sessions {
+            let mut ss = match (0..n).map(|_| npu.session(i)).collect::<Result<Vec<_>, _>>() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("  セッション {n}: 作れません: {e}");
+                    continue;
+                }
+            };
+            let run = |s: &mut k2::npu::Session, f: &mut Vec<f32>, b: &mut Vec<u8>| {
+                let input = if s.shape().u8 { k2::npu::Input::U8(b) } else { k2::npu::Input::F32(f) };
+                let t = std::time::Instant::now();
+                let _ = s.run(input, &outputs);
+                t.elapsed().as_secs_f32() * 1000.0
+            };
+            for s in &mut ss {
+                for _ in 0..3 {
+                    run(s, &mut f32s.clone(), &mut u8s.clone());
+                }
+            }
+            let started = std::time::Instant::now();
+            let times: Vec<f32> = std::thread::scope(|scope| {
+                let handles: Vec<_> = ss
+                    .iter_mut()
+                    .map(|s| {
+                        let (mut f, mut b, run) = (f32s.clone(), u8s.clone(), &run);
+                        scope.spawn(move || (0..repeat).map(|_| run(s, &mut f, &mut b)).collect::<Vec<f32>>())
+                    })
+                    .collect();
+                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            });
+            let wall = started.elapsed().as_secs_f32();
+            let mut sorted = times.clone();
+            sorted.sort_by(f32::total_cmp);
+            let at = |q: f32| sorted[((sorted.len() - 1) as f32 * q) as usize];
+            let per_s = sorted.len() as f32 / wall;
+            // 640x352 の 1 枚ぶんの面積あたりの時間（大きさの違うモデルを比べるため）
+            let unit = (s.w * s.h) as f32 / (640.0 * 352.0);
+            println!(
+                "  セッション {n}: 1 回 中央値 {:.2} ms・90% 点 {:.2} ms・最小 {:.2} ms。全体で {per_s:.0} タイル/秒\
+                 （640x352 の 1 枚ぶんあたり {:.2} ms）",
+                at(0.5),
+                at(0.9),
+                at(0.0),
+                1000.0 / per_s / unit
+            );
+        }
+    }
+    0
+}
+
+/// 続いた 3 フレームの BMP を W1（NPU）に流し、字の塊と背景を出す（開発用。watcher.rs の確かめ）。
+/// `kasane w1 t-2.bmp t-1.bmp t.bmp [--dump 前置き]`（`--dump` で入力 `.u8` と出力 `.f32` を書く。Python と比べる用）
+fn w1_file(args: &[String]) -> i32 {
+    let (mut paths, mut dump) = (Vec::new(), None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dump" => dump = it.next().cloned(),
+            p => paths.push(p.to_string()),
+        }
+    }
+    let Some(frames) = paths.iter().map(|p| read_bmp(p)).collect::<Option<Vec<_>>>().filter(|f| f.len() == 3) else {
+        eprintln!("使い方: kasane w1 t-2.bmp t-1.bmp t.bmp [--dump 前置き]（同じ大きさの BMP 3 つ）");
+        return 1;
+    };
+    let (w, h) = (frames[0].1, frames[0].2);
+    if frames.iter().any(|f| (f.1, f.2) != (w, h)) {
+        eprintln!("3 つの BMP の大きさが違います");
+        return 1;
+    }
+    let _ =
+        unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+    let mut det = match k2::Detector::open() {
+        Ok(d) if d.can_watch() => d,
+        Ok(_) => {
+            eprintln!(r"W1 がありません（%USERPROFILE%\.kasane\k2\w1_int8_u8.onnx）");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("K2 を開けません: {e}");
+            return 1;
+        }
+    };
+    let fit = k2::watcher::Fit::of(w, h);
+    let t = std::time::Instant::now();
+    let small: Vec<Vec<u8>> = frames.iter().map(|(px, _, _)| k2::watcher::shrink(px, w, h, fit)).collect();
+    let shrink_ms = t.elapsed().as_secs_f32() * 1000.0 / 3.0;
+    let mut input = k2::watcher::input([&small[0], &small[1], &small[2]]);
+    let _ = det.watch(&mut input.clone());
+    let t = std::time::Instant::now();
+    let out = match det.watch(&mut input) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("W1 で見られません: {e}");
+            return 1;
+        }
+    };
+    let run_ms = t.elapsed().as_secs_f32() * 1000.0;
+    let got = k2::watcher::decode(&out.data, (fit.cw, fit.ch), fit.scale);
+    println!(
+        "{w}x{h} → {}x{}（倍率 {:.2}）。縮小 1 枚 {shrink_ms:.1} ms、W1 {run_ms:.2} ms。字の塊 {}",
+        fit.cw,
+        fit.ch,
+        fit.scale,
+        got.regions.len()
+    );
+    for r in &got.regions {
+        let b = r.bbox;
+        let flow = r.flow.map_or(String::new(), |f| format!("  ずれ ({:+.1}, {:+.1})", f[0], f[1]));
+        println!(
+            "  {:<10} ({:.0}, {:.0})-({:.0}, {:.0}) 升 {}{flow}{}",
+            r.kind.name(),
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            r.cells,
+            if r.onset { "  動き出し" } else { "" }
+        );
+    }
+    let bg = &got.background;
+    println!(
+        "背景: 升 {}、変わった {}、動いた {}{}、アニメ {}",
+        bg.cells,
+        bg.changed_cells,
+        bg.moving_cells,
+        bg.flow.map_or(String::new(), |f| format!("（ずれ {:+.1}, {:+.1}）", f[0], f[1])),
+        bg.animated_cells
+    );
+    if let Some(p) = dump {
+        let floats: Vec<u8> = out.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if std::fs::write(format!("{p}.u8"), &input).and_then(|_| std::fs::write(format!("{p}.f32"), floats)).is_err() {
+            eprintln!("書けません: {p}");
+            return 1;
+        }
+        println!("書いた: {p}.u8（入力 [9, 192, 320]）・{p}.f32（出力 [11, 24, 40]）。content {}x{}", fit.cw, fit.ch);
+    }
+    0
+}
+
+/// 訳を重ねた画面の BMP（スクリーンショット）を、審判の規則で見る（開発用。judge.rs の確かめ）。訳を描いた所は分からないので、
+/// K2 が見た日本語の行を「描いた訳」とみなす。
+fn judge_file(path: &str) -> i32 {
+    let Some((bgra, w, h)) = read_bmp(path) else {
+        eprintln!("BMP を読めません: {path}");
+        return 1;
+    };
+    let _ =
+        unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+    let mut det = match k2::Detector::open() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("K2 を開けません: {e}");
+            return 1;
+        }
+    };
+    let (lines, _) = match det.detect(&bgra, w, h) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("K2 で見つけられません: {e}");
+            return 1;
+        }
+    };
+    let ask: Vec<k2::ReadLine> = lines.iter().map(k2::ReadLine::of).collect();
+    let seen: Vec<judge::Seen> = lines
+        .iter()
+        .map(|l| {
+            let xs = l.quad_window.map(|p| p[0]);
+            let ys = l.quad_window.map(|p| p[1]);
+            let (x0, x1) = (xs.iter().copied().fold(f32::MAX, f32::min), xs.iter().copied().fold(f32::MIN, f32::max));
+            let (y0, y1) = (ys.iter().copied().fold(f32::MAX, f32::min), ys.iter().copied().fold(f32::MIN, f32::max));
+            let rect =
+                geom::Rect { x: x0 as i32, y: y0 as i32, w: (x1 - x0).ceil() as i32, h: (y1 - y0).ceil() as i32 };
+            judge::Seen { rect, script: l.script, score: l.score }
+        })
+        .collect();
+    let shown: Vec<judge::Shown> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.script == k2::decode::Script::Japanese && l.score >= k2::MIN_SCORE)
+        .map(|(i, l)| judge::Shown {
+            id: i as u64,
+            region: geom::expand(l.rect, 4),
+            english: false,
+            age: std::time::Duration::from_secs(3),
+        })
+        .collect();
+    let mut found = judge::check(&shown, &seen);
+    let not_english =
+        judge::confirm_english(&mut found, &ask, |a| if det.can_read() { det.read(&bgra, w, h, a).ok() } else { None });
+    println!(
+        "{w}x{h}: K2 の行 {}（日本語 {} を訳とみなす）。見つけた物 {}（R1 で英語と読めず落とした物 {not_english}）",
+        seen.len(),
+        shown.len(),
+        found.len()
+    );
+    for f in &found {
+        let r = f.rect;
+        println!("  {} ({}, {}) {}x{}", f.kind.name(), r.x, r.y, r.w, r.h);
+    }
+    0
+}
+
 /// 窓の絵（題名の一部、または BMP のファイル）から K2（NPU）で行を見つけて表示する（M8 の確認用）。
 fn k2_dump(part: &str) -> i32 {
     let image = if part.to_ascii_lowercase().ends_with(".bmp") {
@@ -248,7 +519,7 @@ fn k2_dump(part: &str) -> i32 {
                 k2::MIN_SCORE,
                 shown.len()
             );
-            for l in shown {
+            for l in &shown {
                 let q = l.quad_window;
                 println!(
                     "  {:<8} {:.2}  ({:.0}, {:.0})-({:.0}, {:.0})  x {:.1} px  {:+.1}°{}",
@@ -262,6 +533,88 @@ fn k2_dump(part: &str) -> i32 {
                     l.angle_deg,
                     if l.stitched { "  つないだ" } else { "" }
                 );
+            }
+            // R1 で読む（ベースラインと x 高さも出す。rec_read.py と比べる用）
+            if det.can_read() {
+                let ask: Vec<k2::ReadLine> = shown.iter().map(|l| k2::ReadLine::of(l)).collect();
+                let started = std::time::Instant::now();
+                match det.read(&bgra, w, h, &ask) {
+                    Ok(rs) => {
+                        let runs: usize = rs.iter().map(|r| r.runs).sum();
+                        let ms = started.elapsed().as_secs_f32() * 1000.0;
+                        let t = std::time::Instant::now();
+                        for a in &ask {
+                            let (c, cw) = k2::reader::rectify(&bgra, w, h, a.baseline, a.x_height);
+                            std::hint::black_box(k2::reader::inputs(&c, cw));
+                        }
+                        let cut = t.elapsed().as_secs_f32() * 1000.0;
+                        println!("R1 で読む: {} 行、R1 {runs} 回、{ms:.1} ms（うち切り出し {cut:.1} ms）", rs.len());
+                        for (a, r) in ask.iter().zip(&rs) {
+                            let b = a.baseline;
+                            println!(
+                                "  b {:.1},{:.1},{:.1},{:.1} x {:.2}  {:.2}  {}  (平均 {:.2})",
+                                b[0][0],
+                                b[0][1],
+                                b[1][0],
+                                b[1][1],
+                                a.x_height,
+                                r.min_conf(),
+                                r.text,
+                                r.mean_conf()
+                            );
+                        }
+                    }
+                    Err(e) => eprintln!("R1 で読めません: {e}"),
+                }
+            }
+            // 本体と同じく、窓全体を OCR で読み、読み落としを K2 で拾って読み直す
+            let read = match ocr::Ocr::new().and_then(|e| Ok((e.read(&bgra, w as u32, h as u32)?, e))) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("OCR で読めません: {e}");
+                    return 1;
+                }
+            };
+            let (read, engine) = read;
+            // 本体と同じ共有の検出器で（ONNX Runtime の環境はプロセスに 1 つなので、上の物を閉じてから）
+            drop(det);
+            k2::start();
+            let area = geom::Rect { x: 0, y: 0, w: w as i32, h: h as i32 };
+            let started = std::time::Instant::now();
+            while started.elapsed().as_secs() < 60 {
+                if let Some(r) = pipeline::k2_reread(&engine, &bgra, area, &read) {
+                    let show = |mark: &str, l: &ocr::Line| {
+                        println!("  {mark} ({}, {}) {}x{}  {}", l.rect.x, l.rect.y, l.rect.w, l.rect.h, l.text)
+                    };
+                    read.iter().for_each(|l| show("OCR", l));
+                    println!("OCR {} 行。K2 で読み直し: {}", read.len(), r.detail);
+                    r.extra.iter().for_each(|l| show("+", l));
+                    // 本体の読み取りと同じ順に: 日本語の所・字の無い所を捨て、切れ端をつなぎ、段落にまとめる
+                    let mut kept = Vec::new();
+                    for l in read.into_iter().chain(r.extra) {
+                        if pipeline::on_japanese(&r.seen, l.rect) {
+                            show("- 日本語の所", &l);
+                        } else if r.support.as_deref().is_some_and(|s| pipeline::without_text(s, &l)) {
+                            show("- 字の無い所", &l);
+                        } else {
+                            kept.push(l);
+                        }
+                    }
+                    // 比べる: K2 を使わず、画素の隙間だけでつないだら
+                    let (_, alone) = pipeline::join_by_pixels(kept.clone(), &bgra, area);
+                    let (kept, a) = pipeline::join_on_k2_lines(kept, &r.seen);
+                    let (kept, p) = pipeline::join_by_pixels(kept, &bgra, area);
+                    let (kept, b) = ocr::join_row_continuations(kept);
+                    println!(
+                        "つないだ切れ端 {}（K2 の行 {a}、画素の隙間 {p}、小文字の続き {b}。画素の隙間だけなら {alone}）。段落:",
+                        a + p + b
+                    );
+                    for g in ocr::group(&kept) {
+                        println!("  ¶ {}", ocr::join(&g));
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
             }
             0
         }
@@ -291,6 +644,7 @@ fn uia_dump(part: &str) -> i32 {
             if std::env::var_os("KASANE_DEBUG").is_some() {
                 println!("  文書 {:?}", scan.documents);
                 println!("  OCR から外す所 {:?}", scan.covered);
+                println!("  入力欄 {:?}", scan.masked);
             }
             for b in &scan.blocks {
                 let r = b.bounds();
@@ -520,7 +874,13 @@ impl App {
             let (new, old) = (panel::load_options(), panel::options());
             if new != old {
                 panel::set_options(new.clone());
-                if new.scale != old.scale || new.fit != old.fit || new.style != old.style || new.shape != old.shape {
+                if new.scale != old.scale
+                    || new.match_original_size != old.match_original_size
+                    || new.tilted_text != old.tilted_text
+                    || new.fit != old.fit
+                    || new.style != old.style
+                    || new.shape != old.shape
+                {
                     self.readers.restyle_all();
                 }
                 if new.mode != old.mode {
@@ -531,6 +891,7 @@ impl App {
                     println!("録画・スクリーンショットに訳を{}", if new.capture { "写します" } else { "写しません" });
                 }
             }
+            crate::lag::apply_all_out(panel::options().all_out);
             // エンジンは、切り替えの途中でなければ切り替える
             if self.switching.is_none() {
                 self.settings_seen = mtime;

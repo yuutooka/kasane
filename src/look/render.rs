@@ -45,6 +45,12 @@ pub struct Source<'a> {
     pub analysis: Bx,
     /// 和文を置いてよい箱（ボタンなら面いっぱい。ふつうは inner と同じか、それより広い）
     pub layout: Bx,
+    /// 元の組版箱の高さ。移設・上下の消去余白を足す前の値を、字の大きさの推定に使う。
+    pub source_height: usize,
+    /// 原文の箱とは別に決めた空き領域へ置く。基線もこの箱の中に収める。
+    pub placed: bool,
+    /// 和文の全角高さを英字の見かけの高さへ寄せる。
+    pub match_original_size: bool,
     /// 元の行数
     pub lines: usize,
     /// UIA の書体（あれば優先）と文字色（COLORREF）
@@ -104,6 +110,13 @@ pub struct Painted {
 const RIGHT_COST: f32 = 0.4;
 /// 元の文字の箱より下へはみ出した 1 行ごと
 const DOWN_COST: f32 = 0.5;
+/// 和字は em のほぼ全高を使い、欧文の cap 高より大きく見える。原字サイズ優先では、この差を
+/// 実際の原字より少し小さめに補正して、狭い HUD・会話欄でも組版の余白を残す。
+const MATCH_ORIGINAL_SIZE: f32 = 0.72;
+
+fn japanese_em(em: f32, size: f32, match_original_size: bool) -> f32 {
+    em * size.clamp(0.6, 1.5) * if match_original_size { MATCH_ORIGINAL_SIZE } else { 1.0 }
+}
 
 /// 文字の箱 `inner` の右にある、地だけが続く所の右端（和文がはみ出してよい所。次の文字や線の
 /// `gap` 手前まで）。地の色は背景の推定（`bg`）と比べる。
@@ -183,13 +196,28 @@ impl Painter {
 
     /// 訳 `ja` で 1 ブロックを描く。縮めても・伸ばしても入らなければ None（吹き出しか英語のまま）。
     pub fn paint(&self, src: &Source, ja: &str) -> Result<Option<Painted>> {
+        if src.analysis.0 >= src.analysis.2
+            || src.analysis.1 >= src.analysis.3
+            || src.analysis.2 > src.w
+            || src.analysis.3 > src.h
+        {
+            return Ok(None);
+        }
         let full = Rgb::from_bgra(src.w, src.h, src.pixels);
         // 背景と書式は、文字の箱 + 余白（analysis）だけで推し量る。地はその範囲の縁の画素から当てはめるので
         // （erase.rs）、右・下へ伸ばしてよい所まで取り込んだ広い絵で推し量ると、縁が文字から遠くなって別の物の
         // 色を拾い、ばらつきが大きくなって文字の薄い縁がマスクから漏れる（字がうっすら残る）
         let (ax, ay) = (src.analysis.0, src.analysis.1);
         let img = crop(&full, src.analysis);
-        let inner_a = (src.inner.0 - ax, src.inner.1 - ay, src.inner.2 - ax, src.inner.3 - ay);
+        let inner_a = (
+            src.inner.0.saturating_sub(ax).min(img.w),
+            src.inner.1.saturating_sub(ay).min(img.h),
+            src.inner.2.saturating_sub(ax).min(img.w),
+            src.inner.3.saturating_sub(ay).min(img.h),
+        );
+        if inner_a.0 >= inner_a.2 || inner_a.1 >= inner_a.3 {
+            return Ok(None);
+        }
         // 消す: 行の箱に触れる文字の塊だけを消し、塊の縁では残差のしきい値を下げて、薄い縁と縁取りの外側まで消す
         // （docs/research-2026-10-23-ink-precision.md）。余白は行の高さの 1 割（2 px 以上）: 字は行の箱から
         // 上下に 2 px ほどはみ出すことがある（l・d の上端、i の点、縁取り）
@@ -255,7 +283,7 @@ impl Painter {
             layout.3 = free.min(layout.3);
         }
         // 高さは和文を置く箱で測る（OCR では消す箱を下に広げてあるので、それより低い）
-        let inner_h = (base_bottom - layout.1) as f32;
+        let inner_h = src.source_height as f32;
         // 大きさ: UIA の pt があればそれ、無ければ画素から（cap 高 / 0.71、誤差の中央値 7%）。画素からの推定は、行の
         // 高さの 0.5〜1.6 倍に収める（推し量る範囲に入ったアイコン・飾りを字と取り違えて、和文がとても大きくなった）
         let line_h = inner_h / src.lines.max(1) as f32;
@@ -285,8 +313,9 @@ impl Painter {
             // 太さは画素からだと当たらない（22 例中 8 例が外れ: 調査 A）。UIA で分からなければ普通の太さ
             weight: src.font.map(|f| f.weight).unwrap_or(400),
             italic: src.font.map(|f| f.italic).unwrap_or(st.italic),
-            // 和文の大きさだけ比率を掛ける（縦の位置は元の文字の大きさで合わせる）
-            em: em * src.size.clamp(0.6, 1.5),
+            // 和文の字面は同じ em の欧文 cap 高より大きく見える。見た目を元の英字に寄せる選択では
+            // その差だけを縮め、操作パネルの倍率はその上に掛ける。
+            em: japanese_em(em, src.size, src.match_original_size),
             align,
             pitch,
             ja_scale: 1.0,
@@ -299,11 +328,22 @@ impl Painter {
             Some(m) => (m / src.size.max(0.1)).clamp(0.4, 0.8),
             None => 1.0,
         };
+        // 短い札（元が 1 行、和文 8 字まで）は、1 行が 3 字に満たないように縦に積まない（flashback の「Skip >/」が
+        // 「ス/キッ/プ」と 3 行に積まれた）。縮めてよい設定なら、代わりに 0.5 倍まで縮めて 1 行に収めてよい
+        let chars = ja.chars().filter(|c| !c.is_whitespace()).count();
+        let short = src.lines == 1 && chars <= 8;
+        let min_scale = if short && src.shrink.is_some() { min_scale.min(0.5) } else { min_scale };
         // 縮める・行数・右へ伸ばす・下へ伸ばすを 1 回で探す: 幅と高さの組ごとに typeset::fit（倍率と行数は
         // その中で探す）を呼び、伸ばした分の費用を足して、いちばん安いものを採る
         let base_w = ((base_right - layout.0) as f32).max(em);
         let full_w = ((layout.2 - layout.0) as f32).max(base_w);
-        let box_h = if src.lines > 1 { inner_h + 0.3 * em } else { inner_h + 0.6 * em };
+        let box_h = if src.placed {
+            (layout.3 - layout.1) as f32
+        } else if src.lines > 1 {
+            inner_h + 0.3 * em
+        } else {
+            inner_h + 0.6 * em
+        };
         let down_h = (layout.3 - layout.1) as f32;
         let widths: Vec<f32> = if full_w > base_w + 0.5 * em {
             (0..=5).map(|j| base_w + (full_w - base_w) * j as f32 / 5.0).collect()
@@ -317,12 +357,12 @@ impl Painter {
         // 1 行の文は右へ伸ばすのが自然（表の欄の短い語・ターミナルの行。前から縮めずに伸ばしていた）
         let right_cost = if src.grow_right { 0.4 * RIGHT_COST } else { RIGHT_COST };
         let line_pitch = pitch.unwrap_or(1.4 * em);
+        let fit_text = if src.placed { typeset::fit_bounded } else { typeset::fit };
         let mut best: Option<(f32, typeset::Fit, f32, bool)> = None;
         for &(mh, down) in &heights {
             for &wd in &widths {
-                let f =
-                    typeset::fit(&self.dw, ja, if down { &style_down } else { &style }, wd, mh, src.lines, min_scale)?;
-                if f.overflow {
+                let f = fit_text(&self.dw, ja, if down { &style_down } else { &style }, wd, mh, src.lines, min_scale)?;
+                if f.overflow || (short && f.lines > 1 && chars < 3 * f.lines) {
                     continue;
                 }
                 let extra_w = (f.width - base_w).max(0.0) / em;
@@ -337,8 +377,7 @@ impl Painter {
             // どの手でも入らない:「その場に描く」なら、いちばん広い所に、いちばん小さく詰めて描く（はみ出してよい）
             None if src.force => {
                 let &(mh, down) = heights.last().unwrap_or(&(box_h, false));
-                let f =
-                    typeset::fit(&self.dw, ja, if down { &style_down } else { &style }, full_w, mh, src.lines, 0.4)?;
+                let f = fit_text(&self.dw, ja, if down { &style_down } else { &style }, full_w, mh, src.lines, 0.4)?;
                 Some((0.0, f, full_w, down))
             }
             b => b,
@@ -351,6 +390,9 @@ impl Painter {
             }
             return Ok(None);
         };
+        if src.placed && (fit.overflow || fit.width > full_w + 0.5 || fit.height > box_h + 0.5) {
+            return Ok(None);
+        }
         if std::env::var_os("KASANE_DEBUG").is_some() {
             eprintln!(
                 "    （割り付け: {:.2} 倍 {} 行、右へ {:.1} em、高さ {:.0}/{:.0}）",
@@ -365,8 +407,16 @@ impl Painter {
         let line_h = inner_h / src.lines.max(1) as f32;
         let orig_base = st.lines.first().map(|l| (l.base + ay) as f32).unwrap_or(src.inner.1 as f32 + 0.8 * line_h);
         let em_ja = style.em * fit.scale;
-        let mut base = orig_base - 0.35 * em + 0.38 * em_ja;
-        if fit.lines < src.lines && !src.paragraph {
+        let mut base = if src.placed {
+            // 空き領域へ置くときは、原文の基線ではなく候補の中へ収める。候補は描画前に選び、
+            // ここで初めて同じ取り込み・ground・recipe の座標系に載せる。
+            src.layout.1 as f32
+                + (((src.layout.3 - src.layout.1) as f32 - fit.height).max(0.0) / 2.0)
+                + fit.first_baseline
+        } else {
+            orig_base - 0.35 * em + 0.38 * em_ja
+        };
+        if !src.placed && fit.lines < src.lines && !src.paragraph {
             base += (src.lines - fit.lines) as f32 * pitch.unwrap_or(1.4 * em) / 2.0;
         }
         // 右揃え・中央揃えは元の箱で合わせる（横に伸ばした分は右にしか取り込んでいないので、左へははみ出さない）
@@ -390,7 +440,7 @@ impl Painter {
         // 超えた。和文の行の箱は元の行の矩形より少し背が高いので、元の箱の下端とは比べない
         let grew_right = fit.width > base_w + 1.0;
         let grew_down = chose_down && fit.height > box_h + 1.0;
-        let spilled = (src.spill_right > 0 || src.spill > 0) && (grew_right || grew_down);
+        let spilled = src.placed || (src.spill_right > 0 || src.spill > 0) && (grew_right || grew_down);
         let solid = spilled.then_some((x0, y0, x1, y1));
         // 元の字の画素: 消したマスクのうち、地から字の色の方へ 6 割以上寄っていて、地と 40 を超えて違う所。
         // 字の縁（地と混ざった画素）は、地が変わると一緒に変わるので入れない
@@ -431,13 +481,25 @@ impl Painter {
         });
         let mut painted = self.draw(src.w as u32, src.h as u32, &b)?;
         painted.ground = ground::compose(&erased, &shape);
-        painted.recipe = Some(Recipe { w: src.w, h: src.h, shape, mask, inner: src.inner, analysis: src.analysis, em });
+        painted.recipe = Some(Recipe {
+            oriented: None,
+            w: src.w,
+            h: src.h,
+            shape,
+            mask,
+            inner: src.inner,
+            analysis: src.analysis,
+            em,
+        });
         painted.spilled = spilled;
         painted.ink = ink;
         painted.fit = format!(
-            "s={:.2} k={} right={:.1}em down={}",
+            "s={:.2} k={} source_em={em:.2} em={em_ja:.2} source_h={} uia_font={} placed={} right={:.1}em down={}",
             fit.scale,
             fit.lines,
+            src.source_height,
+            src.font.is_some_and(|f| f.size_pt > 0.0),
+            src.placed,
             (fit.width - base_w).max(0.0) / em,
             grew_down
         );
@@ -515,6 +577,69 @@ impl Painter {
         self.render(w, h, |dc| block::paint(dc, b))
     }
 
+    /// Native glyph rasterization in a line's local frame. Ground is deliberately separate:
+    /// callers must supply a screen-space erase mask before using this in the live overlay.
+    pub fn text_on_plane(
+        &self,
+        text: &str,
+        style: &Style,
+        room: [f32; 2],
+        plane: crate::geom::TextPlane,
+        foreground: D2D1_COLOR_F,
+        outline: Option<(D2D1_COLOR_F, f32)>,
+    ) -> Result<Option<(Painted, crate::geom::Rect)>> {
+        if !room.iter().all(|v| v.is_finite() && *v > 0.0 && *v <= 8192.0)
+            || !style.em.is_finite()
+            || !(1.0..=1024.0).contains(&style.em)
+            || outline.is_some_and(|(_, r)| !r.is_finite() || !(0.0..=32.0).contains(&r))
+        {
+            return Ok(None);
+        }
+        let fit = typeset::fit_bounded(&self.dw, text, style, room[0], room[1], 1, 1.0)?;
+        if fit.overflow || fit.width > room[0] + 0.5 || fit.height > room[1] + 0.5 {
+            return Ok(None);
+        }
+        let overhang = unsafe { fit.layout.GetOverhangMetrics()? };
+        let pad = outline.map_or(0.0, |(_, r)| r) + 2.0;
+        let x0 = -overhang.left.max(0.0) - pad;
+        let y0 = -fit.first_baseline - overhang.top.max(0.0) - pad;
+        let x1 = room[0] + overhang.right.max(0.0) + pad;
+        let y1 = room[1] - fit.first_baseline + overhang.bottom.max(0.0) + pad;
+        let quad = crate::geom::Quad([[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| plane.to_image(p)));
+        let region = quad.bounds();
+        if region.w <= 0 || region.h <= 0 || region.w as i64 * region.h as i64 > 4_194_304 {
+            return Ok(None);
+        }
+        let transform = Matrix3x2 {
+            M11: plane.along[0],
+            M12: plane.along[1],
+            M21: plane.down[0],
+            M22: plane.down[1],
+            M31: plane.origin[0] - region.x as f32,
+            M32: plane.origin[1] - region.y as f32,
+        };
+        let b = Block {
+            w: region.w as usize,
+            h: region.h as usize,
+            layout: &fit.layout,
+            origin: Vector2 { X: 0.0, Y: -fit.first_baseline },
+            fg: foreground,
+            text: &fit.text,
+            latin_cleartype: false,
+            ja_cleartype: false,
+            outline,
+            runs: &[],
+        };
+        let mut painted = self.render(region.w as u32, region.h as u32, |dc| unsafe {
+            dc.SetTransform(&transform);
+            let result = block::paint(dc, &b);
+            dc.SetTransform(&Matrix3x2::identity());
+            result
+        })?;
+        painted.fit = format!("plane em={:.2} k={} s={:.2}", style.em, fit.lines, fit.scale);
+        Ok(Some((painted, region)))
+    }
+
     /// 透明なビットマップに `paint` で描かせて、画素（premultiplied BGRA）を読み戻す。
     fn render(&self, w: u32, h: u32, paint: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<Painted> {
         unsafe {
@@ -550,8 +675,10 @@ impl Painter {
             self.ctx.SetTransform(&Matrix3x2::identity());
             self.ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let painted = paint(&self.ctx);
-            self.ctx.EndDraw(None, None)?;
+            let ended = self.ctx.EndDraw(None, None);
+            self.ctx.SetTransform(&Matrix3x2::identity());
             self.ctx.SetTarget(None::<&ID2D1Image>);
+            ended?;
             painted?;
             readable.CopyFromBitmap(None, &target, None)?;
             let map = readable.Map(D2D1_MAP_OPTIONS_READ)?;
@@ -700,6 +827,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_tilt_keeps_local_metrics_at_each_size() {
+        let painter = Painter::new().unwrap();
+        let output = std::env::var_os("KASANE_TILT_OUTPUT").map(std::path::PathBuf::from);
+        if let Some(dir) = &output {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut metrics = Vec::new();
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let st = Style {
+                latin: "Segoe UI".into(),
+                ja: typeset::map_family("Segoe UI", false).into(),
+                weight: 400,
+                italic: false,
+                em: 20.0 * scale,
+                align: Align::Left,
+                pitch: None,
+                ja_scale: 1.0,
+                fill: false,
+            };
+            let mut reference = None;
+            for angle in [0.0f32, -30.0, -15.0, -5.0, 5.0, 15.0, 30.0] {
+                let t = angle.to_radians();
+                let plane = crate::geom::TextPlane::from_baseline([
+                    [0.25, 0.75],
+                    [0.25 + t.cos() * 400.0, 0.75 + t.sin() * 400.0],
+                ])
+                .unwrap();
+                let (p, r) = painter
+                    .text_on_plane(
+                        "設定を保存します。ABC",
+                        &st,
+                        [400.0 * scale, 50.0 * scale],
+                        plane,
+                        rgba(1.0, 1.0, 1.0, 1.0),
+                        Some((rgba(0.0, 0.0, 0.0, 1.0), scale)),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let mut coverage = 0u64;
+                let mut low = f32::INFINITY;
+                let mut high = f32::NEG_INFINITY;
+                for y in 0..p.h as usize {
+                    for x in 0..p.w as usize {
+                        let alpha = p.pixels[(y * p.w as usize + x) * 4 + 3];
+                        coverage += alpha as u64;
+                        if alpha < 32 {
+                            continue;
+                        }
+                        assert!(x > 0 && y > 0 && x + 1 < p.w as usize && y + 1 < p.h as usize, "clipped glyph");
+                        let local = plane.to_local([r.x as f32 + x as f32 + 0.5, r.y as f32 + y as f32 + 0.5]);
+                        low = low.min(local[1]);
+                        high = high.max(local[1]);
+                    }
+                }
+                assert!(coverage > 0 && high > low);
+                if let Some((ref_fit, ref_coverage, ref_height)) = &reference {
+                    assert_eq!(&p.fit, ref_fit, "rotation must not refit the text");
+                    assert!(
+                        (coverage as f64 / *ref_coverage as f64 - 1.0).abs() < 0.12,
+                        "lost glyph coverage at {angle}"
+                    );
+                    assert!((high - low - ref_height).abs() < 2.5, "changed glyph height at {angle}");
+                } else {
+                    reference = Some((p.fit.clone(), coverage, high - low));
+                }
+                let file = format!("scale-{scale:.2}-angle-{angle:+.0}.png");
+                if let Some(dir) = &output {
+                    // Composite onto a known dark background for inspection; preserve native glyph pixels.
+                    let rgb: Vec<u8> = p
+                        .pixels
+                        .chunks_exact(4)
+                        .flat_map(|q| [2, 1, 0].map(|k| (q[k] as u16 + 48 * (255 - q[3] as u16) / 255).min(255) as u8))
+                        .collect();
+                    let mut enc = png::Encoder::new(std::fs::File::create(dir.join(&file)).unwrap(), p.w, p.h);
+                    enc.set_color(png::ColorType::Rgb);
+                    enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+                }
+                metrics.push(serde_json::json!({"file": file, "scale": scale, "angle": angle,
+                    "fit": p.fit, "local_ink_height": high-low, "alpha_sum": coverage}));
+            }
+        }
+        if let Some(dir) = &output {
+            std::fs::write(dir.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
     fn ink_box_finds_the_label_inside_a_button() {
         // 40x20 の灰色のボタンの中に、10..30 x 7..13 の黒い文字
         let (w, h) = (40, 20);
@@ -725,6 +939,74 @@ mod tests {
     const MID: &str = "設定を保存します";
     /// 24 字: 0.7 倍に縮めても、元の箱には入らない
     const LONG: &str = "変更した内容をすべて保存してからこの画面を閉じます";
+
+    #[test]
+    fn matching_original_size_leaves_headroom_for_compact_ui() {
+        assert_eq!(japanese_em(30.0, 1.0, false), 30.0);
+        assert!((japanese_em(30.0, 1.0, true) - 21.6).abs() < 0.01);
+        assert!(japanese_em(30.0, 1.0, true) < japanese_em(30.0, 1.0, false));
+    }
+
+    #[test]
+    fn relocating_ocr_text_does_not_enlarge_its_font_from_the_erasure_margin() {
+        let (w, h) = (420usize, 200usize);
+        let mut px = vec![255u8; w * h * 4];
+        // 消す箱には上下の余白や背景模様が含まれ、画素からの推定が原字より大きくなることがある。
+        // その場合の大きさの上限も、配置を変える前後で同じでなければならない。
+        for y in 10..45 {
+            for x in 10..110 {
+                if x % 3 == 0 {
+                    px[(y * w + x) * 4..(y * w + x) * 4 + 3].fill(0);
+                }
+            }
+        }
+        let mut src = Source {
+            pixels: &px,
+            w,
+            h,
+            inner: (10, 10, 110, 50),
+            boxes: &[],
+            analysis: (0, 0, 120, 60),
+            layout: (10, 10, 210, 30),
+            source_height: 20,
+            placed: false,
+            match_original_size: false,
+            lines: 1,
+            font: None,
+            fg: None,
+            align: Align::Left,
+            scale: 1.0,
+            web: false,
+            paragraph: false,
+            ocr: true,
+            grow_right: false,
+            size: 1.0,
+            shrink: None,
+            spill: 0,
+            spill_right: 0,
+            keep_out: &[],
+            shape: Shape::Soft,
+            seed: 1,
+            force: false,
+        };
+        let painter = Painter::new().unwrap();
+        let before = painter.paint(&src, "設定").unwrap().unwrap();
+        src.placed = true;
+        src.layout = (180, 90, 380, 160);
+        let after = painter.paint(&src, "設定").unwrap().unwrap();
+        let ink_size = |p: &Painted| {
+            let mut r = (w, h, 0usize, 0usize);
+            for (k, px) in p.pixels.chunks_exact(4).enumerate() {
+                if px[3] > 128 {
+                    let (x, y) = (k % w, k / w);
+                    r = (r.0.min(x), r.1.min(y), r.2.max(x + 1), r.3.max(y + 1));
+                }
+            }
+            (r.2 - r.0, r.3 - r.1)
+        };
+        assert!(before.fit.contains("s=1.00") && after.fit.contains("s=1.00"));
+        assert_eq!(ink_size(&before), ink_size(&after), "同じ原字を別の空き領域へ移しても和文の大きさは変えない");
+    }
 
     /// 白地に、黒い縦線の「文字」が 1 行。`wall` があれば、その x に黒い線（右隣の別の物）。
     fn canvas(wall: Option<usize>) -> Vec<u8> {
@@ -766,6 +1048,9 @@ mod tests {
             boxes: &[],
             analysis,
             layout: (INNER.0, INNER.1, INNER.2 + right, INNER.3 + down),
+            source_height: INNER.3 - INNER.1,
+            placed: false,
+            match_original_size: false,
             lines: 1,
             font: Some(&font),
             fg: None,
@@ -793,6 +1078,48 @@ mod tests {
         let px = canvas(None);
         assert!(paint(&px, MID, Some(0.7), 0, 0).is_some_and(|p| !p.spilled));
         assert!(paint(&px, MID, None, 0, 0).is_none()); // 縮めないなら、伸ばせる所が無いと入らない
+    }
+
+    #[test]
+    fn short_labels_are_shrunk_rather_than_stacked() {
+        // 幅 40 px の札に「スキップ」（16 px の字で 64 px）。下には 40 px 空いている。前は「スキ/ップ」と縦に積んだ
+        let px = canvas(None);
+        let font = Font { family: "Segoe UI".into(), size_pt: 12.0, weight: 400, italic: false };
+        let inner = (10, 10, 50, 30);
+        let src = Source {
+            pixels: &px,
+            w: W,
+            h: H,
+            inner,
+            boxes: &[],
+            analysis: (0, 0, 60, 40),
+            layout: (inner.0, inner.1, inner.2, inner.3 + 40),
+            source_height: inner.3 - inner.1,
+            placed: false,
+            match_original_size: false,
+            lines: 1,
+            font: Some(&font),
+            fg: None,
+            align: Align::Left,
+            scale: 1.0,
+            web: false,
+            paragraph: false,
+            ocr: false,
+            grow_right: false,
+            size: 1.0,
+            shrink: Some(0.7),
+            spill: 40,
+            spill_right: 0,
+            keep_out: &[],
+            shape: Shape::Rect,
+            seed: 1,
+            force: false,
+        };
+        let p = Painter::new().unwrap().paint(&src, "スキップ").unwrap().expect("描ける");
+        assert!(p.fit.contains("k=1"), "{}", p.fit);
+        // 長い文は、前と同じく下へ行を増やしてよい
+        let p = Painter::new().unwrap().paint(&src, "変更した内容を保存します").unwrap();
+        assert!(p.is_none_or(|p| !p.fit.contains("k=1")));
     }
 
     #[test]
@@ -882,6 +1209,9 @@ mod tests {
                 boxes: &boxes,
                 analysis: (8, 18, 442, 102),
                 layout: (20, 30, 500, 90),
+                source_height: 60,
+                placed: false,
+                match_original_size: false,
                 lines: 2,
                 font: None,
                 fg: None,

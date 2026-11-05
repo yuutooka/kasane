@@ -105,6 +105,47 @@ pub fn looks_like_code(text: &str) -> bool {
     symbols * 100 >= total * 15 || (words <= 2 && total >= 16 && t.contains(['/', '\\', '_', '.', '=']))
 }
 
+/// Windows の OCR が 1 行を 2 つに分けた所をつなぐ（引用符・省略記号のあとの広めの空白で分けることがある:
+/// 「I can't...」と「remember a thing.」）。同じ行の高さで、右の切れ端が小文字で始まるか、左が「,」「...」で
+/// 終わり、隙間が行の高さの 2 倍以内のとき。右が大文字で始まる切れ端（同じ行に並んだ札・メニュー）はつながない。
+/// 戻り値はつないだ行と、つないだ数。
+pub fn join_row_continuations(lines: Vec<Line>) -> (Vec<Line>, usize) {
+    let mut sorted = lines;
+    sorted.sort_by_key(|l| (l.rect.y + l.rect.h / 2, l.rect.x));
+    let mut out: Vec<Line> = Vec::new();
+    let mut joined = 0;
+    for l in sorted {
+        let next = out.iter_mut().rev().take(8).find(|a| {
+            let overlap = (a.rect.y + a.rect.h).min(l.rect.y + l.rect.h) - a.rect.y.max(l.rect.y);
+            let h = a.rect.h.min(l.rect.h).max(1);
+            let gap = l.rect.x - (a.rect.x + a.rect.w);
+            let first = l.text.trim_start_matches(['"', '\'', '\u{201c}', '\u{2018}', '(']).chars().next();
+            let prev = a.text.trim_end();
+            let cont = first.is_some_and(char::is_lowercase)
+                || prev.ends_with(',')
+                || prev.ends_with("...")
+                || prev.ends_with('\u{2026}');
+            overlap * 10 >= h * 6 && gap >= 0 && gap <= 2 * a.rect.h.max(l.rect.h) && cont
+        });
+        match next {
+            Some(a) => {
+                a.text = format!("{} {}", a.text.trim_end(), l.text.trim_start());
+                a.rect = union(a.rect, l.rect);
+                joined += 1;
+            }
+            None => out.push(l),
+        }
+    }
+    (out, joined)
+}
+
+/// 2 つの矩形を囲む矩形。
+pub fn union(a: Rect, b: Rect) -> Rect {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
 /// 同じ段落の行をまとめる（調査 B の ocrgroup.py と同じ規則に、揃え方を足した）:
 /// 同じ列（左端・中心・右端のどれかの差が 0.6 行高以内）、次の行が 1.45 行高以内に始まる、前の行が文で終わって
 /// いない（終わっていても、次が小文字で始まるか、前がハイフン・カンマで終わるなら続き）。
@@ -296,6 +337,22 @@ mod tests {
         );
         assert!(texts.contains(&"Whispering Woods".to_string()));
         assert!(texts.contains(&"Toby".to_string()), "a name line stays apart from the message: {texts:?}");
+    }
+
+    #[test]
+    fn a_line_ocr_split_after_an_ellipsis_is_joined_again() {
+        let at = |text: &str, x: i32, w: i32| Line { text: text.into(), rect: Rect { x, y: 100, w, h: 20 } };
+        // 「I can't...」と「remember a thing.」: 右が小文字で始まる
+        let (lines, n) = join_row_continuations(vec![at("remember a thing.", 160, 150), at("I can't...", 40, 100)]);
+        assert_eq!(n, 1);
+        assert_eq!(lines[0].text, "I can't... remember a thing.");
+        assert_eq!(lines[0].rect, Rect { x: 40, y: 100, w: 270, h: 20 });
+        // 同じ行に並んだ札（大文字で始まる）・離れすぎた切れ端はつながない
+        assert_eq!(join_row_continuations(vec![at("File", 0, 30), at("Edit", 50, 30)]).1, 0);
+        assert_eq!(join_row_continuations(vec![at("Money,", 0, 50), at("and more", 200, 60)]).1, 0);
+        // 別の行（高さが重ならない）はつながない
+        let below = Line { text: "and so on".into(), rect: Rect { x: 150, y: 130, w: 80, h: 20 } };
+        assert_eq!(join_row_continuations(vec![at("Wait,", 40, 100), below]).1, 0);
     }
 
     #[test]

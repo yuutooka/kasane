@@ -38,34 +38,7 @@ impl Source {
     }
 }
 
-/// 4 点の外形（窓の座標）。読む向きの順: 左上・右上・右下・左下。回転・遠近を持てる。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Quad(pub [[f32; 2]; 4]);
-
-impl Quad {
-    /// 軸に沿った四角から（4 点の特別な場合）。
-    pub fn from_rect(r: Rect) -> Self {
-        let (x0, y0, x1, y1) = (r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32);
-        Quad([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
-    }
-
-    /// 読む向きの角度（度。左上 → 右上の辺の向き。右向きが 0、時計回りが正）。
-    #[allow(dead_code)]
-    pub fn angle(&self) -> f32 {
-        let [a, b, _, _] = self.0;
-        (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()
-    }
-
-    /// 全体を囲む軸に沿った四角。
-    #[allow(dead_code)]
-    pub fn bounds(&self) -> Rect {
-        let xs = self.0.map(|p| p[0]);
-        let ys = self.0.map(|p| p[1]);
-        let (x0, x1) = (xs.iter().copied().fold(f32::MAX, f32::min), xs.iter().copied().fold(f32::MIN, f32::max));
-        let (y0, y1) = (ys.iter().copied().fold(f32::MAX, f32::min), ys.iter().copied().fold(f32::MIN, f32::max));
-        Rect { x: x0.floor() as i32, y: y0.floor() as i32, w: (x1 - x0).ceil() as i32, h: (y1 - y0).ceil() as i32 }
-    }
-}
+pub use crate::geom::Quad;
 
 /// 文字の画素（`Quad` の外接矩形の中、0..255 の確からしさ）。
 #[allow(dead_code)] // 検出器（M8）が出す
@@ -170,7 +143,20 @@ impl Observation {
     /// 拡大率（UIA の pt を px にする）。
     pub fn from_block(b: &UiaBlock, at: FrameId, frame: Rect, scale: f32) -> Self {
         let rel = |r: Rect| Rect { x: r.x - frame.x, y: r.y - frame.y, ..r };
-        let lines: Vec<Quad> = b.lines.iter().map(|&r| Quad::from_rect(rel(r))).collect();
+        let lines: Vec<Quad> = b
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                b.hints
+                    .get(i)
+                    .and_then(|h| *h)
+                    .and_then(|h| h.geometry)
+                    .filter(|g| g.plane().is_some())
+                    .map(|g| g.quad.translated(-(frame.x as f32), -(frame.y as f32)))
+                    .unwrap_or_else(|| Quad::from_rect(rel(r)))
+            })
+            .collect();
         let bounds = b.bounds();
         let cont = match b.clip {
             Some(c) => {
@@ -189,7 +175,7 @@ impl Observation {
         Observation {
             at,
             source: if b.ocr { Source::Ocr } else { Source::Uia },
-            quad: Quad::from_rect(rel(bounds)),
+            quad: if lines.len() == 1 { lines[0] } else { Quad::from_rect(rel(bounds)) },
             lines,
             mask: None,
             text: Some(b.text.clone()),
@@ -242,6 +228,7 @@ mod tests {
             bg: None,
             ocr,
             clip,
+            hints: Vec::new(),
         }
     }
 

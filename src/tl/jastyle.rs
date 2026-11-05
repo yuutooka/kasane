@@ -179,6 +179,7 @@ pub fn normalize(ja: &str, src: &str, role: &str, house: House) -> String {
         t.push_str("...");
     }
     t = add_long_vowels(&t).replace("してもよろしいですか", "しますか");
+    t = keep_signs(&t, src_t);
     match house {
         House::Ms => {
             t = t.replace('？', "?").replace('！', "!");
@@ -210,6 +211,41 @@ pub fn normalize(ja: &str, src: &str, role: &str, house: House) -> String {
                 .collect()
         }
     }
+}
+
+/// 原文の符号つきの数（ゲームの「Money-20」「HP +5」）の符号が訳で落ちていたら戻す（訳すと「お金 20」になり、
+/// 減ったのか増えたのか分からなくなる）。符号の前が数字の物（範囲 10-20・日付 2026-10-30）は符号ではないので見ない。
+fn keep_signs(t: &str, src: &str) -> String {
+    let cs: Vec<char> = src.chars().collect();
+    let mut out = t.to_string();
+    for i in 0..cs.len() {
+        let sign = cs[i];
+        if !matches!(sign, '-' | '+' | '\u{2212}') || i > 0 && cs[i - 1].is_ascii_digit() {
+            continue;
+        }
+        let digits: String = cs[i + 1..].iter().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() || cs.get(i + 1 + digits.len()).is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        // 訳の中の同じ数（前後が数字でない所）。前に符号があれば済み
+        let ts: Vec<char> = out.chars().collect();
+        let n = digits.chars().count();
+        let at = (0..ts.len().saturating_sub(n - 1)).find(|&j| {
+            ts[j..j + n].iter().copied().eq(digits.chars())
+                && !(j > 0 && ts[j - 1].is_ascii_digit())
+                && !ts.get(j + n).is_some_and(|c| c.is_ascii_digit())
+        });
+        let Some(j) = at else { continue };
+        let before = if j > 0 { Some(ts[j - 1]) } else { None };
+        if matches!(before, Some('-' | '+' | '\u{2212}' | '\u{ff0d}' | '\u{ff0b}')) {
+            continue;
+        }
+        let mut fixed: String = ts[..j].iter().collect();
+        fixed.push(sign);
+        fixed.extend(&ts[j..]);
+        out = fixed;
+    }
+    out
 }
 
 /// Tokens in the source that must appear verbatim in the translation (placeholders, code, keys, files, numbers with units).
@@ -274,6 +310,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signs_dropped_from_numbers_are_put_back() {
+        assert_eq!(keep_signs("お金20 力を得る", "Money-20 Gain Strength"), "お金-20 力を得る");
+        assert_eq!(keep_signs("体力5", "HP+5"), "体力+5");
+        // 符号が残っている・範囲や日付・数が訳に無いときはそのまま
+        assert_eq!(keep_signs("お金-20", "Money-20"), "お金-20");
+        assert_eq!(keep_signs("お金 －20", "Money -20"), "お金 －20");
+        assert_eq!(keep_signs("10〜20 件", "10-20 items"), "10〜20 件");
+        assert_eq!(keep_signs("2026年10月30日", "2026-10-30"), "2026年10月30日");
+        assert_eq!(keep_signs("お金が減った", "Money-20"), "お金が減った");
+        // 同じ数字が別の数の一部（120）なら、そこには付けない
+        assert_eq!(keep_signs("120 のうち 20", "120 of -20"), "120 のうち -20");
+    }
+
+    #[test]
+    fn normalizing_twice_changes_nothing() {
+        // 翻訳メモリの訳（覚えたときに整えた物）に、いまの規則をもう一度かける
+        let cases = [
+            ("「保存しないでください」", "Don't Save", "button"),
+            ("変更を保存しますか？", "Save changes?", "text"),
+            ("サーバ を 再起動する...", "Restart server...", "menuitem"),
+            ("設定：オン", "Setting: On", "text"),
+            ("１２３ファイルを\n削除しました。", "Deleted 123 files.", "text"),
+            ("ダウンロードしてもよろしいですか！", "Download?", "text"),
+            ("お金20 力を得る", "Money-20 Gain Strength", "text"),
+        ];
+        for house in [House::Ms, House::Jtf] {
+            for (ja, src, role) in cases {
+                let once = normalize(ja, src, role, house);
+                assert_eq!(normalize(&once, src, role, house), once, "{ja}");
+            }
+        }
+    }
+
+    #[test]
     fn labels_and_marks() {
         assert_eq!(normalize("「名前を付けて保存...」", "Save As...", "menuitem", House::Ms), "名前を付けて保存...");
         assert_eq!(
@@ -293,10 +363,16 @@ mod tests {
         assert_eq!(normalize("Wi-Fiに接続", "", "button", House::Ms), "Wi-Fi に接続");
         assert_eq!(normalize("保存しないでください", "Don't Save", "button", House::Ms), "保存しない");
         assert_eq!(normalize("再起動してください", "Restart", "menuitem", House::Ms), "再起動する");
-        assert_eq!(normalize("保存しないでください。", "Please don't save.", "button", House::Ms), "保存しないでください。");
+        assert_eq!(
+            normalize("保存しないでください。", "Please don't save.", "button", House::Ms),
+            "保存しないでください。"
+        );
         assert_eq!(normalize("ＵＳＢメモリ", "", "text", House::Ms), "USB メモリ");
         // 訳の中の改行はなくす（英字どうしの間は空白）
-        assert_eq!(normalize("嵐が甲板を襲い、\n船は沈み始めた。", "", "text", House::Ms), "嵐が甲板を襲い、船は沈み始めた。");
+        assert_eq!(
+            normalize("嵐が甲板を襲い、\n船は沈み始めた。", "", "text", House::Ms),
+            "嵐が甲板を襲い、船は沈み始めた。"
+        );
         assert_eq!(join_lines("Wi-Fi\r\nの設定"), "Wi-Fiの設定");
         assert_eq!(join_lines("Save\nAll"), "Save All");
         assert_eq!(

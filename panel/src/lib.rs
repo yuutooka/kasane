@@ -11,14 +11,14 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use godot::classes::control::LayoutPreset;
-use godot::classes::text_server::AutowrapMode;
+use godot::classes::image::Format;
 use godot::classes::scroll_container::ScrollMode;
+use godot::classes::text_server::AutowrapMode;
 use godot::classes::{
     Button, ButtonGroup, CheckBox, Control, DisplayServer, HBoxContainer, HSeparator, HSlider, IControl, Image,
     ImageTexture, Label, MarginContainer, PanelContainer, ScrollContainer, StyleBoxFlat, SystemFont, Theme,
     VBoxContainer,
 };
-use godot::classes::image::Format;
 use godot::global::{HorizontalAlignment, VerticalAlignment};
 use godot::prelude::*;
 use serde_json::{json, Value};
@@ -29,13 +29,18 @@ struct KasanePanelExtension;
 unsafe impl ExtensionLibrary for KasanePanelExtension {}
 
 /// 選べる翻訳エンジン: (本体での名前, 見出し, 説明)
-const ENGINES: [(&str, &str, &str); 6] = [
+const ENGINES: [(&str, &str, &str); 7] = [
     ("deepl", "おまかせ（DeepL）", "速くて質も高い（1 画面 約 1 秒）。画面の文をネットに送ります。"),
     ("claude", "Claude Haiku", "質がいちばん高い。Claude の利用枠を使います（最初の訳まで約 1 秒）。"),
     (
         "sarashina",
         "Sarashina（無料ベータ）",
         "速くて自然（1 画面 0.5〜1.5 秒）。画面の文をネットに送り、無料版では送った文が学習に使われます。個人の情報が映る画面では使わないでください。",
+    ),
+    (
+        "azure",
+        "Azure Translator（無料 F0）",
+        "とても速い（1 画面 0.2〜0.5 秒）。文章は自然ですが、短いボタンや項目は取り違えやすい。画面の文をネットに送ります（保存はされません）。月 200 万字まで。",
     ),
     ("local", "ローカル・速い（NPU＋GPU）", "ネットに送りません。札は NPU、文章は GPU で同時に訳します（札 0.2 秒、段落 0.6 秒）。"),
     ("local-npu", "ローカル・NPU", "ネットに送らず、GPU も使いません（ゲーム中向け）。札 0.2 秒、段落 1.5〜3 秒。"),
@@ -59,7 +64,8 @@ const FIT_FLAGS: [(&str, &str, &str); 3] = [
 ];
 
 /// どの手でも入らないとき（settings.json の fallback）: (値, 見出し)
-const FALLBACKS: [(&str, &str); 3] = [
+const FALLBACKS: [(&str, &str); 4] = [
+    ("normal", "通常（収まるように調整）"),
     ("note", "吹き出しで出す（英語に印を付け、マウスを乗せると和訳）"),
     ("english", "英語のまま"),
     ("here", "その場に描く（もっと縮め、はみ出してでも描く）"),
@@ -133,6 +139,9 @@ struct KasanePanel {
     capture: Option<Gd<CheckBox>>,
     prefetch: Option<Gd<CheckBox>>,
     fade_out: Option<Gd<CheckBox>>,
+    k2: Option<Gd<CheckBox>>,
+    tilted_text: Option<Gd<CheckBox>>,
+    match_original_size: Option<Gd<CheckBox>>,
     slider: Option<Gd<HSlider>>,
     size_label: Option<Gd<Label>>,
     sample_ja: Option<Gd<Label>>,
@@ -170,6 +179,9 @@ impl IControl for KasanePanel {
             capture: None,
             prefetch: None,
             fade_out: None,
+            k2: None,
+            tilted_text: None,
+            match_original_size: None,
             slider: None,
             size_label: None,
             sample_ja: None,
@@ -229,7 +241,8 @@ impl KasanePanel {
         window.set_title("kasane");
 
         let mut font = SystemFont::new_gd();
-        let names: PackedStringArray = ["Yu Gothic UI", "Meiryo UI", "Segoe UI"].iter().map(|s| GString::from(*s)).collect();
+        let names: PackedStringArray =
+            ["Yu Gothic UI", "Meiryo UI", "Segoe UI"].iter().map(|s| GString::from(*s)).collect();
         font.set_font_names(&names);
         let mut theme = Theme::new_gd();
         theme.set_default_font(&font);
@@ -364,23 +377,26 @@ impl KasanePanel {
         self.add_choice(&mut col, &ring, 2);
         let mut pending = CheckBox::new_alloc();
         pending.set_text("翻訳を待っている文の下に線を出す");
-        pending.signals().toggled().connect_other(&*self, |_this: &mut Self, on: bool| {
-            update_settings(|s| s["pending"] = json!(on))
-        });
+        pending
+            .signals()
+            .toggled()
+            .connect_other(&*self, |_this: &mut Self, on: bool| update_settings(|s| s["pending"] = json!(on)));
         col.add_child(&pending);
         self.pending = Some(pending);
         let mut capture = CheckBox::new_alloc();
         capture.set_text("録画・スクリーンショット・画面共有に訳を写す");
-        capture.signals().toggled().connect_other(&*self, |_this: &mut Self, on: bool| {
-            update_settings(|s| s["capture"] = json!(on))
-        });
+        capture
+            .signals()
+            .toggled()
+            .connect_other(&*self, |_this: &mut Self, on: bool| update_settings(|s| s["capture"] = json!(on)));
         col.add_child(&capture);
         self.capture = Some(capture);
         let mut prefetch = CheckBox::new_alloc();
         prefetch.set_text("スクロールの先の段落を先に訳しておく");
-        prefetch.signals().toggled().connect_other(&*self, |_this: &mut Self, on: bool| {
-            update_settings(|s| s["prefetch"] = json!(on))
-        });
+        prefetch
+            .signals()
+            .toggled()
+            .connect_other(&*self, |_this: &mut Self, on: bool| update_settings(|s| s["prefetch"] = json!(on)));
         col.add_child(&prefetch);
         let mut indent = MarginContainer::new_alloc();
         indent.add_theme_constant_override("margin_left", 30);
@@ -389,11 +405,31 @@ impl KasanePanel {
         self.prefetch = Some(prefetch);
         let mut fade_out = CheckBox::new_alloc();
         fade_out.set_text("訳を消すときに短くフェードする（切るとすぐ消えます）");
-        fade_out.signals().toggled().connect_other(&*self, |_this: &mut Self, on: bool| {
-            update_settings(|s| s["fade_out"] = json!(on))
-        });
+        fade_out
+            .signals()
+            .toggled()
+            .connect_other(&*self, |_this: &mut Self, on: bool| update_settings(|s| s["fade_out"] = json!(on)));
         col.add_child(&fade_out);
         self.fade_out = Some(fade_out);
+        let mut k2 = CheckBox::new_alloc();
+        k2.set_text("自作の検出器（K2・NPU）で、OCR の読み落としを拾う");
+        k2.signals()
+            .toggled()
+            .connect_other(&*self, |_this: &mut Self, on: bool| update_settings(|s| s["k2"] = json!(on)));
+        col.add_child(&k2);
+        let mut indent = MarginContainer::new_alloc();
+        indent.add_theme_constant_override("margin_left", 30);
+        indent.add_child(&dim_label("模様の上の字・飾りの字など。NPU の無い PC では何もしません。"));
+        col.add_child(&indent);
+        self.k2 = Some(k2);
+        let mut tilted_text = CheckBox::new_alloc();
+        tilted_text.set_text("開発用：傾いた一行の翻訳を試す");
+        tilted_text.signals().toggled().connect_other(&*self, |_this: &mut Self, on: bool| {
+            update_settings(|s| s["tilted_text"] = json!(on));
+        });
+        col.add_child(&tilted_text);
+        col.add_child(&dim_label("K2 と柔らかい背景の設定が必要です。平坦色・緩やかなグラデーションが対象です。"));
+        self.tilted_text = Some(tilted_text);
 
         col.add_child(&dim_label("訳の文字の大きさ（元の文字に対して。動かすと出ている訳もすぐ描き直されます）"));
         let mut size_row = HBoxContainer::new_alloc();
@@ -418,6 +454,22 @@ impl KasanePanel {
         col.add_child(&size_row);
         self.slider = Some(slider);
         self.size_label = Some(size_label);
+
+        let mut match_original_size = CheckBox::new_alloc();
+        match_original_size.set_text("和文の見かけの高さを元の英字に近づける");
+        match_original_size.signals().toggled().connect_other(&*self, |this: &mut Self, on: bool| {
+            update_settings(|s| s["match_original_size"] = json!(on));
+            let scale = this.slider.as_ref().map_or(100.0, |slider| slider.get_value());
+            this.show_scale(scale);
+        });
+        col.add_child(&match_original_size);
+        let mut indent = MarginContainer::new_alloc();
+        indent.add_theme_constant_override("margin_left", 30);
+        indent.add_child(&dim_label(
+            "和文字は同じ em でも英字より大きく見えるため、約 72% に調整します。切ると従来の大きく見せる表示へ戻せます。",
+        ));
+        col.add_child(&indent);
+        self.match_original_size = Some(match_original_size);
 
         // 見本: 英語（元の文字）と、その比率の和文
         let mut sample_bg = StyleBoxFlat::new_gd();
@@ -486,7 +538,8 @@ impl KasanePanel {
     /// 本体の状態を読んで表示を合わせる。
     fn poll(&mut self) {
         let status = read_json("status.json").filter(|s| {
-            s["running"].as_bool() == Some(true) && now().saturating_sub(s["updated"].as_u64().unwrap_or(0)) <= STALE_SECS
+            s["running"].as_bool() == Some(true)
+                && now().saturating_sub(s["updated"].as_u64().unwrap_or(0)) <= STALE_SECS
         });
         let running = status.is_some();
         let engine = status
@@ -496,7 +549,11 @@ impl KasanePanel {
             .unwrap_or_else(|| "deepl".into());
         // 選んだエンジンに本体が切り替え終わったら（または失敗したら）、表示を本体に合わせる
         let loading = status.as_ref().and_then(|s| s["loading"].as_str().map(str::to_string));
-        if self.chosen.as_deref().is_some_and(|c| c == engine || (running && loading.is_none() && status_state(&status) == "error")) {
+        if self
+            .chosen
+            .as_deref()
+            .is_some_and(|c| c == engine || (running && loading.is_none() && status_state(&status) == "error"))
+        {
             self.chosen = None;
         }
         let shown = self.chosen.clone().unwrap_or(engine.clone());
@@ -507,7 +564,11 @@ impl KasanePanel {
         }
         let label = |name: &str| ENGINES.iter().find(|e| e.0 == name).map_or(name.to_string(), |e| e.1.to_string());
         if let Some(state) = self.state.as_mut() {
-            state.set_text(&if running { format!("● 動いています（{}）", label(&engine)) } else { "○ 止まっています".to_string() });
+            state.set_text(&if running {
+                format!("● 動いています（{}）", label(&engine))
+            } else {
+                "○ 止まっています".to_string()
+            });
             let c = if running { Color::from_rgb(0.45, 0.85, 0.6) } else { Color::from_rgb(0.6, 0.6, 0.65) };
             state.add_theme_color_override("font_color", c);
         }
@@ -540,7 +601,11 @@ impl KasanePanel {
         }
         if let Some(b) = self.clear_tm.as_mut() {
             let n = status.as_ref().and_then(|s| s["tm"].as_u64()).unwrap_or(0);
-            b.set_text(&if running { format!("翻訳メモリを消す（{n} 件）") } else { "翻訳メモリを消す".to_string() });
+            b.set_text(&if running {
+                format!("翻訳メモリを消す（{n} 件）")
+            } else {
+                "翻訳メモリを消す".to_string()
+            });
             b.set_disabled(!running);
         }
         if let Some(b) = self.refresh.as_mut() {
@@ -579,7 +644,7 @@ impl KasanePanel {
                 cb.set_pressed_no_signal(on);
             }
         }
-        let fallback = fit["fallback"].as_str().unwrap_or("note").to_string();
+        let fallback = fit["fallback"].as_str().unwrap_or("normal").to_string();
         for (cb, (name, _)) in self.fallbacks.iter_mut().zip(FALLBACKS.iter()) {
             if cb.is_pressed() != (fallback == *name) {
                 cb.set_pressed_no_signal(fallback == *name);
@@ -598,6 +663,9 @@ impl KasanePanel {
             (self.capture.as_mut(), "capture", false),
             (self.prefetch.as_mut(), "prefetch", true),
             (self.fade_out.as_mut(), "fade_out", true),
+            (self.k2.as_mut(), "k2", true),
+            (self.tilted_text.as_mut(), "tilted_text", std::env::var("KASANE_TILTED_TEXT").as_deref() == Ok("rotate")),
+            (self.match_original_size.as_mut(), "match_original_size", false),
         ] {
             if let Some(cb) = cb {
                 let on = s[key].as_bool().unwrap_or(default);
@@ -629,9 +697,9 @@ impl KasanePanel {
             cb.set_button_group(&group);
             cb.add_theme_icon_override("radio_unchecked", ring);
             cb.add_theme_color_override("checkbox_checked_color", Color::from_rgb(0.45, 0.85, 0.6));
-            cb.signals().pressed().connect_other(&*self, move |_this: &mut Self| {
-                update_settings(|s| s[key] = json!(items[i].0))
-            });
+            cb.signals()
+                .pressed()
+                .connect_other(&*self, move |_this: &mut Self| update_settings(|s| s[key] = json!(items[i].0)));
             col.add_child(&cb);
             let mut indent = MarginContainer::new_alloc();
             indent.add_theme_constant_override("margin_left", 30);
@@ -651,7 +719,8 @@ impl KasanePanel {
         let mut names: Vec<&str> =
             self.includes.iter().zip(MODES.iter()).filter(|(c, _)| c.is_pressed()).map(|(_, m)| m.0).collect();
         if names.is_empty() {
-            let current = self.modes.iter().zip(MODES.iter()).find(|(c, _)| c.is_pressed()).map_or("replace", |(_, m)| m.0);
+            let current =
+                self.modes.iter().zip(MODES.iter()).find(|(c, _)| c.is_pressed()).map_or("replace", |(_, m)| m.0);
             names.push(current);
         }
         update_settings(|s| s["modes"] = json!(names));
@@ -675,7 +744,8 @@ impl KasanePanel {
             l.set_text(&format!("{percent:.0}%"));
         }
         if let Some(ja) = self.sample_ja.as_mut() {
-            ja.add_theme_font_size_override("font_size", (SAMPLE_PX * percent / 100.0).round() as i32);
+            let visual = if self.match_original_size.as_ref().is_some_and(|cb| cb.is_pressed()) { 0.72 } else { 1.0 };
+            ja.add_theme_font_size_override("font_size", (SAMPLE_PX * percent * visual / 100.0).round() as i32);
         }
     }
 

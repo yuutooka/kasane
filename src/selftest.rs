@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC,
     DeleteObject, DrawTextW, EndPaint, ExcludeClipRect, FillRect, GetDC, GetPixel, InvalidateRect, ReleaseDC,
-    SelectObject, SetBkMode, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER, DT_LEFT, DT_WORDBREAK,
+    SelectObject, SetBkMode, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_LEFT,
+    DT_SINGLELINE, DT_WORDBREAK,
     FW_NORMAL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,6 +29,8 @@ use crate::overlay::{Event, Overlays};
 use crate::pipeline::{Readers, Translator};
 use crate::tm::Tm;
 use crate::uia::Uia;
+
+pub(crate) mod capture_check;
 
 const TARGET_CLASS: PCWSTR = w!("kasane_selftest_target");
 const COVER_CLASS: PCWSTR = w!("kasane_selftest_cover");
@@ -95,6 +98,130 @@ fn busy_rect(h: HWND) -> RECT {
     let (size, gap) = ((48.0 * s) as i32, (16.0 * s) as i32);
     RECT { left: c.right - gap - size, top: gap, right: c.right - gap, bottom: gap + size }
 }
+/// 動きの試し（`kasane bench motion`）: GDI の英文を、決まった速さで上下にスクロールし続ける。1 回り 3 秒
+/// （1 秒下へ動き、0.5 秒止まり、1 秒上へ戻り、0.5 秒止まる）。描くたびに時刻（lag::now_100ns）と位置を記録に書く
+struct Scroll {
+    speed: f64,
+    start: Instant,
+    log: std::fs::File,
+    /// 動きの種類（`triangle`・`wheel`・`jerky`・`wobble`）
+    profile: String,
+    /// 人間らしい動き（`wheel`・`jerky`）: 1 ms ごとの位置（決まった種から作る。無ければ行き来）
+    path: Option<Vec<f32>>,
+}
+
+/// 動く英文の行の数（GDI_TEXT の空でない行）
+pub const SCROLL_LINES: usize = 4;
+
+impl Scroll {
+    /// 始めてから `t` 秒の、行ごとのずれ（横, 縦 px）。`wobble` は行ごとに別の向き・速さで揺れる（ゲームのメニューの
+    /// 各項目が別々に揺れる場面の代わり。速さ 160 なら振れ幅 24 px、いちばん速い所で 120〜160 px/s）。ほかの動きは
+    /// 全部の行が同じだけ縦に動く
+    fn offsets(&self, t: f64) -> [(i32, i32); SCROLL_LINES] {
+        if t < 0.0 {
+            return [(0, 0); SCROLL_LINES];
+        }
+        if self.profile == "wobble" {
+            let a = self.speed * 0.15;
+            // (横の振れ幅, 縦の振れ幅, 周波数 Hz, 位相)。始めは 0 から動き出すよう、位相の分を引く
+            let w = |ax: f64, ay: f64, f: f64, p: f64| {
+                let s = (std::f64::consts::TAU * f * t + p).sin() - p.sin();
+                ((ax * s).round() as i32, (ay * s).round() as i32)
+            };
+            return [w(a, 0.0, 0.8, 0.0), w(0.0, 0.4 * a, 1.1, 1.0), w(0.8 * a, 0.3 * a, 0.6, 2.0), w(-1.2 * a, 0.0, 0.9, 3.0)];
+        }
+        let y = match &self.path {
+            Some(p) => p.get((t * 1000.0) as usize).or(p.last()).map_or(0, |y| y.round() as i32),
+            None => scroll_y(t, self.speed),
+        };
+        [(0, y); SCROLL_LINES]
+    }
+}
+
+/// 動きの種類の位置（1 ms ごと、`secs` 秒ぶん。0〜`SCROLL_MAX` px）。`seed` が同じなら同じ動き。
+/// - `wheel`: ホイールのように、間合いも段数もばらばらにぐっと動いて、すっと止まる（なめらかスクロールの指数の
+///   近づき方、τ = 70 ms）。ときどき向きを変え、ときどき 0.4〜1.2 秒止まる
+/// - `jerky`: 速さが 80〜400 ms ごとに急に変わる（−2〜2 倍の速さ、4 回に 1 回は止まる）。端では跳ね返る
+fn scroll_path(profile: &str, speed: f64, seed: u64, secs: f64) -> Option<Vec<f32>> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut rand = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let n = (secs * 1000.0) as usize;
+    let mut out = Vec::with_capacity(n);
+    match profile {
+        "wheel" => {
+            let (mut target, mut y, mut next, mut dir) = (0.0f64, 0.0f64, 0.0f64, 1.0f64);
+            let notch = (speed * 0.3).max(8.0);
+            for ms in 0..n {
+                let t = ms as f64 / 1000.0;
+                if t >= next {
+                    if rand() < 0.2 {
+                        dir = -dir;
+                    }
+                    let notches = if rand() < 0.7 { 1.0 } else if rand() < 0.7 { 2.0 } else { 3.0 };
+                    target += dir * notch * notches;
+                    if !(0.0..=SCROLL_MAX).contains(&target) {
+                        target = target.clamp(0.0, SCROLL_MAX);
+                        dir = -dir;
+                    }
+                    next = t + if rand() < 0.7 { 0.04 + 0.18 * rand() } else { 0.4 + 0.8 * rand() };
+                }
+                y += (target - y) * (1.0 - (-0.001f64 / 0.07).exp());
+                out.push(y as f32);
+            }
+        }
+        "jerky" => {
+            let (mut y, mut v, mut next) = (0.0f64, 0.0f64, 0.0f64);
+            for ms in 0..n {
+                let t = ms as f64 / 1000.0;
+                if t >= next {
+                    v = if rand() < 0.25 { 0.0 } else { (rand() * 2.0 - 1.0) * speed * 2.0 };
+                    next = t + 0.08 + 0.32 * rand();
+                }
+                y += v * 0.001;
+                if y < 0.0 {
+                    (y, v) = (-y, -v);
+                }
+                if y > SCROLL_MAX {
+                    (y, v) = (2.0 * SCROLL_MAX - y, -v);
+                }
+                out.push(y as f32);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// 人間らしい動きの下へのずれの上限（px。下のボタンにかからない）
+const SCROLL_MAX: f64 = 160.0;
+static SCROLL: Mutex<Option<Scroll>> = Mutex::new(None);
+static SCROLL_OFFS: Mutex<[(i32, i32); SCROLL_LINES]> = Mutex::new([(0, 0); SCROLL_LINES]);
+/// スクロールの 1 回り（秒）
+pub const SCROLL_PERIOD_S: f64 = 3.0;
+
+/// 始めてから `t` 秒の、英文の下へのずれ（px）。
+pub fn scroll_y(t: f64, speed: f64) -> i32 {
+    if t < 0.0 {
+        return 0;
+    }
+    let p = t.rem_euclid(SCROLL_PERIOD_S);
+    let y = if p < 1.0 {
+        speed * p
+    } else if p < 1.5 {
+        speed
+    } else if p < 2.5 {
+        speed * (2.5 - p)
+    } else {
+        0.0
+    };
+    y.round() as i32
+}
+
 /// GDI で描く英文のずれ（px）。試験から EV_SHIFT で、ずらす・戻すを切り替える（窓の中身だけが動く）
 static SHIFTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// GDI で描く英文を上へずらして、最初の行の上半分を窓の中身の外へ出す（EV_EDGE で切り替える）
@@ -112,6 +239,26 @@ fn edge_shift(h: HWND) -> (i32, i32) {
 }
 
 pub fn target() -> i32 {
+    // 動きの試し: `selftest-target --scroll 速さ --start-after ms --log ファイル`
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    if let (Some(speed), Some(log)) = (arg("--scroll").and_then(|v| v.parse::<f64>().ok()), arg("--log")) {
+        let after = Duration::from_millis(arg("--start-after").and_then(|v| v.parse().ok()).unwrap_or(5000));
+        let seed = arg("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
+        let profile = arg("--profile").unwrap_or_else(|| "triangle".into());
+        let path = scroll_path(&profile, speed, seed, 120.0);
+        if let Ok(mut f) = std::fs::File::create(log) {
+            use std::io::Write;
+            let start_100ns = crate::lag::now_100ns() + after.as_nanos() as i64 / 100;
+            let _ = writeln!(f, "start {start_100ns} {speed}");
+            if let Ok(mut s) = SCROLL.lock() {
+                *s = Some(Scroll { speed, start: Instant::now() + after, log: f, profile, path });
+            }
+            unsafe {
+                windows::Win32::Media::timeBeginPeriod(1);
+            }
+        }
+    }
     unsafe {
         let open = |name| OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE, false, name).unwrap_or_default();
         EVENTS = (open(EV_HANG), open(EV_RAISE), open(EV_SHIFT), open(EV_EDGE), open(EV_ANIMATE));
@@ -142,6 +289,19 @@ pub fn target() -> i32 {
             return 1;
         };
         add_controls(h, instance.into());
+        // 独立診断からの起動時だけ、親が native crash で終了しても最前面の窓を残さない。
+        if let Some(pid) = arg("--parent-pid").and_then(|v| v.parse::<u32>().ok()) {
+            use windows::Win32::System::Threading::{OpenProcess, INFINITE, PROCESS_SYNCHRONIZE};
+            let Ok(parent) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return 1 };
+            let (handle, target) = (parent.0 as isize, h.0 as isize);
+            std::thread::spawn(move || {
+                let parent = HANDLE(handle as *mut _);
+                if WaitForSingleObject(parent, INFINITE) == WAIT_OBJECT_0 {
+                    let _ = PostMessageW(Some(HWND(target as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                let _ = CloseHandle(parent);
+            });
+        }
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         SetTimer(Some(h), 1, 10, None);
         let mut msg = MSG::default();
@@ -297,18 +457,24 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 let _ = DeleteDC(mem);
                 let _ = ExcludeClipRect(dc, b.left, b.top, b.right, b.bottom);
             }
+            // 裏で描いてから 1 回で写す（描きかけの絵が取り込みに写らないように: 動きの試しで、地だけ塗って字がまだの
+            // 絵を取り込み、訳が一斉に隠れた）。帯の所は、窓の dc の切り抜きで写さない
+            let (cw, chh) = (r.right - r.left, r.bottom - r.top);
+            let back = CreateCompatibleDC(Some(dc));
+            let back_bmp = CreateCompatibleBitmap(dc, cw, chh);
+            let old_back = SelectObject(back, back_bmp.into());
             let bg = CreateSolidBrush(COLORREF(TARGET_BG));
-            FillRect(dc, &r, bg);
+            FillRect(back, &r, bg);
             let _ = DeleteObject(bg.into());
             if band != 0 {
                 // 字のある所から離れた所で白黒が入れ替わる四角（窓全体が止まらない）
                 let br =
                     CreateSolidBrush(COLORREF(if (since / BAND_EVERY_MS) % 2 == 0 { 0x00202020 } else { 0x00f8f8f8 }));
-                FillRect(dc, &busy_rect(h), br);
+                FillRect(back, &busy_rect(h), br);
                 let _ = DeleteObject(br.into());
             }
-            SetBkMode(dc, TRANSPARENT);
-            let old = SelectObject(dc, font.into());
+            SetBkMode(back, TRANSPARENT);
+            let old = SelectObject(back, font.into());
             let mut text: Vec<u16> = GDI_TEXT.encode_utf16().collect();
             let (dx, dy) = if SHIFTED.load(std::sync::atomic::Ordering::Relaxed) {
                 content_shift(h)
@@ -317,15 +483,65 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             } else {
                 (0, 0)
             };
+            let scrolling = SCROLL.lock().is_ok_and(|s| s.is_some());
+            let offs = SCROLL_OFFS.lock().map(|o| *o).unwrap_or_default();
             r.left += 24 + dx;
             r.top += 24 + dy;
-            DrawTextW(dc, &mut text, &mut r, DT_LEFT | DT_WORDBREAK);
-            SelectObject(dc, old);
+            if scrolling {
+                // 動きの試し: 行ごとに、その行のずれで描く（行送りは字の高さ）
+                let mut probe: Vec<u16> = "Ag".encode_utf16().collect();
+                let mut m = RECT::default();
+                DrawTextW(back, &mut probe, &mut m, DT_LEFT | DT_CALCRECT);
+                let pitch = m.bottom - m.top;
+                let mut slot = 0;
+                for (k, line) in GDI_TEXT.split('\n').enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let (ox, oy) = offs[slot.min(SCROLL_LINES - 1)];
+                    slot += 1;
+                    let mut one: Vec<u16> = line.encode_utf16().collect();
+                    let top = r.top + k as i32 * pitch + oy;
+                    let mut lr = RECT { left: r.left + ox, top, right: r.right + ox, bottom: top + pitch };
+                    DrawTextW(back, &mut one, &mut lr, DT_LEFT | DT_SINGLELINE);
+                }
+            } else {
+                DrawTextW(back, &mut text, &mut r, DT_LEFT | DT_WORDBREAK);
+            }
+            SelectObject(back, old);
             let _ = DeleteObject(font.into());
+            let _ = BitBlt(dc, 0, 0, cw, chh, Some(back), 0, 0, SRCCOPY);
+            SelectObject(back, old_back);
+            let _ = DeleteObject(back_bmp.into());
+            let _ = DeleteDC(back);
             let _ = EndPaint(h, &ps);
+            if let Ok(mut s) = SCROLL.lock() {
+                if let Some(s) = s.as_mut() {
+                    use std::io::Write;
+                    let xy: Vec<String> = offs.iter().map(|(x, y)| format!("{x} {y}")).collect();
+                    let _ = writeln!(s.log, "{} {}", crate::lag::now_100ns(), xy.join(" "));
+                }
+            }
             LRESULT(0)
         }
         WM_TIMER => {
+            let scrolled = SCROLL.lock().ok().and_then(|s| {
+                s.as_ref().map(|s| {
+                    let t = Instant::now().checked_duration_since(s.start).map_or(-1.0, |d| d.as_secs_f64());
+                    s.offsets(t)
+                })
+            });
+            if let Some(offs) = scrolled {
+                let changed = SCROLL_OFFS.lock().is_ok_and(|mut o| std::mem::replace(&mut *o, offs) != offs);
+                if changed {
+                    // 英文の所だけを、地を消さずに描き直す（窓全体を消して描くと、取り込みに描きかけの絵が写り、
+                    // 動かないボタンの訳まで隠れた）
+                    let mut c = RECT::default();
+                    let _ = GetClientRect(h, &mut c);
+                    let area = RECT { bottom: (c.bottom as f32 * 0.6) as i32, ..c };
+                    let _ = InvalidateRect(Some(h), Some(&area), false);
+                }
+            }
             let (hang, raise, shift, edge, animate) = EVENTS;
             if !animate.is_invalid() && WaitForSingleObject(animate, 0) == WAIT_OBJECT_0 {
                 let _ = ResetEvent(animate);
@@ -346,7 +562,16 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             }
             if !raise.is_invalid() && WaitForSingleObject(raise, 0) == WAIT_OBJECT_0 {
                 let _ = ResetEvent(raise);
-                let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                // ユーザーが対象を選ぶ代わりなので、非アクティブのまま順序だけ変えるのではなく
+                // activation も要求する。OS が拒否した場合は overlay の追従失敗と区別できるよう記録する。
+                let activated = SetForegroundWindow(h).as_bool();
+                let positioned = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                if !activated || positioned.is_err() {
+                    println!(
+                        "    対象の前面要求: activated={activated} position={positioned:?} foreground={:?}",
+                        GetForegroundWindow()
+                    );
+                }
             }
             if !shift.is_invalid() && WaitForSingleObject(shift, 0) == WAIT_OBJECT_0 {
                 let _ = ResetEvent(shift);
@@ -503,6 +728,98 @@ fn print_windows_above(t: HWND, ov: HWND) {
     }
 }
 
+/// 合否を決めた時点の前景・重なり・当たり判定。後から前景が変わっても基準画像の状態を追える。
+fn window_context(t: HWND, ov: HWND, cover: Option<HWND>, area: Rect) -> String {
+    use std::fmt::Write;
+    let mut out = format!("      time_100ns={} area={area:?}\n", crate::lag::now_100ns());
+    unsafe {
+        for (name, h) in [
+            ("target", t),
+            ("overlay", ov),
+            ("cover", cover.unwrap_or_default()),
+            ("foreground", GetForegroundWindow()),
+        ] {
+            if h.is_invalid() {
+                continue;
+            }
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let _ = writeln!(
+                out,
+                "      {name}: {h:?} valid={} visible={} iconic={} topmost={} ex={ex:#x} owner={:?} rect={:?} {}",
+                IsWindow(Some(h)).as_bool(),
+                IsWindowVisible(h).as_bool(),
+                IsIconic(h).as_bool(),
+                ex & WS_EX_TOPMOST.0 != 0,
+                GetWindow(h, GW_OWNER).unwrap_or_default(),
+                window_rect(h),
+                crate::picker::describe(h)
+            );
+        }
+        if !ov.is_invalid() {
+            let _ = writeln!(out, "      z: overlay>target={}", geom::is_above(ov, t));
+        }
+        if let Some(c) = cover {
+            let _ =
+                writeln!(out, "      z: cover>overlay={} target>cover={}", geom::is_above(c, ov), geom::is_above(t, c));
+        }
+        if area.w > 0 && area.h > 0 {
+            for (name, x) in
+                [("left", area.x + area.w / 4), ("center", area.x + area.w / 2), ("right", area.x + area.w * 3 / 4)]
+            {
+                let p = POINT { x, y: area.y + area.h / 2 };
+                let hit = WindowFromPoint(p);
+                let root = GetAncestor(hit, GA_ROOT);
+                let _ = writeln!(
+                    out,
+                    "      hit {name} ({},{}): {hit:?} root={root:?} {}",
+                    p.x,
+                    p.y,
+                    crate::picker::describe(root)
+                );
+            }
+        }
+    }
+    out
+}
+
+fn diagnose_windows(stage: &str, t: HWND, ov: HWND, cover: Option<HWND>, area: Rect) {
+    println!("    診断 {stage}:\n{}", window_context(t, ov, cover, area));
+    print_windows_above(t, ov);
+}
+
+/// 失敗に使った画素そのものを保存する。再取り込みや除外切替で判定時の状態を変えない。
+fn save_failure_pixels(stage: &str, area: Rect, images: &[(&str, &[u8])]) {
+    let Some(dir) = std::env::var_os("KASANE_SNAPSHOT") else { return };
+    if area.w <= 0 || area.h <= 0 {
+        return;
+    }
+    let dir = std::path::PathBuf::from(dir).join(format!(
+        "failure-{stage}-{}-{}",
+        std::process::id(),
+        crate::lag::now_100ns()
+    ));
+    let saved = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for &(name, bgra) in images {
+            if bgra.len() != area.w as usize * area.h as usize * 4 {
+                return Err(format!("{name}: 画素数 {} が {area:?} と合わない", bgra.len()));
+            }
+            let file = std::fs::File::create(dir.join(format!("{name}.png"))).map_err(|e| e.to_string())?;
+            let mut encoder = png::Encoder::new(file, area.w as u32, area.h as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+            let rgb: Vec<u8> = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
+            writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    match saved {
+        Ok(()) => println!("      比較画像: {}", dir.display()),
+        Err(e) => println!("      比較画像を保存できません: {e}"),
+    }
+}
+
 /// オーバーレイが画面の矩形 `r` に描いている割合。オーバーレイの窓そのものを窓の取り込みで撮って、
 /// 透明でない画素を数える（画面がロック中でも、ほかの窓が重なっていても確かめられる）。
 /// 対象の窓とオーバーレイをそれぞれ窓の取り込みで撮って重ね、BMP で保存する（見た目の確認用）。
@@ -636,9 +953,13 @@ pub fn run() -> i32 {
         if !rep.check("対象の窓", found, if found { "出た" } else { "5 秒たっても出ない" }) {
             return finish(rep, child, hang, raise, None);
         }
+        // 試験開始時だけ前面へ。常時最前面にはせず、後の重なり・z 順の試験は通常の窓で行う。
+        let _ = ShowWindow(t, SW_RESTORE);
+        let _ = SetForegroundWindow(t);
         pump(300);
         let label = window_rect(FindWindowExW(Some(t), None, w!("Static"), None).unwrap_or_default());
         let cancel = window_rect(FindWindowExW(Some(t), None, w!("Button"), w!("Cancel")).unwrap_or_default());
+        let baseline_context = window_context(t, HWND::default(), None, label);
         let baseline = capture::grab(label).unwrap_or_default();
         // 画面がロック中などで画面の画素が読めないと、全部黒になる（画面の画素で確かめる項目は省略する）
         let screen_ok = baseline.as_chunks::<4>().0.iter().any(|p| p[0] | p[1] | p[2] != 0);
@@ -659,7 +980,12 @@ pub fn run() -> i32 {
         // 同じ訳が空いている所へ伸ばしてその場に描かれることも確かめる
         let standard = crate::panel::options();
         crate::panel::set_options(crate::panel::Options {
-            fit: crate::panel::Fit { extend: false, wrap: false, ..standard.fit },
+            fit: crate::panel::Fit {
+                extend: false,
+                wrap: false,
+                fallback: crate::panel::Fallback::Note,
+                ..standard.fit
+            },
             ..standard.clone()
         });
         let mut ovs = Overlays::new();
@@ -750,21 +1076,35 @@ pub fn run() -> i32 {
                 );
                 let mut cap = crate::wgc::WindowCapture::new(HWND(th as *mut _)).map_err(|e| e.to_string())?;
                 let frame = cap.latest().ok_or("絵が届かない")?;
-                frame.crop(label).ok_or_else(|| format!("ラベルが絵の外 {:?} / {:?}", label, frame.bounds()))
+                let px =
+                    frame.crop(label).ok_or_else(|| format!("ラベルが絵の外 {:?} / {:?}", label, frame.bounds()))?;
+                Ok::<_, String>((px, frame.bounds(), frame.time))
             })
             .join()
             .unwrap_or_else(|_| Err("取り込みのスレッドが落ちた".into()));
             match wgc_label {
-                Ok(px) => {
+                Ok((px, bounds, time)) => {
                     let d = capture::diff_ratio(&px, &baseline);
-                    rep.check(
+                    if !rep.check(
                         "窓の取り込みの位置",
                         d < 0.01,
                         format!("画面から読んだラベルとの違い {:.1}%", d * 100.0),
-                    );
+                    ) {
+                        println!(
+                            "    基準の取り込み時:\n{baseline_context}    WGC: bounds={bounds:?} time_100ns={time}"
+                        );
+                        diagnose_windows("capture-position", t, ov, tooltip, label);
+                        save_failure_pixels(
+                            "capture-position",
+                            label,
+                            &[("baseline-desktop", &baseline), ("window", &px)],
+                        );
+                    }
                 }
                 Err(why) => {
                     rep.check("窓の取り込みの位置", false, why);
+                    println!("    基準の取り込み時:\n{baseline_context}");
+                    diagnose_windows("capture-position", t, ov, tooltip, label);
                 }
             }
         } else {
@@ -827,9 +1167,26 @@ pub fn run() -> i32 {
         );
         // 取り込みから外すと、画面の画素には対象そのものが写る（背景はここから読む）
         if screen_ok {
+            // overlay_coverage は除外を非同期で戻す。適用と DWM の更新より前に BitBlt すると、
+            // 訳が写った直前の画像を読み、除外の不具合と取り違える。
+            let applied = pump_until(1000, || ovs.feeder(t).is_some_and(|f| f.capture_safe()));
+            pump(220);
             let excluded = capture::grab(label).unwrap_or_default();
             let d = capture::diff_ratio(&excluded, &baseline);
-            rep.check("取り込みから外れる", d < 0.01, format!("重ねる前との違い {:.1}%", d * 100.0));
+            if !rep.check(
+                "取り込みから外れる",
+                applied && d < 0.01,
+                format!("適用 {applied}、重ねる前との違い {:.1}%", d * 100.0),
+            ) {
+                println!("    基準の取り込み時:\n{baseline_context}");
+                diagnose_windows("capture-exclusion", t, ov, None, label);
+                println!("      除外の適用済みフラグ: {:?}", ovs.feeder(t).map(|f| f.capture_safe()));
+                save_failure_pixels(
+                    "capture-exclusion",
+                    label,
+                    &[("baseline-desktop", &baseline), ("excluded-desktop", &excluded)],
+                );
+            }
         } else {
             rep.skip("取り込みから外れる", "画面の画素が読めない");
         }
@@ -938,21 +1295,28 @@ pub fn run() -> i32 {
         let _ = ShowWindow(cover, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(cover, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         pump(200);
-        rep.check(
+        if !rep.check(
             "かぶさった窓",
             geom::is_above(cover, ov) && geom::is_above(ov, t),
             "かぶさった窓 > オーバーレイ > 対象",
-        );
+        ) {
+            diagnose_windows("cover-order", t, ov, Some(cover), cancel);
+        }
         if screen_ok {
             ovs.set_excluded_from_capture(t, false);
             pump(220);
             let covered = screen_px(cancel.x + cancel.w * 3 / 4, cancel.y + cancel.h / 2);
-            ovs.set_excluded_from_capture(t, !crate::panel::options().capture);
-            rep.check(
+            if !rep.check(
                 "かぶさった所は訳も隠れる",
                 near(covered, COVER_BG),
                 format!("{covered:06x}（かぶさった窓の色 {COVER_BG:06x}）"),
-            );
+            ) {
+                diagnose_windows("cover-pixels", t, ov, Some(cover), cancel);
+                if let Some(px) = capture::grab(cancel) {
+                    save_failure_pixels("cover-pixels", cancel, &[("desktop", &px)]);
+                }
+            }
+            ovs.set_excluded_from_capture(t, !crate::panel::options().capture);
         } else {
             rep.skip("かぶさった所は訳も隠れる", "画面の画素が読めない");
         }
@@ -979,11 +1343,13 @@ pub fn run() -> i32 {
                 always += 1;
             }
         }
-        rep.check(
+        if !rep.check(
             "対象が前面へ",
             always == 5,
             format!("{always}/5 回、ずっと対象の上（対象が前に出た {rose} 回、下に潜った {fell} 回）"),
-        );
+        ) {
+            diagnose_windows("target-raised", t, ov, Some(cover), cancel);
+        }
 
         // 移動と大きさ
         ovs.drain();
@@ -1235,6 +1601,252 @@ pub fn run() -> i32 {
         rep.check("対象のプロセスが終わる", exited, "");
         finish(rep, child, hang, raise, Some(cover))
     }
+}
+
+/// 動きの試し（開発用）: 試験用の窓の英文を決まった速さで上下にスクロールさせ、本番と同じ経路で訳を重ね、訳が字に
+/// どれだけ遅れて付いていくかを測る。窓が描いた位置（記録）と、オーバーレイが動かした記録から計算した訳の位置を、窓が
+/// 描いた時刻ごとに比べる。
+/// `kasane bench motion [--motion smooth|predict|jump] [--all-out] [--speed 160] [--cycles 4]`
+pub fn motion_bench(args: &[String]) -> i32 {
+    use crate::overlay::MotionEvent;
+    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let motion = match arg("--motion").as_deref() {
+        Some("jump") => crate::panel::Motion::Jump,
+        Some("predict") => crate::panel::Motion::Predict,
+        _ => crate::panel::Motion::Smooth,
+    };
+    let all_out = args.iter().any(|a| a == "--all-out");
+    let speed: f64 = arg("--speed").and_then(|v| v.parse().ok()).unwrap_or(160.0);
+    let cycles: f64 = arg("--cycles").and_then(|v| v.parse().ok()).unwrap_or(4.0);
+    let profile = arg("--profile").unwrap_or_else(|| "triangle".into());
+    let seed = arg("--seed").unwrap_or_else(|| "1".into());
+    let wait_ms = 6000u64;
+    let log = std::env::temp_dir().join(format!("kasane_motion_{}.txt", std::process::id()));
+    crate::panel::set_options(crate::panel::Options { motion, all_out, ..crate::panel::options() });
+    crate::lag::apply_all_out(all_out);
+    if let Ok(mut g) = crate::overlay::MOTION_LOG.lock() {
+        *g = Some(Vec::new());
+    }
+    let child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["selftest-target", "--scroll", &speed.to_string(), "--start-after", &wait_ms.to_string()])
+        .args(["--profile", &profile, "--seed", &seed])
+        .arg("--log")
+        .arg(&log)
+        .spawn();
+    let Ok(child) = child else {
+        eprintln!("試験用の窓を出せません");
+        return 1;
+    };
+    let child = KillOnDrop(child);
+    let pid = child.id();
+    let mut t = HWND::default();
+    if !pump_until(5000, || {
+        t = window_of(pid);
+        !t.is_invalid()
+    }) {
+        eprintln!("試験用の窓が出ません");
+        return 1;
+    }
+    let translator = match Translator::start("mock") {
+        Ok(t) => t,
+        Err(why) => {
+            eprintln!("翻訳の準備ができません: {why}");
+            return 1;
+        }
+    };
+    let mut readers = Readers::new(translator, Arc::new(Mutex::new(Tm::in_memory())));
+    let mut ovs = Overlays::new();
+    let ov = match start_overlay(&mut ovs, &mut readers, t) {
+        Ok((ov, _)) => ov,
+        Err(why) => {
+            eprintln!("オーバーレイを出せません: {why}");
+            return 1;
+        }
+    };
+    pump(wait_ms + (cycles * SCROLL_PERIOD_S * 1000.0) as u64 + 300);
+    // 英文の所（窓の中身の上半分）を、オーバーレイの座標で
+    let client = geom::client_on_screen(t).unwrap_or_default();
+    let ovr = window_rect(ov);
+    let text_bottom = (client.y + client.h / 2 - ovr.y) as f32;
+    readers.stop(t.0 as isize);
+    ovs.stop(t);
+    drop(child);
+    let events = crate::overlay::MOTION_LOG.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
+    // 窓が描いた記録
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    let mut lines = text.lines();
+    let Some(start) = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<i64>().ok()) else {
+        eprintln!("窓の記録がありません");
+        return 1;
+    };
+    // 窓が描いた記録: 時刻と、行ごとの (横, 縦) のずれ
+    type Offs = [(f32, f32); SCROLL_LINES];
+    let samples: Vec<(i64, Offs)> = lines
+        .filter_map(|l| {
+            let v: Vec<f64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if v.len() < 1 + 2 * SCROLL_LINES {
+                return None;
+            }
+            let mut o = [(0.0, 0.0); SCROLL_LINES];
+            for (j, slot) in o.iter_mut().enumerate() {
+                *slot = (v[1 + 2 * j] as f32, v[2 + 2 * j] as f32);
+            }
+            Some((v[0] as i64, o))
+        })
+        .collect();
+    let offset = |j: usize, t: i64| samples.iter().take_while(|s| s.0 <= t).last().map_or((0.0, 0.0), |s| s.1[j]);
+    let key_of = |e: &MotionEvent| match *e {
+        MotionEvent::Show { key, .. }
+        | MotionEvent::Glide { key, .. }
+        | MotionEvent::Pause { key, .. }
+        | MotionEvent::Remove { key, .. } => Some(key),
+        MotionEvent::Container { .. } => None,
+    };
+    let time_of = |e: &MotionEvent| match *e {
+        MotionEvent::Show { t, .. }
+        | MotionEvent::Glide { t, .. }
+        | MotionEvent::Container { t, .. }
+        | MotionEvent::Pause { t, .. }
+        | MotionEvent::Remove { t, .. } => t,
+    };
+    // 動き始める前に出ていた、英文の所の訳: (訳, 出した時刻, 入れ物, 入れ物の中の位置, そのときの入れ物の位置)。
+    // 上から順に英文の行に当てる
+    let mut originals: Vec<(u64, i64, u32, (f32, f32), (f32, f32))> = events
+        .iter()
+        .filter_map(|e| match *e {
+            MotionEvent::Show { t, key, container, rel, origin } if t < start && rel.1 + origin.1 < text_bottom => {
+                Some((key, t, container, rel, origin))
+            }
+            _ => None,
+        })
+        .collect();
+    originals.sort_by(|a, b| (a.3 .1 + a.4 .1).total_cmp(&(b.3 .1 + b.4 .1)));
+    let reshows = events
+        .iter()
+        .filter(|e| matches!(e, MotionEvent::Show { t, rel, origin, .. } if *t >= start && rel.1 + origin.1 < text_bottom))
+        .count();
+    if originals.is_empty() {
+        eprintln!("動き始める前に訳が出ませんでした（{} 件の記録）", events.len());
+        return 1;
+    }
+    type G = (i64, (f32, f32), (f32, f32), (f32, f32), f64, f64);
+    // 時刻 `at` に見えていた訳の位置（隠している・片付けたなら None）= 入れ物の位置 + 入れ物の中の位置
+    let pos = |key: u64, container: u32, rel: (f32, f32), origin: (f32, f32), at: i64| -> Option<(f32, f32)> {
+        let (mut glide, mut cglide, mut hidden): (Option<G>, Option<G>, bool) = (None, None, false);
+        for e in events.iter().filter(|e| time_of(e) <= at) {
+            match *e {
+                MotionEvent::Container { t, id, from, ahead, to, dur, hold } if id == container => {
+                    cglide = Some((t, from, ahead, to, dur, hold))
+                }
+                _ if key_of(e) != Some(key) => {}
+                MotionEvent::Glide { t, from, ahead, to, dur, hold, .. } => {
+                    glide = Some((t, from, ahead, to, dur, hold))
+                }
+                MotionEvent::Pause { paused, .. } => hidden = paused,
+                MotionEvent::Remove { .. } => return None,
+                _ => {}
+            }
+        }
+        if hidden {
+            return None;
+        }
+        let at_glide = |(t0, from, ahead, to, dur, hold): G| {
+            let s = (at - t0) as f64 / 1e7;
+            (
+                crate::overlay::glide_pos(from.0, ahead.0, to.0, dur, hold, s),
+                crate::overlay::glide_pos(from.1, ahead.1, to.1, dur, hold, s),
+            )
+        };
+        let (bx, by) = glide.map_or(rel, at_glide);
+        let (cx, cy) = cglide.map_or(origin, at_glide);
+        Some((cx + bx, cy + by))
+    };
+    let (mut moving, mut stopped, mut overshoot, mut seen, mut all) = (Vec::new(), Vec::new(), 0f32, 0usize, 0usize);
+    // 止まっている間の、動いていた向きに対する差（負 = 字より手前に残っている）
+    let mut behind: Vec<f32> = Vec::new();
+    // (時刻, 行, 訳の位置, 訳の基準 = 出した位置 − 出したときの行のずれ)
+    let mut lagged: Vec<(i64, usize, (f32, f32), (f32, f32))> = Vec::new();
+    let sub = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0, a.1 - b.1);
+    let len = |a: (f32, f32)| a.0.hypot(a.1);
+    // 5 ms ごとに見る（窓は字が動いたときだけ描くので、描いた時刻だけでは止まっている間を見られない）
+    let end = start + (cycles * SCROLL_PERIOD_S * 1e7) as i64;
+    for at in (start..end).step_by(50_000) {
+        for (rank, &(key, show_t, container, rel, origin)) in originals.iter().enumerate() {
+            let j = rank.min(SCROLL_LINES - 1);
+            let shown = (rel.0 + origin.0, rel.1 + origin.1);
+            let base = sub(shown, offset(j, show_t));
+            all += 1;
+            let Some(p) = pos(key, container, rel, origin, at) else { continue };
+            seen += 1;
+            let o = offset(j, at);
+            let err = sub(p, (base.0 + o.0, base.1 + o.1));
+            // 動いている: 50 ms 前から字の位置が変わった。止まっている間は、その前に動いていた向きに字より先にいる量
+            // （正 = 行き過ぎ、負 = 手前に残っている）も見る
+            if o != offset(j, at - 500_000) {
+                moving.push(len(err));
+            } else {
+                stopped.push(len(err));
+                let d = sub(o, offset(j, at - 4_000_000));
+                if len(d) > 0.0 {
+                    let along = (err.0 * d.0 + err.1 * d.1) / len(d);
+                    overshoot = overshoot.max(along);
+                    behind.push(along);
+                }
+            }
+            lagged.push((at, j, p, base));
+        }
+    }
+    // 遅れ（ms）: 訳の位置が、何 ms 前の字の位置にいちばん近いか
+    let lag_ms = (0..=80)
+        .map(|k| k * 5)
+        .map(|ms| {
+            let d = ms as i64 * 10_000;
+            let e: f32 = lagged
+                .iter()
+                .map(|&(at, j, p, base)| {
+                    let o = offset(j, at - d);
+                    len(sub(p, (base.0 + o.0, base.1 + o.1)))
+                })
+                .sum();
+            (ms, e / lagged.len().max(1) as f32)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(0, |m| m.0);
+    let q = |v: &mut Vec<f32>| -> String {
+        if v.is_empty() {
+            return "-".into();
+        }
+        v.sort_by(f32::total_cmp);
+        let at = |p: f32| v[((v.len() - 1) as f32 * p).round() as usize];
+        format!("{:.0}/{:.0}/{:.0}", at(0.5), at(0.9), v[v.len() - 1])
+    };
+    if std::env::var_os("KASANE_BENCH_DUMP").is_some() {
+        for e in &events {
+            println!("  {:8.3} {e:?}", (time_of(e) - start) as f64 / 1e7);
+        }
+        for s in samples.iter().step_by(10) {
+            println!("  文 {:8.3} {:?}", (s.0 - start) as f64 / 1e7, s.1);
+        }
+    }
+    let glides = events.iter().filter(|e| matches!(e, MotionEvent::Glide { .. })).count();
+    let hides = events.iter().filter(|e| matches!(e, MotionEvent::Pause { paused: true, .. })).count();
+    println!(
+        "motion={} all_out={} {profile} speed={speed:.0}px/s: 見えていた {:.0}% | 動いている間の差 {} px | 止まった後の差 {} px | \
+         行き過ぎ {overshoot:.0} px・止まった後の向きつきの差の平均 {:+.1} px | 遅れ {lag_ms} ms | 動かした {glides} 回・隠した {hides} 回・出し直し {reshows} 回（訳 {} 個）",
+        match motion {
+            crate::panel::Motion::Smooth => "smooth",
+            crate::panel::Motion::Predict => "predict",
+            crate::panel::Motion::Jump => "jump",
+        },
+        u8::from(all_out),
+        seen as f32 / all.max(1) as f32 * 100.0,
+        q(&mut moving),
+        q(&mut stopped),
+        behind.iter().sum::<f32>() / behind.len().max(1) as f32,
+        originals.len()
+    );
+    0
 }
 
 /// drop で子プロセスを止める。

@@ -5,6 +5,7 @@ pub mod block;
 pub mod budoux;
 pub mod erase;
 pub mod ground;
+pub mod oriented;
 #[cfg(test)]
 mod inkbench;
 pub mod render;

@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kasane clips</title>
+<style>
+:root {
+  --bg: #f6f6f4; --panel: #ffffff; --ink: #1d1d1f; --sub: #6b6b70; --line: #dcdcd8; --stage: #e9e9e6;
+  --accent: #2f6fde; --accent-ink: #ffffff; --mark: #e0592a; --box: #e0a12a; --ok: #2e8b57;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #17171a; --panel: #212125; --ink: #ececef; --sub: #9a9aa2; --line: #34343a; --stage: #0f0f11;
+          --accent: #5b8ff0; --accent-ink: #0d0d10; --mark: #ff7a4a; --box: #f0b84a; --ok: #5cc28a; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.5 "Segoe UI", "Yu Gothic UI", sans-serif; background: var(--bg); color: var(--ink); }
+.app { display: grid; grid-template-columns: 240px 1fr 300px; height: 100vh; }
+aside, .side { background: var(--panel); border-right: 1px solid var(--line); overflow: auto; }
+.side { border-right: 0; border-left: 1px solid var(--line); padding: 12px 14px; overflow-x: hidden; }
+#info { overflow-wrap: anywhere; }
+h1 { font-size: 15px; margin: 12px 14px 8px; }
+.clip { padding: 8px 14px; border-top: 1px solid var(--line); cursor: pointer; }
+.clip:hover { background: var(--bg); }
+.clip.on { background: var(--accent); color: var(--accent-ink); }
+.clip small { display: block; opacity: .75; }
+main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.stage { flex: 1; position: relative; overflow: hidden; background: var(--stage); min-height: 0; }
+.stage.panning { cursor: grabbing; }
+.frame { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.frame img { display: block; user-select: none; -webkit-user-drag: none; image-rendering: auto; }
+.frame.pixel img { image-rendering: pixelated; }
+.frame svg { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; overflow: visible; }
+.foot { padding: 4px 12px; border-top: 1px solid var(--line); color: var(--sub); font-size: 12px; }
+button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+button.on, button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+input[type=range] { flex: 1; min-width: 140px; }
+.time { font-variant-numeric: tabular-nums; min-width: 88px; }
+.time.flag { color: var(--mark); font-weight: 600; }
+.zoom { font-variant-numeric: tabular-nums; min-width: 48px; text-align: right; color: var(--sub); }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 12px; }
+textarea, input[type=text] { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
+textarea { min-height: 90px; }
+h2 { font-size: 13px; margin: 14px 0 4px; color: var(--sub); font-weight: 600; }
+.item { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
+.item span { flex: 1; cursor: pointer; }
+.item input { flex: 2; min-width: 0; }
+.status { color: var(--ok); min-height: 1.5em; }
+.empty { position: absolute; inset: 0; padding: 40px; color: var(--sub); }
+.hint { color: var(--sub); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside><h1>残した場面</h1><div id="list"></div></aside>
+  <main>
+    <div class="bar">
+      <button id="raw" class="on" title="kasane が見た、訳の無い窓の絵">訳なし（窓）</button>
+      <button id="screen" title="見えていたままの画面（訳あり。半分の大きさで残している）">訳あり（画面）</button>
+      <button id="play" title="スペース">▶</button>
+      <input id="slider" type="range" min="0" max="0" value="0">
+      <span id="time" class="time">-</span>
+      <button id="markBtn" title="M">この時刻に印</button>
+      <button id="fit" title="ダブルクリックでも">全体</button>
+      <button id="one" title="1">等倍</button>
+      <span id="zoom" class="zoom"></span>
+    </div>
+    <div class="stage" id="stage"><div class="empty" id="empty">左から場面を選んでください。kasane clip で Ctrl+Alt+J を押すと増えます。</div></div>
+    <div class="foot">ホイール: 拡大・縮小 ／ 右・中ドラッグ（または Alt + ドラッグ）: 移動 ／ ドラッグ: 四角 ／ ダブルクリック: 全体 ／ ← →: コマ送り ／ スペース: 再生</div>
+  </main>
+  <div class="side">
+    <h2>何がおかしかったか</h2>
+    <div class="tags" id="tags"></div>
+    <h2>時刻の印</h2>
+    <div id="marks" class="hint">いまのコマで「この時刻に印」</div>
+    <h2>四角</h2>
+    <div class="hint">絵の上をドラッグすると、そのコマに四角を付けます。正しい原文が分かれば書いてください（任意）。時刻を押すとそのコマへ。</div>
+    <div id="boxes"></div>
+    <h2>メモ</h2>
+    <textarea id="note" placeholder="気づいたこと（任意）"></textarea>
+    <p><button id="save" class="primary">保存</button> <span id="status" class="status"></span></p>
+    <h2>この場面</h2>
+    <div id="info" class="hint"></div>
+  </div>
+</div>
+<script>
+const TAGS = [
+  ["late", "遅れて付いてくる"], ["drift", "位置がずれる"], ["lost", "消える・出ない"], ["flicker", "ちらつく"],
+  ["wrong", "訳がおかしい"], ["leftover", "原文が残る"], ["cut", "字・訳が欠ける"], ["overlap", "重なる"],
+  ["stale", "前の訳が残る"], ["slow", "出るまで遅い"], ["other", "その他"],
+];
+const $ = (id) => document.getElementById(id);
+const SVG = "http://www.w3.org/2000/svg";
+let clips = [], cur = null, kind = "raw", idx = 0, timer = null, ann = null;
+// 絵は「訳なしの絵の大きさ」（base）で並べる。訳ありの絵（半分の大きさ）も同じ大きさに引き伸ばして重ねる
+let base = { w: 1, h: 1 }, view = { s: 1, tx: 0, ty: 0, fitted: true };
+let drag = null, pan = null;
+const stage = $("stage");
+const frameEl = document.createElement("div");
+frameEl.className = "frame";
+const img = document.createElement("img");
+img.draggable = false;
+const svg = document.createElementNS(SVG, "svg");
+frameEl.append(img, svg);
+
+const frames = () => (cur ? cur.info.frames.filter((f) => f.kind === kind) : []);
+const fmt = (ms) => (ms >= 0 ? "+" : "−") + (Math.abs(ms) / 1000).toFixed(2) + " 秒";
+const blank = () => ({ tags: [], note: "", marks: [], boxes: [] });
+
+async function load() {
+  clips = await (await fetch("/api/clips")).json();
+  const list = $("list");
+  list.innerHTML = "";
+  if (!clips.length) list.innerHTML = '<div class="hint" style="padding:14px">まだありません</div>';
+  clips.forEach((c, i) => {
+    const d = document.createElement("div");
+    d.className = "clip" + (cur && cur.name === c.name ? " on" : "");
+    const when = new Date(c.info.flag_epoch_ms).toLocaleString();
+    const tagged = c.annotation && c.annotation.tags && c.annotation.tags.length ? " ・ 印あり" : "";
+    d.innerHTML = `<div></div><small>${when}${tagged}</small>`;
+    d.firstChild.textContent = c.info.app;
+    d.onclick = () => open(i);
+    list.appendChild(d);
+  });
+}
+
+function open(i) {
+  cur = clips[i];
+  ann = Object.assign(blank(), cur.annotation || {});
+  const raw = cur.info.frames.filter((f) => f.kind === "raw");
+  const any = raw[0] || cur.info.frames[0];
+  base = any ? { w: raw[0] ? raw[0].w : any.w * 2, h: raw[0] ? raw[0].h : any.h * 2 } : { w: 1, h: 1 };
+  if (!raw.length) kind = "screen";
+  // 先に全部のコマを読んでおく（再生をなめらかに）
+  cur.info.frames.forEach((f) => { new Image().src = `/clips/${cur.name}/${f.file}`; });
+  const fs = frames();
+  idx = fs.length ? fs.reduce((b, f, j) => (Math.abs(f.t_ms) < Math.abs(fs[b].t_ms) ? j : b), 0) : 0;
+  $("info").textContent = `${cur.info.app}（${cur.info.kind}）・窓 ${cur.info.window[2]}x${cur.info.window[3]}・`
+    + `記録 ${cur.info.trace_lines} 行・設定 ${JSON.stringify(cur.info.settings)}`;
+  $("note").value = ann.note || "";
+  $("status").textContent = "";
+  $("empty").style.display = "none";
+  if (!frameEl.parentNode) stage.appendChild(frameEl);
+  img.style.width = base.w + "px";
+  img.style.height = base.h + "px";
+  svg.setAttribute("viewBox", `0 0 ${base.w} ${base.h}`);
+  view.fitted = true;
+  load();
+  render();
+  fit();
+}
+
+// ---- 拡大・移動 ----
+function applyView() {
+  frameEl.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${view.s})`;
+  frameEl.classList.toggle("pixel", view.s >= 2);
+  $("zoom").textContent = Math.round(view.s * 100) + "%";
+}
+function fit() {
+  const r = stage.getBoundingClientRect();
+  const s = Math.min(r.width / base.w, r.height / base.h) * 0.98;
+  view = { s, tx: (r.width - base.w * s) / 2, ty: (r.height - base.h * s) / 2, fitted: true };
+  applyView();
+}
+function zoomAt(cx, cy, s) {
+  s = Math.min(16, Math.max(0.05, s));
+  view.tx = cx - (cx - view.tx) * s / view.s;
+  view.ty = cy - (cy - view.ty) * s / view.s;
+  view.s = s;
+  view.fitted = false;
+  applyView();
+}
+stage.addEventListener("wheel", (e) => {
+  if (!cur) return;
+  e.preventDefault();
+  const r = stage.getBoundingClientRect();
+  zoomAt(e.clientX - r.left, e.clientY - r.top, view.s * Math.exp(-e.deltaY * 0.0015));
+}, { passive: false });
+stage.addEventListener("contextmenu", (e) => e.preventDefault());
+stage.addEventListener("dblclick", () => cur && fit());
+stage.addEventListener("mousedown", (e) => {
+  if (!cur) return;
+  if (e.button === 1 || e.button === 2 || (e.button === 0 && e.altKey)) {
+    e.preventDefault();
+    pan = { x: e.clientX, y: e.clientY, tx: view.tx, ty: view.ty };
+    stage.classList.add("panning");
+  } else if (e.button === 0 && e.target.closest("svg")) {
+    drag = { a: toBase(e), el: rect([0, 0, 0, 0], "var(--mark)") };
+    svg.appendChild(drag.el);
+  }
+});
+window.addEventListener("mousemove", (e) => {
+  if (pan) {
+    view.tx = pan.tx + e.clientX - pan.x;
+    view.ty = pan.ty + e.clientY - pan.y;
+    view.fitted = false;
+    applyView();
+  } else if (drag) {
+    setRect(drag.el, norm(drag.a, toBase(e)));
+  }
+});
+window.addEventListener("mouseup", (e) => {
+  if (pan) { pan = null; stage.classList.remove("panning"); }
+  if (drag) {
+    const r = norm(drag.a, toBase(e));
+    drag = null;
+    const f = frames()[idx];
+    if (f && r[2] > 3 && r[3] > 3) ann.boxes.push({ frame: f.file, kind, t_ms: f.t_ms, rect: r.map(Math.round), text: "" });
+    render();
+  }
+});
+window.addEventListener("resize", () => { if (cur && view.fitted) fit(); });
+function toBase(e) {
+  const r = svg.getBoundingClientRect();
+  return [(e.clientX - r.left) * base.w / r.width, (e.clientY - r.top) * base.h / r.height];
+}
+function norm(a, b) { return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])]; }
+function rect(r, color) {
+  const el = document.createElementNS(SVG, "rect");
+  el.setAttribute("fill", "none"); el.setAttribute("stroke", color); el.setAttribute("stroke-width", "2");
+  el.setAttribute("vector-effect", "non-scaling-stroke");
+  setRect(el, r);
+  return el;
+}
+function setRect(el, r) { ["x", "y", "width", "height"].forEach((k, i) => el.setAttribute(k, r[i])); }
+
+// ---- 表示 ----
+function render() {
+  const fs = frames();
+  $("raw").classList.toggle("on", kind === "raw");
+  $("screen").classList.toggle("on", kind === "screen");
+  $("slider").max = Math.max(0, fs.length - 1);
+  $("slider").value = idx;
+  const tags = $("tags");
+  tags.innerHTML = "";
+  TAGS.forEach(([k, label]) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.className = ann && ann.tags.includes(k) ? "on" : "";
+    b.onclick = () => { if (!ann) return; ann.tags = ann.tags.includes(k) ? ann.tags.filter((t) => t !== k) : [...ann.tags, k]; render(); };
+    tags.appendChild(b);
+  });
+  if (!cur || !fs.length) return;
+  const f = fs[Math.min(idx, fs.length - 1)];
+  $("time").textContent = fmt(f.t_ms);
+  $("time").classList.toggle("flag", Math.abs(f.t_ms) <= 130);
+  const src = `/clips/${cur.name}/${f.file}`;
+  if (img.getAttribute("src") !== src) img.setAttribute("src", src);
+  // 四角: このコマの物は濃く、同じ時刻（±150 ms）のもう一方の絵の物は薄く
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  ann.boxes.forEach((b) => {
+    const same = b.frame === f.file;
+    if (!same && Math.abs(b.t_ms - f.t_ms) > 150) return;
+    const el = rect(b.rect, "var(--box)");
+    if (!same) el.setAttribute("stroke-dasharray", "6 4");
+    svg.appendChild(el);
+  });
+  renderSide();
+}
+
+function jumpTo(t, k) {
+  if (k && k !== kind) kind = k;
+  const fs = frames();
+  if (!fs.length) return;
+  idx = fs.reduce((b, f, j) => (Math.abs(f.t_ms - t) < Math.abs(fs[b].t_ms - t) ? j : b), 0);
+  render();
+}
+
+function renderSide() {
+  const marks = $("marks");
+  marks.innerHTML = ann.marks.length ? "" : "いまのコマで「この時刻に印」";
+  ann.marks.forEach((m, i) => {
+    const d = document.createElement("div");
+    d.className = "item";
+    const label = document.createElement("span");
+    label.textContent = `${fmt(m.t_ms)}（${m.kind === "raw" ? "訳なし" : "訳あり"}）`;
+    label.onclick = () => jumpTo(m.t_ms, m.kind);
+    const del = document.createElement("button");
+    del.textContent = "消す";
+    del.onclick = () => { ann.marks.splice(i, 1); render(); };
+    d.append(label, del);
+    marks.appendChild(d);
+  });
+  const boxes = $("boxes");
+  boxes.innerHTML = "";
+  ann.boxes.forEach((b, i) => {
+    const d = document.createElement("div");
+    d.className = "item";
+    const label = document.createElement("span");
+    label.textContent = fmt(b.t_ms);
+    label.onclick = () => jumpTo(b.t_ms, b.kind);
+    const text = document.createElement("input");
+    text.type = "text"; text.placeholder = "正しい原文（任意）"; text.value = b.text || "";
+    text.oninput = () => { b.text = text.value; };
+    const del = document.createElement("button");
+    del.textContent = "消す";
+    del.onclick = () => { ann.boxes.splice(i, 1); render(); };
+    d.append(label, text, del);
+    boxes.appendChild(d);
+  });
+}
+
+async function save() {
+  if (!cur) return;
+  ann.note = $("note").value;
+  ann.updated = Date.now();
+  ann.box_space = { w: base.w, h: base.h, note: "四角は訳なしの絵の大きさの座標" };
+  const r = await fetch(`/api/clips/${cur.name}/annotation`, { method: "POST", body: JSON.stringify(ann) });
+  $("status").textContent = r.ok ? "保存しました" : "保存できませんでした";
+  cur.annotation = JSON.parse(JSON.stringify(ann));
+  load();
+}
+
+function step(d) { const n = frames().length; if (!n) return; idx = Math.max(0, Math.min(n - 1, idx + d)); render(); }
+function play() {
+  if (timer) { clearTimeout(timer); timer = null; $("play").textContent = "▶"; return; }
+  $("play").textContent = "❚❚";
+  const tick = () => {
+    const fs = frames();
+    if (idx >= fs.length - 1) { timer = null; $("play").textContent = "▶"; return; }
+    const wait = Math.max(30, fs[idx + 1].t_ms - fs[idx].t_ms);
+    idx++; render();
+    timer = setTimeout(tick, wait);
+  };
+  timer = setTimeout(tick, 0);
+}
+function switchKind(k) {
+  if (!cur) return;
+  jumpTo((frames()[idx] || { t_ms: 0 }).t_ms, k);
+}
+
+$("raw").onclick = () => switchKind("raw");
+$("screen").onclick = () => switchKind("screen");
+$("play").onclick = play;
+$("slider").oninput = (e) => { idx = +e.target.value; render(); };
+$("markBtn").onclick = () => { const f = frames()[idx]; if (f && ann) { ann.marks.push({ t_ms: f.t_ms, kind, frame: f.file }); render(); } };
+$("fit").onclick = () => cur && fit();
+$("one").onclick = () => { if (!cur) return; const r = stage.getBoundingClientRect(); zoomAt(r.width / 2, r.height / 2, 1); };
+$("save").onclick = save;
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT") return;
+  if (e.key === "ArrowRight") step(1);
+  else if (e.key === "ArrowLeft") step(-1);
+  else if (e.key === " ") { e.preventDefault(); play(); }
+  else if (e.key === "m" || e.key === "M") $("markBtn").click();
+  else if (e.key === "0") cur && fit();
+  else if (e.key === "1") $("one").click();
+  else if (e.key === "Tab") { e.preventDefault(); switchKind(kind === "raw" ? "screen" : "raw"); }
+});
+load();
+</script>
+</body>
+</html>

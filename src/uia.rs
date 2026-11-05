@@ -48,9 +48,70 @@ pub struct UiaBlock {
     /// このブロックが見えている範囲（画面の座標）。文書の段落なら文書の見えている所（ブラウザなら表示域）、
     /// OCR なら窓の中身。消す・描く範囲はこの中に収め、はみ出す（表示域の端で切れている）ブロックは描かない
     pub clip: Option<Rect>,
+    /// OCR の行ごとに、検出器（K2）が同じ所に見つけた英語の行（`lines` と同じ数。K2 を使わなかったときは空）
+    pub hints: Vec<Option<LineHint>>,
+}
+
+/// 検出器（K2）が OCR の行と同じ所に見つけた英語の行の手がかり（M8）。座標は `UiaBlock::lines` と同じ。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineHint {
+    /// K2 の四辺形の外接矩形（字の上端〜下端。g・p・y の下の分をいつも含み、左右は x 高さの半分の余白を含む）
+    pub bounds: Rect,
+    /// 検出時の四隅と基線。矩形の互換経路とは別に保持する。
+    pub geometry: Option<crate::geom::LineGeometry>,
+    /// x 高さ（px）。行の中の字によらない（OCR の行の箱は、上・下の出っ張りが無い語で低くなる: ocean）
+    pub x_height: f32,
 }
 
 impl UiaBlock {
+    /// Keep the raster's metrics, but refresh its screen position and visible container.
+    pub fn relocate_to(&mut self, next: &Self) {
+        let (old, new) = (self.bounds(), next.bounds());
+        self.move_lines(new.x - old.x, new.y - old.y);
+        self.clip = next.clip;
+    }
+
+    /// Compare the material used for the displayed raster, ignoring a common translation.
+    /// Compare against the last *drawn* block so repeated subpixel changes cannot accumulate unnoticed.
+    pub fn raster_changed(&self, next: &Self) -> bool {
+        if self.font != next.font || self.fg != next.fg || self.ocr != next.ocr || self.lines.len() != next.lines.len()
+        {
+            return true;
+        }
+        let (a, b) = (self.bounds(), next.bounds());
+        let tolerance = if self.ocr { 1.0f32.max(a.h as f32 / self.lines.len().max(1) as f32 * 0.04) } else { 0.5 };
+        let differs = |x: f32, y: f32| (x - y).abs() > tolerance;
+        if self.lines.iter().zip(&next.lines).any(|(x, y)| {
+            differs(x.w as f32, y.w as f32)
+                || differs(x.h as f32, y.h as f32)
+                || differs((x.x - a.x) as f32, (y.x - b.x) as f32)
+                || differs((x.y - a.y) as f32, (y.y - b.y) as f32)
+        }) {
+            return true;
+        }
+        self.hints.iter().zip(&next.hints).any(|(old, new)| {
+            let (Some(old), Some(new)) = (old, new) else { return false };
+            if (old.x_height - new.x_height).abs() > 0.5f32.max(old.x_height * 0.04) {
+                return true;
+            }
+            let (Some(x), Some(y)) = (old.geometry, new.geometry) else { return false };
+            let (Some(xs), Some(ys)) = (x.size(), y.size()) else { return false };
+            let angle = (x.quad.angle() - y.quad.angle() + 180.0).rem_euclid(360.0) - 180.0;
+            angle.abs() > 1.0 || differs(xs[0], ys[0]) || differs(xs[1], ys[1])
+        })
+    }
+
+    /// 行（と K2 の手がかり）を (dx, dy) ずらす。
+    pub fn move_lines(&mut self, dx: i32, dy: i32) {
+        for r in self.lines.iter_mut().chain(self.hints.iter_mut().flatten().map(|h| &mut h.bounds)) {
+            r.x += dx;
+            r.y += dy;
+        }
+        for hint in self.hints.iter_mut().flatten() {
+            hint.geometry = hint.geometry.map(|g| g.translated(dx as f32, dy as f32));
+        }
+    }
+
     /// 全行を囲む矩形。
     pub fn bounds(&self) -> Rect {
         let x0 = self.lines.iter().map(|r| r.x).min().unwrap_or(0);
@@ -61,7 +122,85 @@ impl UiaBlock {
     }
 }
 
+/// UIA を読む係（別のスレッド）。読み取りのスレッドは結果を待たずに見張りを続ける（UIA が 1 回 0.9 秒かかる窓で、
+/// 見張りが 15 秒のうち 11 秒止まり、訳が動く字に付いていかなかった: 7 Days、2026-10-31）。
+pub struct Worker {
+    jobs: std::sync::mpsc::Sender<(isize, Rect, bool)>,
+    done: std::sync::mpsc::Receiver<(Rect, std::result::Result<Scan, String>, std::time::Duration)>,
+    /// 頼んで、まだ受け取っていない
+    busy: bool,
+    /// 届いて、まだ使っていない結果（読んだ窓の枠・結果・かかった時間）
+    ready: Option<(Rect, std::result::Result<Scan, String>, std::time::Duration)>,
+}
+
+impl Worker {
+    /// 係のスレッドを始める（その中で UIA を作る）。
+    pub fn start() -> std::result::Result<Self, String> {
+        let (jobs, rx) = std::sync::mpsc::channel::<(isize, Rect, bool)>();
+        let (tx, done) = std::sync::mpsc::channel();
+        let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("kasane-uia".into())
+            .spawn(move || {
+                let uia = match Uia::new() {
+                    Ok(u) => {
+                        let _ = ok_tx.send(Ok(()));
+                        u
+                    }
+                    Err(e) => {
+                        let _ = ok_tx.send(Err(format!("UI Automation を使えません: {e}")));
+                        return;
+                    }
+                };
+                for (h, frame, prefetch) in rx {
+                    let t = Instant::now();
+                    let r = uia.scan_with_prefetch(HWND(h as *mut _), frame, prefetch).map_err(|e| e.to_string());
+                    if tx.send((frame, r, t.elapsed())).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        ok_rx.recv().map_err(|e| e.to_string())??;
+        Ok(Self { jobs, done, busy: false, ready: None })
+    }
+
+    /// 読んでいなければ、窓 `h`（枠 `frame`）を読むよう頼む（待たない）。
+    pub fn request(&mut self, h: HWND, frame: Rect, prefetch: bool) {
+        if !self.busy && self.ready.is_none() && self.jobs.send((h.0 as isize, frame, prefetch)).is_ok() {
+            self.busy = true;
+        }
+    }
+
+    /// 結果が届いているか（届いていれば手元に移す）。
+    pub fn ready(&mut self) -> bool {
+        if let Ok(r) = self.done.try_recv() {
+            self.busy = false;
+            self.ready = Some(r);
+        }
+        self.ready.is_some()
+    }
+
+    /// 届いた結果を受け取る。
+    pub fn take(&mut self) -> Option<(Rect, std::result::Result<Scan, String>, std::time::Duration)> {
+        self.ready();
+        self.ready.take()
+    }
+}
+
+/// 窓の枠 `frame` の中に、UIA で読めた物（文字・文書・訳さない所・入力欄）が 1 つも無いか。窓の外の矩形は数えない
+/// （7 Days は、隠れた題名の帯のボタンを画面のはるか外 (-31991, -31991) に返していた）。
+pub fn nothing_in(s: &Scan, frame: Rect) -> bool {
+    let inside =
+        |r: &Rect| r.x < frame.x + frame.w && r.y < frame.y + frame.h && r.x + r.w > frame.x && r.y + r.h > frame.y;
+    s.blocks.iter().all(|b| !b.lines.iter().any(inside))
+        && !s.documents.iter().any(inside)
+        && !s.covered.iter().any(inside)
+        && !s.masked.iter().any(|(r, _)| inside(r))
+}
+
 /// 1 回の読み取りの結果。
+#[derive(Default)]
 pub struct Scan {
     pub blocks: Vec<UiaBlock>,
     /// 文書の見えている所のすぐ下の段落（先に訳しておく。画面には描かない）
@@ -207,6 +346,7 @@ impl Uia {
                     bg: None,
                     ocr: false,
                     clip: documents.iter().find(|d| contains_center(**d, r)).copied(),
+                    hints: Vec::new(),
                 });
             }
             // ボタンの並びを段落として読んだもの（「Sync nowView historyCancel」）は捨てる
@@ -293,6 +433,7 @@ impl Uia {
                         bg,
                         ocr: false,
                         clip: Some(view),
+                        hints: Vec::new(),
                     });
                 }
             } else if seen {
@@ -307,7 +448,17 @@ impl Uia {
                         let (font, fg, bg, heading) = self.attributes(&p);
                         if !font.as_ref().is_some_and(|f| is_monospace(&f.family) && !looks_like_prose(&text)) {
                             let role = if heading { "heading" } else { "text" };
-                            ahead.push(UiaBlock { role, text, lines, font, fg, bg, ocr: false, clip: None });
+                            ahead.push(UiaBlock {
+                                role,
+                                text,
+                                lines,
+                                font,
+                                fg,
+                                bg,
+                                ocr: false,
+                                clip: None,
+                                hints: Vec::new(),
+                            });
                         }
                     }
                 } else if unseen >= 8 || lines.first().is_some_and(|l| l.y > view.y + view.h) {
@@ -373,6 +524,7 @@ impl Uia {
                 bg: None,
                 ocr: false,
                 clip: Some(view),
+                hints: Vec::new(),
             });
         }
         Ok(())
@@ -706,6 +858,93 @@ fn overlap(a: Rect, b: Rect) -> f32 {
 }
 
 #[cfg(test)]
+mod hint_tests {
+    use super::*;
+
+    fn test_block() -> UiaBlock {
+        let r = Rect { x: 100, y: 100, w: 200, h: 20 };
+        UiaBlock {
+            role: "text",
+            text: "Settings".into(),
+            lines: vec![r],
+            font: None,
+            fg: None,
+            bg: None,
+            ocr: true,
+            clip: None,
+            hints: vec![Some(LineHint {
+                bounds: r,
+                x_height: 10.0,
+                geometry: Some(crate::geom::LineGeometry {
+                    quad: crate::geom::Quad::from_rect(r),
+                    baseline: [[100.0, 116.0], [300.0, 116.0]],
+                }),
+            })],
+        }
+    }
+
+    #[test]
+    fn geometry_survives_movement_and_observation_coordinates() {
+        let mut b = test_block();
+        b.move_lines(-300, 17);
+        let hint = b.hints[0].unwrap();
+        assert_eq!(hint.geometry.unwrap().baseline, [[-200.0, 133.0], [0.0, 133.0]]);
+        let frame = Rect { x: -220, y: 100, w: 1000, h: 600 };
+        let observed = crate::observe::Observation::from_block(&b, 9, frame, 1.25);
+        assert_eq!(observed.lines[0], hint.geometry.unwrap().quad.translated(220.0, -100.0));
+        assert_eq!(observed.quad, observed.lines[0]);
+    }
+
+    #[test]
+    fn raster_tracks_size_and_font_changes_but_not_movement_or_small_noise() {
+        let b = test_block();
+        let mut moved = b.clone();
+        moved.move_lines(900, -80);
+        assert!(!b.raster_changed(&moved));
+        let mut noisy = b.clone();
+        noisy.lines[0].h += 1;
+        noisy.hints[0].as_mut().unwrap().x_height += 0.4;
+        assert!(!b.raster_changed(&noisy));
+        noisy.lines[0].h += 1;
+        assert!(b.raster_changed(&noisy));
+        let mut scaled = b.clone();
+        scaled.lines[0].w *= 2;
+        scaled.lines[0].h *= 2;
+        assert!(b.raster_changed(&scaled));
+        let mut font = b.clone();
+        font.font = Some(Font { size_pt: 16.0, ..Default::default() });
+        assert!(b.raster_changed(&font));
+        // A changed K2 thickness matters even when the OCR box itself does not change.
+        let mut taller = b.clone();
+        taller.hints[0].as_mut().unwrap().x_height = 12.0;
+        assert!(b.raster_changed(&taller));
+        let mut relocated = b.clone();
+        relocated.relocate_to(&moved);
+        assert_eq!(relocated.hints, moved.hints);
+        assert!(!b.raster_changed(&relocated));
+    }
+
+    #[test]
+    fn moving_a_block_moves_its_k2_hints() {
+        let r = Rect { x: 10, y: 20, w: 30, h: 10 };
+        let mut b = UiaBlock {
+            role: "line",
+            text: "x".into(),
+            lines: vec![r],
+            font: None,
+            fg: None,
+            bg: None,
+            ocr: true,
+            clip: None,
+            hints: vec![Some(LineHint { bounds: r, geometry: None, x_height: 5.0 }), None],
+        };
+        b.move_lines(3, -4);
+        assert_eq!(b.lines[0], Rect { x: 13, y: 16, w: 30, h: 10 });
+        assert_eq!(b.hints[0].map(|h| h.bounds), Some(Rect { x: 13, y: 16, w: 30, h: 10 }));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -743,6 +982,7 @@ mod tests {
                 bg: None,
                 ocr: false,
                 clip: None,
+                hints: Vec::new(),
             },
             UiaBlock {
                 role: "button",
@@ -753,6 +993,7 @@ mod tests {
                 bg: None,
                 ocr: false,
                 clip: None,
+                hints: Vec::new(),
             },
         ];
         dedup(&mut v);

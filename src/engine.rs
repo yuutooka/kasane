@@ -5,6 +5,7 @@
 //! | Claude（常駐の `claude -p`、Haiku 4.5） | 95.2 | 最初の訳まで約 1 秒、ブロックごとに届く | サブスクの利用枠を使う |
 //! | DeepL Free（文脈つき） | 94.7 | 1 画面 約 1 秒、全部まとめて届く | 無料版は送った文が保存されうる |
 //! | Sarashina（sarashina3-translate） | 未測定 | 1 画面 0.5〜1.4 秒、まとめて届く | 無料版は送った文が学習に使われる |
+//! | Azure AI Translator（F0） | 未測定。文は自然、短い札は苦手 | 1 画面 0.2〜0.5 秒、まとめて届く | 月 200 万字まで無料。送った文は保存されない |
 //! | ローカル（`local`: Hy-MT2-1.8B） | 68.2 | 短い札 0.2 秒、文 1〜2 秒 | ネットに送らない（local.rs） |
 //! | ローカル（`local-quality`: Hy-MT2-7B） | 86.2 | 1 画面 8 秒前後 | 〃 |
 //! | Mock | – | すぐ | 自動テスト用。決まった訳を返す |
@@ -78,16 +79,17 @@ pub trait Engine: Send {
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String>;
 }
 
-/// 名前からエンジンを作る（claude / deepl / sarashina / local / local-npu / local-quality / mock）。
+/// 名前からエンジンを作る（claude / deepl / sarashina / azure / local / local-npu / local-quality / mock）。
 pub fn create(name: &str) -> Result<Box<dyn Engine>, String> {
     match name {
         "claude" => Ok(Box::new(Claude::new()?)),
         "deepl" => Ok(Box::new(DeepL::new()?)),
         "sarashina" => Ok(Box::new(Sarashina::new()?)),
+        "azure" => Ok(Box::new(Azure::new()?)),
         "mock" => Ok(Box::new(Mock)),
         local if crate::local::is_local(local) => Ok(Box::new(crate::local::Local::new(local)?)),
         other => Err(format!(
-            "知らないエンジンです: {other}（claude / deepl / sarashina / local / local-npu / local-quality / mock）"
+            "知らないエンジンです: {other}（claude / deepl / sarashina / azure / local / local-npu / local-quality / mock）"
         )),
     }
 }
@@ -343,6 +345,90 @@ fn batches(lens: &[usize], max: usize) -> Vec<std::ops::Range<usize>> {
         start = end;
     }
     out
+}
+
+// ---- Azure AI Translator ----
+
+/// Azure AI Translator（`/translate`、v3）。F0 は月 200 万字まで無料で、送った文は保存されない（Microsoft の説明）。
+/// - 1 回に 1,000 件・5 万字まで送れるので、画面のブロックをまとめて送る（22 件で 0.2〜0.5 秒）。
+/// - 文脈・役割・丁寧さは渡せない。短い札を取り違えやすい（View → 眺め、Settings → 舞台設定、OK → わかった）。
+///   HTML の訳さない印で「〜ボタン」などの文脈を付けても、良くならなかった（救うな・貯めるな、になった）。
+/// - キーは `AZURE_TRANSLATOR_KEY`、地域は `AZURE_TRANSLATOR_REGION`（地域のキーなら要る。無ければ global）。
+pub struct Azure {
+    key: String,
+    region: String,
+}
+
+const AZURE_HOST: &str = "api.cognitive.microsofttranslator.com";
+const AZURE_PATH: &str = "/translate?api-version=3.0&from=en&to=ja";
+/// 1 回に送る文字数（上限 5 万字）と件数（上限 1,000 件）
+const AZURE_MAX_CHARS: usize = 45_000;
+const AZURE_MAX_ITEMS: usize = 1000;
+
+impl Azure {
+    pub fn new() -> Result<Self, String> {
+        let key = net::user_env("AZURE_TRANSLATOR_KEY").ok_or("環境変数 AZURE_TRANSLATOR_KEY がありません")?;
+        let region = net::user_env("AZURE_TRANSLATOR_REGION").unwrap_or_else(|| "global".into());
+        Ok(Self { key, region })
+    }
+
+    fn post(&self, texts: &[&str]) -> Result<Vec<String>, String> {
+        let body = Value::Array(texts.iter().map(|t| json!({ "Text": t })).collect()).to_string();
+        let headers =
+            [("Ocp-Apim-Subscription-Key", self.key.as_str()), ("Ocp-Apim-Subscription-Region", self.region.as_str())];
+        for _ in 0..3 {
+            let (status, resp) = net::post_json(AZURE_HOST, AZURE_PATH, &headers, &body)?;
+            match status {
+                200 => {
+                    let v: Value = serde_json::from_str(&resp).map_err(|e| format!("Azure の応答を読めません: {e}"))?;
+                    let list = v.as_array().ok_or("Azure の応答が並びではありません")?;
+                    return Ok(list
+                        .iter()
+                        .map(|item| item["translations"][0]["text"].as_str().unwrap_or("").to_string())
+                        .collect());
+                }
+                // 1 分あたりの字数の上限: 少し待ってからもう一度
+                429 => std::thread::sleep(Duration::from_secs(2)),
+                _ => {
+                    return Err(format!(
+                        "Azure がエラーを返しました（{status}）: {}",
+                        resp.chars().take(200).collect::<String>()
+                    ))
+                }
+            }
+        }
+        Err("Azure の字数の上限に届いています（しばらく待ってください）".into())
+    }
+}
+
+impl Engine for Azure {
+    fn name(&self) -> &'static str {
+        "azure"
+    }
+
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+        // ブロックの中の改行は空白にする（改行のまま送ると、行ごとに訳してつなぐので語順が崩れる:
+        // 「設定を同期するにはサインインしてくださいデバイス間で。」）
+        let todo: Vec<(u32, String)> = req
+            .blocks
+            .iter()
+            .filter(|b| !b.ctx)
+            .map(|b| (b.id, one_line(&b.text)))
+            .filter(|(_, t)| !t.is_empty())
+            .collect();
+        let lens: Vec<usize> = todo.iter().map(|(_, t)| t.chars().count()).collect();
+        for range in batches(&lens, AZURE_MAX_CHARS) {
+            for chunk in todo[range].chunks(AZURE_MAX_ITEMS) {
+                let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
+                for ((id, _), ja) in chunk.iter().zip(self.post(&texts)?) {
+                    if !ja.is_empty() {
+                        on(&[*id], &ja, false);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---- Claude（常駐の claude -p） ----

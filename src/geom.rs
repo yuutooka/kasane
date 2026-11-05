@@ -6,6 +6,9 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetTopWindow, GetWindow, GetWindowRect, GW_HWNDNEXT};
 
+mod text;
+pub use text::{LineGeometry, Quad, TextPlane};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,

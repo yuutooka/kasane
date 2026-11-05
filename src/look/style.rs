@@ -50,7 +50,14 @@ fn pct(v: &mut [f32], q: f32) -> f32 {
 /// `ink` = undilated text mask (residual mask) of the region; `bg_at` = background model.
 pub fn estimate(img: &Rgb, ink: &[u8], inner: Bx, bg_at: impl Fn(usize, usize) -> [f32; 3]) -> TextStyle {
     let (w, h) = (img.w, img.h);
-    let (x0, y0, x1, y1) = inner;
+    // 取り込み範囲の端では、analysis の右端・下端だけが画面外へ丸められることがある。その場合でも
+    // inner は元の座標系のままなので、ここで必ず実画素の範囲に収める。候補領域を広げた Normal 配置でも
+    // 文字スタイル推定の添字が取り込み画像の外へ出ないようにする。
+    let x0 = inner.0.min(w.saturating_sub(1));
+    let y0 = inner.1.min(h.saturating_sub(1));
+    let x1 = inner.2.min(w).max(x0 + 1);
+    let y1 = inner.3.min(h).max(y0 + 1);
+    let inner = (x0, y0, x1, y1);
     // --- colour ---
     let mut lc = Vec::new();
     for y in y0..y1 {
@@ -374,4 +381,20 @@ pub fn looks_cleartype(img: &Rgb, mask: &[u8], bg: [f32; 3], fg: [f32; 3]) -> (b
     }
     let score = s / n.max(1.0);
     (score > 0.06, score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_clips_an_inner_box_when_capture_ends_at_the_analysis_edge() {
+        // 字の箱は y=6 までを指すが、実際に取り込めた analysis は 5 行だけという、画面端の候補配置を再現する。
+        let img = Rgb { w: 8, h: 5, px: vec![[220.0, 220.0, 220.0]; 8 * 5] };
+        let mut ink = vec![0; 8 * 5];
+        ink[4 * 8 + 3] = 1;
+        let style = estimate(&img, &ink, (1, 1, 7, 6), |_, _| [220.0, 220.0, 220.0]);
+        assert!(!style.lines.is_empty());
+        assert!(style.lines.iter().all(|line| line.bottom <= img.h && line.right <= img.w));
+    }
 }

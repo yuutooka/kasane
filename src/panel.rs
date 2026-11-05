@@ -124,6 +124,8 @@ pub struct Fit {
 /// どの手でも入らないときの最後の手（settings.json の `fallback`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fallback {
+    /// 通常の扱い: 縮小・改行・空き領域への配置換えを使って訳を見せる
+    Normal,
     /// 吹き出しで見せる（英語に印を付け、マウスを乗せると和訳）
     Note,
     /// 英語のまま
@@ -134,7 +136,7 @@ pub enum Fallback {
 
 impl Default for Fit {
     fn default() -> Self {
-        Self { shrink: true, min_scale: 0.7, extend: true, wrap: true, fallback: Fallback::Note }
+        Self { shrink: true, min_scale: 0.7, extend: true, wrap: true, fallback: Fallback::Normal }
     }
 }
 
@@ -186,6 +188,7 @@ impl Fit {
             f.wrap = b;
         }
         match v["fallback"].as_str() {
+            Some("normal") => f.fallback = Fallback::Normal,
             Some("english") => f.fallback = Fallback::English,
             Some("note") => f.fallback = Fallback::Note,
             Some("here") => f.fallback = Fallback::Here,
@@ -210,12 +213,23 @@ pub struct Options {
     pub pending: bool,
     /// 訳の文字の大きさ（元の文字に対する比率。1.0 が標準）
     pub scale: f32,
+    /// 和文の em を小さくして、英字と見かけの高さを近づける（明示的に選んだときだけ）。
+    pub match_original_size: bool,
     /// 録画・スクリーンショット・画面共有に訳を写す（標準は写さない: 元の画面だけが写る）
     pub capture: bool,
     /// 文書の見えている所のすぐ下の段落を、スクロールする前に訳しておく（UIA で読める文書だけ。翻訳の量が増える）
     pub prefetch: bool,
     /// 訳を片付けるとき、短くフェードする（切ればすぐ消す）
     pub fade_out: bool,
+    /// 自作の検出器 K2（NPU）で、窓全体の OCR が読み落とした英語の行を見つけて読み直す（M8。NPU が無ければ何もしない）
+    pub k2: bool,
+    /// 開発用: K2 の形状を使って単行の傾斜描画を試す。
+    pub tilted_text: bool,
+    /// 開発用の審判（judge.rs）: 訳を重ねた画面を K2 で見て、おかしそうな画面を残す（標準は切ってある。`capture` も要る）
+    pub judge: bool,
+    /// 全力（lag.rs）: ほかのプロセスを気にせず、見張り・読み直しの間隔を詰め、取り込みは毎フレーム、タイマー 1 ms・
+    /// 優先度「高」（標準は切ってある）
+    pub all_out: bool,
     /// 学習の組を貯める（learn.rs。標準は切ってある）
     pub learn: Learn,
 }
@@ -286,8 +300,13 @@ impl Default for Options {
             motion: Motion::Smooth,
             pending: true,
             scale: 1.0,
+            match_original_size: false,
             capture: false,
             prefetch: true,
+            k2: true,
+            tilted_text: false,
+            judge: false,
+            all_out: false,
             fade_out: true,
             learn: Learn::default(),
         }
@@ -315,7 +334,8 @@ pub fn set_options(o: Options) {
 
 /// settings.json から読む（無い項目は標準のまま）。
 pub fn load_options() -> Options {
-    let d = Options::default();
+    let mut d = Options::default();
+    d.tilted_text = std::env::var("KASANE_TILTED_TEXT").as_deref() == Ok("rotate");
     let Some(v) = read("settings.json") else { return d };
     let modes: Vec<Mode> = v["modes"]
         .as_array()
@@ -342,9 +362,14 @@ pub fn load_options() -> Options {
         },
         pending: v["pending"].as_bool().unwrap_or(d.pending),
         scale: v["scale"].as_f64().map(|s| (s as f32).clamp(0.6, 1.5)).unwrap_or(d.scale),
+        match_original_size: v["match_original_size"].as_bool().unwrap_or(d.match_original_size),
         capture: v["capture"].as_bool().unwrap_or(d.capture),
         prefetch: v["prefetch"].as_bool().unwrap_or(d.prefetch),
         fade_out: v["fade_out"].as_bool().unwrap_or(d.fade_out),
+        k2: v["k2"].as_bool().unwrap_or(d.k2),
+        tilted_text: v["tilted_text"].as_bool().unwrap_or(d.tilted_text),
+        judge: v["judge"].as_bool().unwrap_or(d.judge) || std::env::var_os("KASANE_JUDGE").is_some(),
+        all_out: v["all_out"].as_bool().unwrap_or(d.all_out),
         learn: Learn::from_settings(&v),
     }
 }
@@ -364,8 +389,9 @@ mod tests {
     #[test]
     fn fit_defaults_use_everything_at_once() {
         let f = Fit::from_settings(&json!({}));
-        assert!(f.shrink && f.extend && f.wrap && f.fallback == Fallback::Note);
+        assert!(f.shrink && f.extend && f.wrap && f.fallback == Fallback::Normal);
         assert_eq!(f.min_scale, 0.7);
+        assert_eq!(Fit::from_settings(&json!({"fallback": "normal"})).fallback, Fallback::Normal);
         assert_eq!(Fit::from_settings(&json!({"fallback": "here"})).fallback, Fallback::Here);
     }
 
@@ -393,5 +419,6 @@ mod tests {
     fn style_shape_and_motion_have_defaults() {
         let d = Options::default();
         assert_eq!((d.style, d.shape, d.motion), (Style::InPlace, Shape::Soft, Motion::Smooth));
+        assert!(!d.match_original_size);
     }
 }

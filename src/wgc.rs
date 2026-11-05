@@ -87,9 +87,13 @@ pub struct WindowCapture {
     dirty: Option<Vec<Rect>>,
     /// 読み戻した枚数
     count: u64,
+    /// 全力（lag.rs）: 毎フレーム届けてもらい、プールがいっぱいでも待たない
+    fast: bool,
 }
 
 static BORDERLESS: Once = Once::new();
+/// 届く間隔の下限（100 ns 単位。50 ms）
+const MIN_INTERVAL_100NS: i64 = 500_000;
 
 impl WindowCapture {
     /// 窓 `hwnd` の取り込みを始める。COM（MTA）を初期化したスレッドで呼ぶ。
@@ -131,8 +135,8 @@ impl WindowCapture {
             let _ = session.SetIsBorderRequired(false);
             let _ = session.SetIsCursorCaptureEnabled(false);
             let _ = session.SetIncludeSecondaryWindows(false);
-            // 60 fps も要らない。届く間隔の下限 50 ms（100 ns 単位）
-            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 500_000 });
+            // 60 fps も要らない。届く間隔の下限 50 ms（全力の設定では毎フレーム: `set_fast`）
+            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: MIN_INTERVAL_100NS });
             // 変わった所を知らせてもらう（絵はいつも全体が届く）
             let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
             session.StartCapture()?;
@@ -148,6 +152,7 @@ impl WindowCapture {
                 last: None,
                 dirty: None,
                 count: 0,
+                fast: false,
             })
         }
     }
@@ -175,6 +180,15 @@ impl WindowCapture {
         self.last.as_ref()
     }
 
+    /// 全力の設定を当てる（毎フレーム届けてもらう。切れば 50 ms ごと）。変わったときだけ何かする。
+    pub fn set_fast(&mut self, fast: bool) {
+        if self.fast != fast {
+            self.fast = fast;
+            let every = if fast { 0 } else { MIN_INTERVAL_100NS };
+            let _ = self.session.SetMinUpdateInterval(TimeSpan { Duration: every });
+        }
+    }
+
     /// 新しい絵が届いていれば読み戻して true（待たない）。
     pub fn poll(&mut self) -> bool {
         self.drain().unwrap_or(false)
@@ -190,8 +204,10 @@ impl WindowCapture {
             taken += 1;
         }
         if taken >= 2 {
-            // プールがいっぱいだった（その間の変化を取りこぼしている）: 次の 1 枚を少しだけ待つ
-            std::thread::sleep(Duration::from_millis(40));
+            // プールがいっぱいだった（その間の変化を取りこぼしている）: 次の 1 枚を少しだけ待つ（全力では待たない）
+            if !self.fast {
+                std::thread::sleep(Duration::from_millis(40));
+            }
             while let Ok(f) = self.pool.TryGetNextFrame() {
                 self.add_dirty(&f);
                 newest = Some(f);

@@ -20,6 +20,7 @@ pub enum Shape {
 /// 地を作り直すのに要る物（最初に描いたときに決める）。座標は取り込んだ範囲（w x h）の中。
 #[derive(Clone)]
 pub struct Recipe {
+    pub oriented: Option<super::oriented::Spec>,
     pub w: usize,
     pub h: usize,
     /// 地の形（0〜255 の不透明度）
@@ -316,6 +317,9 @@ pub fn careful(px: &[u8], r: &Recipe) -> Rgb {
 
 /// 地を作り直す（`careful` ならじっくりの地、そうでなければすぐの地）。premultiplied BGRA。
 pub fn rebuild(px: &[u8], r: &Recipe, careful_fill: bool) -> Vec<u8> {
+    if let Some(spec) = &r.oriented {
+        return super::oriented::rebuild(px, r, spec).unwrap_or_default();
+    }
     let c = if careful_fill {
         careful(px, r)
     } else {
@@ -423,6 +427,7 @@ mod tests {
     fn a_quick_ground_follows_the_new_background_and_careful_matches_the_flat_one() {
         let (px, mask) = picture(120);
         let r = Recipe {
+            oriented: None,
             w: W,
             h: H,
             shape: shape(&input(&mask, Shape::Soft, &[])),

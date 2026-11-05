@@ -46,6 +46,8 @@ pub struct Rendered {
     pub painted: Painted,
     /// 取り込んだ範囲（画面の座標）
     pub region: Rect,
+    /// 透明な取り込み余白を除いた、実際に表示する和文の矩形（画面座標）。
+    pub footprint: Rect,
     /// 取り込んだときの画素（あとで背景が変わったかを確かめる）
     pub pixels: Vec<u8>,
     /// 元の字の画素（取り込んだ範囲の大きさ、1 = 字。look::render::Painted::ink）
@@ -68,6 +70,10 @@ pub struct Input<'a> {
     pub web: bool,
     /// いま見えている文字の矩形（訳すもの・訳さないもの。画面の座標）。消す範囲・伸ばす範囲を隣の文字にかけない
     pub obstacles: &'a [Rect],
+    /// すでに表示している和文の実際の矩形（画面の座標）。Normal の候補はこれを避ける。
+    pub occupied: &'a [Rect],
+    /// 同じ訳を差し替える前の位置。Normal の候補を急に飛ばしすぎないために使う。
+    pub previous: Option<Rect>,
     pub options: &'a Options,
     /// これまでに、部品の中に文字の箱が見つからなかった回数
     pub tries: u8,
@@ -95,6 +101,44 @@ pub struct Paint {
     painter: Painter,
 }
 
+fn intersects(a: Rect, b: Rect) -> bool {
+    let c = clip(a, b);
+    c.w > 0 && c.h > 0
+}
+
+fn same_source(line: &Rect, other: &Rect) -> bool {
+    let c = clip(*line, *other);
+    c.w > 0 && c.h > 0 && c.w * c.h * 2 >= (line.w * line.h).min(other.w * other.h)
+}
+
+fn cover(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w).max(b.x + b.w);
+    let y1 = (a.y + a.h).max(b.y + b.h);
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// 透明な余白を除いた、和文の画素範囲（左上を含み右下を含まない）。
+fn alpha_bounds(pixels: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut x0 = w;
+    let mut y0 = h;
+    let mut x1 = 0;
+    let mut y1 = 0;
+    for y in 0..h {
+        for x in 0..w {
+            if pixels[(y * w + x) * 4 + 3] < 48 {
+                continue;
+            }
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+}
+
 impl Paint {
     pub fn new() -> Result<Self, String> {
         Ok(Self { painter: Painter::new().map_err(|e| format!("描画の準備ができません: {e}"))? })
@@ -105,10 +149,82 @@ impl Paint {
         &self.painter
     }
 
-    /// 1 ブロックを描く（取り込み → 消す → 詰める → 描く）。縮める・行を増やす・右へ伸ばす・下へ伸ばすは、
-    /// 描くときに 1 回で同時に探す（look::render）。ここでは伸ばしてよい所まで取り込んで渡す。
+    /// 1 ブロックを描く（取り込み → 消す → 詰める → 描く）。Normal は完成済みの絵を動かさず、
+    /// 描画前に原位置と空き領域の候補を決め、それぞれに対応する取り込み範囲で描く。
     pub fn block(&self, i: &Input) -> Result<Rendered, Missed> {
-        let (spill, right) = room(i.block, i.frame, i.scale, i.obstacles, i.options);
+        if i.options.tilted_text
+            && i.block.hints.iter().flatten().filter_map(|h| h.geometry).any(|g| g.quad.angle().abs() >= 6.0)
+        {
+            return self.tilted(i);
+        }
+        let conflict = |r: Rect| {
+            i.occupied.iter().any(|other| intersects(r, *other))
+                || i.obstacles
+                    .iter()
+                    .any(|other| !i.block.lines.iter().any(|line| same_source(line, other)) && intersects(r, *other))
+        };
+        let no_fit = |r: Rect| {
+            let other = i.occupied.iter().find(|other| intersects(r, **other)).or_else(|| {
+                i.obstacles
+                    .iter()
+                    .find(|other| !i.block.lines.iter().any(|line| same_source(line, other)) && intersects(r, **other))
+            });
+            let detail = other.map_or_else(String::new, |other| {
+                format!(
+                    "text=[{},{},{},{}] other=[{},{},{},{}]",
+                    r.x, r.y, r.w, r.h, other.x, other.y, other.w, other.h
+                )
+            });
+            Missed::new(Miss::NoFit, "translation_overlap", "ほかの文字と重なるため、その場には描かない", detail)
+        };
+        if i.options.fit.fallback != crate::panel::Fallback::Normal {
+            let r = self.block_at(i, None, i.options.fit.fallback == crate::panel::Fallback::Here)?;
+            return if i.options.fit.fallback == crate::panel::Fallback::Here || !conflict(r.footprint) {
+                Ok(r)
+            } else {
+                Err(no_fit(r.footprint))
+            };
+        }
+
+        // 収まる元位置は一度だけ描く。候補ごとの背景解析・D2D 描画を毎回走らせない。
+        match self.block_at(i, None, false) {
+            Ok(r) if !conflict(r.footprint) => return Ok(r),
+            Err(e) if e.miss != Miss::NoFit => return Err(e),
+            _ => {}
+        }
+        let candidates = normal_candidates(i);
+        let mut unavailable = None;
+        // 距離と前回位置で安い順に試し、最初に収まった所を使う。
+        for &layout in &candidates {
+            match self.block_at(i, Some(layout), false) {
+                Ok(r) if !conflict(r.footprint) => return Ok(r),
+                Err(e) if e.miss == Miss::Later => unavailable = Some(e),
+                _ => {}
+            }
+        }
+        // 空き候補を先に縮めて試す。強制組版でも、候補の外や他の文字との重なりは許さない。
+        for &layout in &candidates {
+            match self.block_at(i, Some(layout), true) {
+                Ok(r) if !conflict(r.footprint) => return Ok(r),
+                Err(e) if e.miss == Miss::Later => unavailable = Some(e),
+                _ => {}
+            }
+        }
+        // 候補の一部を取り込めなかった場合は、空きがないとはまだ言えない。
+        // 他の窓に隠れた候補が見えるまで待ち、元位置へ重ねて描く最後の手は使わない。
+        if let Some(e) = unavailable {
+            return Err(e);
+        }
+        // 画面全体に空きがない場合にも訳を消さない、という Normal の最後の手。
+        // Here と同じく元位置に出すが、候補探索を尽くした場合だけ。制限は fit の記録に残す。
+        let mut r = self.block_at(i, None, true)?;
+        r.painted.fit.push_str(" normal_crowded");
+        Ok(r)
+    }
+
+    fn block_at(&self, i: &Input, target: Option<Rect>, force: bool) -> Result<Rendered, Missed> {
+        let (spill, right) =
+            if target.is_some() { (0, 0) } else { room(i.block, i.frame, i.scale, i.obstacles, i.options) };
         let b = i.block;
         let (frame, scale) = (i.frame, i.scale);
         // 文書の段落と OCR の行は、行の矩形がそのまま文字の箱
@@ -121,6 +237,10 @@ impl Paint {
             let line_h = bounds.h as f32 / b.lines.len().max(1) as f32;
             let (up, down) = ((0.08 * line_h) as i32, (0.3 * line_h) as i32);
             bounds = Rect { x: bounds.x, y: bounds.y - up, w: bounds.w, h: bounds.h + up + down };
+            // K2 の四辺形（字の上端〜下端）の上下まで広げる（左右は変えない: 左のアイコンを消さないため）
+            for h in b.hints.iter().flatten() {
+                bounds = taller(bounds, h.bounds);
+            }
         }
         // ボタンとタブは面（枠線の内側）で消す。それ以外は周りの地（0.6 em 以上の余白）で消す
         let face = matches!(b.role, "button" | "tab");
@@ -165,7 +285,7 @@ impl Paint {
         }
         // 背景と書式を推し量る範囲は、伸ばしてよい所を足す前のもの（文字の箱 + 余白）。取り込むのは、伸ばして
         // よい所まで含めた広い範囲
-        let (standard, region) = if face {
+        let (standard, mut region) = if face {
             let r = expand(own, -((2.0 * scale).round() as i32));
             (clip(r, area), clip(Rect { w: r.w + right, h: r.h + spill, ..r }, area))
         } else {
@@ -173,6 +293,11 @@ impl Paint {
             let wide_down = if spill > 0 { pad + spill } else { down };
             (clip(r, area), clip(Rect { w: r.w + right, h: own.h + up + wide_down, ..r }, area))
         };
+        if let Some(target) = target {
+            // 原文を消す分析範囲と、訳を置く候補を同じ一枚の取り込みに含める。
+            // 後から DirectComposition の座標だけをずらさないため、ground・recipe・監視用 sample もこの座標系になる。
+            region = clip(cover(region, target), area);
+        }
         if region.w < 8 || region.h < 8 || own.w < 4 {
             let detail = format!("region={}x{} own_w={}", region.w, region.h, own.w);
             return Err(Missed::new(Miss::Fail, "too_small", "小さすぎる", detail));
@@ -199,11 +324,33 @@ impl Paint {
         } else {
             let o = rel(own);
             let margin = if face { 0 } else { o.0.min(o.1).min(w - o.2).min(h - o.3).max(1) };
-            let Some(ink) = render::ink_box(&pixels, w, h, margin, 3) else {
-                // 何回やっても見つからなければ、その場には描かず吹き出しで見せる
-                let n = i.tries + 1;
-                let miss = if n >= 3 { Miss::NoFit } else { Miss::Later };
-                return Err(Missed::new(miss, "no_ink_box", "部品の中に文字の箱が見つからない", format!("tries={n}")));
+            // 移設候補まで含む大きな取り込みから、別のラベルを「元の字」と誤認しない。
+            let source_pixels;
+            let source_ink = if target.is_some() {
+                let (x0, y0, x1, y1) = rel(standard);
+                source_pixels = (y0..y1)
+                    .flat_map(|y| pixels[(y * w + x0) * 4..(y * w + x1) * 4].iter().copied())
+                    .collect::<Vec<_>>();
+                render::ink_box(&source_pixels, x1 - x0, y1 - y0, margin, 3)
+                    .map(|(a, b, c, d)| (a + x0, b + y0, c + x0, d + y0))
+            } else {
+                render::ink_box(&pixels, w, h, margin, 3)
+            };
+            let ink = match source_ink {
+                Some(ink) => ink,
+                // Normal の最後の手は訳を消さない。文字の外接箱だけが取れない部品でも、候補領域を
+                // 取り込んだ状態で部品の文字箱を使い、原文の位置に訳を出す。
+                None if force => o,
+                None => {
+                    let n = i.tries + 1;
+                    let miss = if n >= 3 { Miss::NoFit } else { Miss::Later };
+                    return Err(Missed::new(
+                        miss,
+                        "no_ink_box",
+                        "部品の中に文字の箱が見つからない",
+                        format!("tries={n}"),
+                    ));
+                }
             };
             let side = (0.3 * em) as usize;
             let layout = if face {
@@ -215,20 +362,29 @@ impl Paint {
             };
             (ink, layout)
         };
+        let source_height = layout.3 - layout.1;
         // はみ出してよい分だけ、和文を置く箱を下に伸ばす（取り込んだ範囲まで）
         let spill_px = if spill > 0 { (spill as usize).min(h.saturating_sub(layout.3)) } else { 0 };
         layout.3 += spill_px;
         let right_px = if right > 0 { (right as usize).min(w.saturating_sub(layout.2)) } else { 0 };
         layout.2 += right_px;
+        if let Some(target) = target {
+            layout = rel(expand(target, -4));
+        }
         // 文字の行の箱（消す処理は、これに触れる文字の塊だけを消す）。文書の段落と OCR は行の矩形（OCR は消す
         // 範囲と同じく上下に広げる）、部品は画素から決めた文字の箱
         let boxes: Vec<_> = if is_doc {
             b.lines
                 .iter()
-                .map(|l| {
+                .enumerate()
+                .map(|(k, l)| {
                     let (up, down) =
                         if b.ocr { ((0.08 * l.h as f32) as i32, (0.3 * l.h as f32) as i32) } else { (0, 0) };
-                    rel(Rect { y: l.y - up, h: l.h + up + down, ..*l })
+                    let r = Rect { y: l.y - up, h: l.h + up + down, ..*l };
+                    rel(match b.hints.get(k) {
+                        Some(Some(h)) => taller(r, h.bounds),
+                        _ => r,
+                    })
                 })
                 .collect()
         } else {
@@ -279,6 +435,8 @@ impl Paint {
             boxes: &boxes,
             analysis: rel(standard),
             layout,
+            source_height,
+            match_original_size: i.options.match_original_size,
             lines: if is_doc { b.lines.len().max(1) } else { 1 },
             font: b.font.as_ref(),
             fg: b.fg,
@@ -289,7 +447,7 @@ impl Paint {
             // 2 行以上の本文は、和文の本文のように行いっぱいに詰める（文の切れ目で改行しない）
             paragraph: b.lines.len() >= 2 && (b.ocr || (is_doc && b.role == "text")),
             ocr: b.ocr,
-            grow_right: single,
+            grow_right: single && target.is_none(),
             size: i.options.scale,
             shrink: Some(i.options.fit).filter(|f| f.shrink).map(|f| f.min_scale),
             spill: spill_px,
@@ -299,7 +457,8 @@ impl Paint {
             keep_out: &keep_out,
             shape: i.options.shape,
             seed: crate::trace::fingerprint(&b.text),
-            force: i.options.fit.fallback == crate::panel::Fallback::Here,
+            force,
+            placed: target.is_some(),
         };
         // 描画の不具合で読み取りのスレッドごと止まらないように、この 1 ブロックだけ諦める
         let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.painter.paint(&src, i.ja)))
@@ -308,10 +467,24 @@ impl Paint {
             });
         match painted {
             Ok(Some(mut painted)) => {
+                let footprint = alpha_bounds(&painted.pixels, painted.w as usize, painted.h as usize)
+                    .map(|text| Rect {
+                        x: region.x + text.0 as i32,
+                        y: region.y + text.1 as i32,
+                        w: (text.2 - text.0) as i32,
+                        h: (text.3 - text.1) as i32,
+                    })
+                    .unwrap_or(region);
+                if target.is_some_and(|target| {
+                    let visible = clip(footprint, target);
+                    visible != footprint
+                }) {
+                    return Err(Missed::new(Miss::NoFit, "candidate_overflow", "候補の外へはみ出した", String::new()));
+                }
                 let top = painted.spilled;
                 let ink = std::mem::take(&mut painted.ink);
                 let recipe = painted.recipe.take();
-                Ok(Rendered { painted, region, pixels, ink, recipe, top })
+                Ok(Rendered { painted, region, footprint, pixels, ink, recipe, top })
             }
             Ok(None) => {
                 let detail = format!("room_right={right_px} room_down={spill_px} ja_chars={}", i.ja.chars().count());
@@ -319,6 +492,143 @@ impl Paint {
             }
             Err(e) => Err(Missed::new(Miss::Fail, "paint_error", "", e.to_string())),
         }
+    }
+
+    /// Development opt-in: one rotated OCR line on a background whose local plane is reliable.
+    fn tilted(&self, i: &Input) -> Result<Rendered, Missed> {
+        use crate::look::{oriented, style, typeset};
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+        let miss = |code| Missed::new(Miss::Later, code, "傾斜行を安全に描けない", String::new());
+        if !i.block.ocr || i.block.lines.len() != 1 || i.options.shape != crate::look::ground::Shape::Soft {
+            return Err(miss("tilt_scope"));
+        }
+        let geometry =
+            i.block.hints.first().and_then(|h| *h).and_then(|h| h.geometry).ok_or_else(|| miss("tilt_geometry"))?;
+        if !(6.0..=30.0).contains(&geometry.quad.angle().abs()) {
+            return Err(miss("tilt_angle"));
+        }
+        let basis = geometry.plane().ok_or_else(|| miss("tilt_geometry"))?;
+        let source = i.block.lines[0];
+        let covered = clip(source, geometry.quad.bounds());
+        if source.w <= 0
+            || source.h <= 0
+            || covered.w as i64 * covered.h as i64 * 10 < source.w as i64 * source.h as i64 * 9
+        {
+            return Err(miss("tilt_association"));
+        }
+        let size = geometry.size().ok_or_else(|| miss("tilt_geometry"))?;
+        let approximate_em = (size[1] * 0.9).clamp(6.0, 128.0);
+        let region = expand(geometry.quad.bounds(), (approximate_em * 2.0).ceil() as i32);
+        let view = i.block.clip.map_or(i.frame, |v| clip(v, i.frame));
+        if clip(region, view) != region || region.w as i64 * region.h as i64 > 1_048_576 {
+            return Err(miss("tilt_clip"));
+        }
+        if !(i.visible)(region) {
+            return Err(miss("hidden"));
+        }
+        let pixels = (i.grab)(region).ok_or_else(|| miss("no_pixels"))?;
+        let line = geometry.translated(-(region.x as f32), -(region.y as f32));
+        let forbidden = i
+            .obstacles
+            .iter()
+            .filter(|o| **o != i.block.lines[0])
+            .chain(i.occupied.iter())
+            .map(|&r| relative(r, region))
+            .collect();
+        let spec = oriented::Spec { line, forbidden, em: approximate_em };
+        let (w, h) = (region.w as usize, region.h as usize);
+        let a = oriented::analyze(&pixels, w, h, &spec).ok_or_else(|| miss("tilt_background"))?;
+        let (ink, _, _, _) = crate::look::erase::residual_mask(&a.local, a.inner);
+        let st = style::estimate(&a.local, &ink, a.inner, |x, y| {
+            [0, 1, 2].map(|k| a.plane[k][0] + a.plane[k][1] * x as f32 + a.plane[k][2] * y as f32)
+        });
+        let em = i
+            .block
+            .font
+            .as_ref()
+            .filter(|f| f.size_pt > 0.0)
+            .map(|f| f.size_pt * i.scale * 96.0 / 72.0)
+            .unwrap_or(st.em.clamp(0.5 * size[1], 1.6 * size[1]));
+        let latin = i.block.font.as_ref().map(|f| f.family.clone()).unwrap_or_else(|| "Segoe UI".into());
+        let mut text_style = typeset::Style {
+            ja: typeset::map_family(&latin, i.web).into(),
+            latin,
+            weight: i.block.font.as_ref().map_or(400, |f| f.weight),
+            italic: st.italic,
+            em: em * i.options.scale * if i.options.match_original_size { 0.72 } else { 1.0 },
+            align: Align::Left,
+            pitch: None,
+            ja_scale: 1.0,
+            fill: false,
+        };
+        let color = |c: [f32; 3]| D2D1_COLOR_F { r: c[2] / 255.0, g: c[1] / 255.0, b: c[0] / 255.0, a: 1.0 };
+        let room = [size[0], size[1] + 0.6 * em];
+        let original_em = text_style.em;
+        let minimum = if i.options.fit.shrink {
+            (i.options.fit.min_scale / i.options.scale.max(0.1)).clamp(0.4, 1.0)
+        } else {
+            1.0
+        };
+        let mut drawn = None;
+        for step in 0..=10 {
+            text_style.em = original_em * (1.0 - (1.0 - minimum) * step as f32 / 10.0);
+            drawn = self
+                .painter
+                .text_on_plane(
+                    i.ja,
+                    &text_style,
+                    room,
+                    basis,
+                    color(st.fg),
+                    st.outline.map(|c| (color(c), i.scale.max(1.0))),
+                )
+                .map_err(|_| miss("paint_error"))?;
+            if drawn.is_some() {
+                break;
+            }
+        }
+        let (glyphs, gr) =
+            drawn.ok_or_else(|| Missed::new(Miss::NoFit, "tilt_no_fit", "傾斜行に訳が入らない", String::new()))?;
+        if clip(gr, region) != gr {
+            return Err(miss("tilt_overhang"));
+        }
+        let mut painted = crate::look::render::Painted {
+            w: w as u32,
+            h: h as u32,
+            pixels: vec![0; w * h * 4],
+            ground: Vec::new(),
+            recipe: None,
+            spilled: false,
+            fit: format!("tilt source_em={em:.2} {}", glyphs.fit),
+            ink: a
+                .mask
+                .iter()
+                .enumerate()
+                .map(|(n, &m)| {
+                    let difference =
+                        (0..3).map(|k| (pixels[n * 4 + k] as f32 - a.repaired.px[n][k]).abs()).fold(0.0, f32::max);
+                    u8::from(m != 0 && difference > 40.0)
+                })
+                .collect(),
+        };
+        for y in 0..glyphs.h as usize {
+            let to = ((gr.y - region.y) as usize + y) * w * 4 + (gr.x - region.x) as usize * 4;
+            let from = y * glyphs.w as usize * 4;
+            painted.pixels[to..to + glyphs.w as usize * 4]
+                .copy_from_slice(&glyphs.pixels[from..from + glyphs.w as usize * 4]);
+        }
+        let (x0, y0, x1, y1) = alpha_bounds(&painted.pixels, w, h).ok_or_else(|| miss("tilt_empty"))?;
+        let footprint =
+            Rect { x: region.x + x0 as i32, y: region.y + y0 as i32, w: (x1 - x0) as i32, h: (y1 - y0) as i32 };
+        if i.occupied.iter().any(|r| intersects(*r, footprint))
+            || i.obstacles.iter().any(|r| *r != i.block.lines[0] && intersects(*r, footprint))
+        {
+            return Err(miss("tilt_overlap"));
+        }
+        let recipe = oriented::recipe(w, h, spec, &a);
+        painted.ground = crate::look::ground::compose(&a.repaired, &recipe.shape);
+        let ink = painted.ink.clone();
+        Ok(Rendered { painted, region, footprint, pixels, ink, recipe: Some(recipe), top: false })
     }
 
     /// その場に描けない訳の吹き出し: 文の右上に印、マウスを乗せると下（入らなければ上）に和訳。絵が描けなければ None。
@@ -335,6 +645,132 @@ impl Paint {
         let hover = expand(rel, (2.0 * scale) as i32);
         Some(NotePlan { marker, x, y, chip, chip_x, chip_y, hover, rel })
     }
+}
+
+/// Normal の候補の優先度。原文に近いことを最優先にし、同じ訳を差し替えるときは前回位置にも寄せる。
+fn normal_score(at: Rect, source: Rect, previous: Option<Rect>) -> i64 {
+    let centre = |r: Rect| (r.x * 2 + r.w, r.y * 2 + r.h);
+    let (x, y) = centre(at);
+    let (sx, sy) = centre(source);
+    let mut score = 4 * ((x - sx).abs() as i64 + (y - sy).abs() as i64);
+    if let Some(previous) = previous {
+        let (px, py) = centre(previous);
+        score += 2 * ((x - px).abs() as i64 + (y - py).abs() as i64);
+    }
+    // 同じ距離なら広い候補を少し優先する（字幕帯など、無理な縮小を避ける）。
+    score - (at.w.max(0) as i64 * at.h.max(0) as i64) / 4096
+}
+
+/// 原位置の次に試す、空いている訳の箱。候補は原文/UI/既存訳と交わらない物だけに絞る。
+/// 実際の字の外接矩形は描画後にもう一度検査するが、選択と背景の取り込みはここで決める。
+fn normal_candidates(i: &Input) -> Vec<Rect> {
+    let b = i.block;
+    let area = b.clip.map_or(i.frame, |c| clip(c, i.frame));
+    let source = b.bounds();
+    if area.w <= 0 || area.h <= 0 || source.w <= 0 || source.h <= 0 {
+        return Vec::new();
+    }
+    let em = em_px(b, i.scale).max(6.0);
+    let pad = (0.35 * em).round().max(3.0) as i32;
+    let mut blocked: Vec<Rect> = i
+        .obstacles
+        .iter()
+        .copied()
+        .filter(|other| !b.lines.iter().any(|line| same_source(line, other)))
+        .chain(i.occupied.iter().copied())
+        .filter(|r| intersects(*r, area))
+        .collect();
+    blocked.sort_by_key(|r| {
+        let cx = r.x * 2 + r.w - (source.x * 2 + source.w);
+        let cy = r.y * 2 + r.h - (source.y * 2 + source.h);
+        cx.abs() + cy.abs()
+    });
+    // 周辺の障害物の辺だけで十分に候補を分けられる。全 UI を使うと、候補数だけが増えて描画が遅くなる。
+    let edges: Vec<Rect> = blocked.iter().copied().take(24).collect();
+
+    let fit = i.options.fit;
+    let mut widths = vec![source.w];
+    if fit.extend {
+        widths.extend([(source.w as f32 * 1.35).round() as i32, area.w - 2 * pad]);
+    }
+    let mut heights = vec![source.h];
+    if fit.wrap {
+        heights.extend([(1.7 * em).round() as i32, (3.0 * em).round() as i32, (4.4 * em).round() as i32]);
+    }
+    widths.sort_unstable();
+    widths.dedup();
+    heights.sort_unstable();
+    heights.dedup();
+
+    let mut ranked: Vec<(i64, Rect)> = Vec::new();
+    for w in widths.into_iter().filter(|w| *w >= 8 && *w <= area.w - 2 * pad) {
+        let mut xs = vec![
+            source.x,
+            source.x + source.w - w,
+            source.x + source.w / 2 - w / 2,
+            area.x + pad,
+            area.x + area.w - pad - w,
+        ];
+        for other in &edges {
+            xs.extend([other.x - w, other.x + other.w]);
+        }
+        xs.sort_unstable();
+        xs.dedup();
+        for h in heights.iter().copied().filter(|h| *h >= 8 && *h <= area.h - 2 * pad) {
+            let mut ys =
+                vec![source.y, source.y + source.h - h, source.y + source.h, area.y + pad, area.y + area.h - pad - h];
+            for other in &edges {
+                ys.extend([other.y - h, other.y + other.h]);
+            }
+            ys.sort_unstable();
+            ys.dedup();
+            for &x in &xs {
+                for &y in &ys {
+                    let r = Rect { x, y, w, h };
+                    if r.x < area.x + pad
+                        || r.y < area.y + pad
+                        || r.x + r.w > area.x + area.w - pad
+                        || r.y + r.h > area.y + area.h - pad
+                        || blocked.iter().any(|other| intersects(r, *other))
+                    {
+                        continue;
+                    }
+                    ranked.push((normal_score(r, source, i.previous), r));
+                }
+            }
+        }
+    }
+    ranked.sort_by_key(|(score, _)| *score);
+    let mut out = Vec::new();
+    if let Some(previous) = i.previous {
+        let r = expand(previous, 4);
+        if (fit.extend || r.w <= source.w)
+            && (fit.wrap || r.h <= source.h)
+            && clip(r, area) == r
+            && !blocked.iter().any(|other| intersects(r, *other))
+        {
+            out.push(r);
+        }
+    }
+    // 小さい候補だけで予算を使い切らない。各幅・高さの最良候補を一つずつ試す。
+    let mut sizes = Vec::new();
+    ranked.retain(|(_, r)| {
+        if sizes.contains(&(r.w, r.h)) {
+            return false;
+        }
+        sizes.push((r.w, r.h));
+        true
+    });
+    for (_, r) in ranked {
+        if out.iter().any(|old: &Rect| old.x == r.x && old.y == r.y && old.w == r.w && old.h == r.h) {
+            continue;
+        }
+        out.push(r);
+        if out.len() >= 13 {
+            break;
+        }
+    }
+    out
 }
 
 /// 和文を下・右へ伸ばしてよい量（px）: 見えている範囲の中で、読めている隣の文字（obstacles）の手前まで。
@@ -459,13 +895,30 @@ pub fn align_of(b: &UiaBlock, obstacles: &[Rect]) -> Align {
     }
 }
 
-/// ブロックの文字の大きさ（em の物理 px）: UIA の pt があればそれ、OCR なら行の高さから、部品なら矩形の高さから。
+/// UI の書体の x 高さ（em に対して）。Segoe UI 0.54・Arial 0.52・Roboto 0.53・Verdana 0.55
+const X_HEIGHT_PER_EM: f32 = 0.52;
+
+/// `a` の上下を `b` の上下まで広げる（左右は `a` のまま）。
+fn taller(a: Rect, b: Rect) -> Rect {
+    let (top, bottom) = (a.y.min(b.y), (a.y + a.h).max(b.y + b.h));
+    Rect { y: top, h: bottom - top, ..a }
+}
+
+/// ブロックの文字の大きさ（em の物理 px）: UIA の pt があればそれ、OCR なら K2 の x 高さか行の高さから、部品なら矩形の高さから。
 pub fn em_px(b: &UiaBlock, scale: f32) -> f32 {
     match &b.font {
         Some(f) if f.size_pt > 0.0 => f.size_pt * scale * 96.0 / 72.0,
         _ if b.ocr && !b.lines.is_empty() => {
             let h: i32 = b.lines.iter().map(|r| r.h).sum();
-            (h as f32 / b.lines.len() as f32 * 0.95).max(6.0)
+            let line_h = h as f32 / b.lines.len() as f32;
+            // K2 の x 高さがあれば、それから（OCR の行の箱は、上・下の出っ張りが無い語で低くなる: ocean は x 高さだけ）。
+            // 行の高さの 0.9〜2.1 倍に収める（x 高さだけの行で 1.9 倍、大文字と g・p・y のある行で 1.1 倍）
+            let mut xs: Vec<f32> = b.hints.iter().flatten().map(|h| h.x_height).collect();
+            if !xs.is_empty() {
+                xs.sort_by(f32::total_cmp);
+                return (xs[xs.len() / 2] / X_HEIGHT_PER_EM).clamp(0.9 * line_h, 2.1 * line_h).max(6.0);
+            }
+            (line_h * 0.95).max(6.0)
         }
         _ => {
             let r = b.bounds();
@@ -527,10 +980,442 @@ mod tests {
             bg: None,
             ocr: false,
             clip: None,
+            hints: Vec::new(),
         }
     }
 
     const FRAME: Rect = Rect { x: 0, y: 0, w: 800, h: 600 };
+
+    #[test]
+    fn tilted_source_is_replaced_with_screen_space_ground_and_native_glyphs() {
+        use crate::geom::{LineGeometry, Quad, TextPlane};
+        use crate::look::{ground, typeset};
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+        let p = Paint::new().unwrap();
+        let t = 15.0f32.to_radians();
+        let basis =
+            TextPlane::from_baseline([[150.0, 180.0], [150.0 + 240.0 * t.cos(), 180.0 + 240.0 * t.sin()]]).unwrap();
+        let g = LineGeometry {
+            quad: Quad([[0.0, -20.0], [240.0, -20.0], [240.0, 6.0], [0.0, 6.0]].map(|v| basis.to_image(v))),
+            baseline: [basis.origin, basis.to_image([240.0, 0.0])],
+        };
+        let style = typeset::Style {
+            latin: "Segoe UI".into(),
+            ja: typeset::map_family("Segoe UI", false).into(),
+            em: 20.0,
+            weight: 400,
+            italic: false,
+            align: Align::Left,
+            pitch: None,
+            ja_scale: 1.0,
+            fill: false,
+        };
+        let (source, sr) = p
+            .painter
+            .text_on_plane(
+                "Save settings",
+                &style,
+                [240.0, 40.0],
+                basis,
+                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let mut img = crate::wgc::Frame {
+            w: 800,
+            h: 600,
+            bgra: vec![80; 800 * 600 * 4],
+            origin: (0, 0),
+            id: 1,
+            time: 0,
+            dirty: None,
+        };
+        for y in 0..source.h as usize {
+            for x in 0..source.w as usize {
+                let from = (y * source.w as usize + x) * 4;
+                let to = ((sr.y as usize + y) * 800 + sr.x as usize + x) * 4;
+                let a = source.pixels[from + 3] as f32 / 255.0;
+                for k in 0..3 {
+                    img.bgra[to + k] = (80.0 * (1.0 - a) + source.pixels[from + k] as f32).round() as u8;
+                }
+            }
+        }
+        let b = UiaBlock {
+            ocr: true,
+            font: None,
+            hints: vec![Some(crate::uia::LineHint { bounds: g.quad.bounds(), geometry: Some(g), x_height: 10.0 })],
+            ..line("Save settings", g.quad.bounds())
+        };
+        let options = Options { tilted_text: true, ..Options::default() };
+        let obstacles = b.lines.clone();
+        let grab = |r| img.crop(r);
+        let input = Input {
+            block: &b,
+            ja: "設定を保存",
+            frame: FRAME,
+            scale: 1.0,
+            web: false,
+            obstacles: &obstacles,
+            occupied: &[],
+            previous: None,
+            options: &options,
+            tries: 0,
+            grab: &grab,
+            visible: &|_| true,
+        };
+        let r = p.block(&input).unwrap();
+        let recipe = r.recipe.as_ref().unwrap();
+        assert!(recipe.oriented.is_some());
+        assert!(r.ink.iter().any(|&v| v != 0));
+        assert!(r.painted.pixels.chunks_exact(4).any(|v| v[3] != 0));
+        for q in r.painted.ground.chunks_exact(4).filter(|q| q[3] != 0) {
+            assert!((q[0] as i32 - 80).abs() <= 3);
+        }
+        let newer = vec![110; r.pixels.len()];
+        let newground = ground::rebuild(&newer, recipe, false);
+        for q in newground.chunks_exact(4).filter(|q| q[3] != 0) {
+            assert!((q[0] as i32 - 110).abs() <= 3);
+        }
+        let mut ambiguous = b.clone();
+        ambiguous.lines[0].h *= 2;
+        let bad = Input { block: &ambiguous, ..input };
+        assert_eq!(p.block(&bad).err().unwrap().code, "tilt_association");
+    }
+
+    fn flat_source(paint: &Paint, frame: Rect, b: &UiaBlock) -> Vec<u8> {
+        let mut pixels = vec![255; (frame.w * frame.h * 4) as usize];
+        let cov = paint
+            .painter()
+            .coverage(
+                &b.text,
+                16.0,
+                400,
+                false,
+                (frame.w as u32, frame.h as u32),
+                (b.bounds().x as f32, b.bounds().y as f32),
+            )
+            .unwrap();
+        for (px, c) in pixels.chunks_exact_mut(4).zip(cov) {
+            for k in 0..3 {
+                px[k] = (255.0 * (1.0 - c[k])) as u8;
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn normal_renders_a_fitting_label_only_once() {
+        let paint = Paint::new().unwrap();
+        let b = line("Settings", Rect { x: 100, y: 100, w: 100, h: 20 });
+        let pixels = flat_source(&paint, FRAME, &b);
+        let img = crate::wgc::Frame { w: 800, h: 600, bgra: pixels, origin: (0, 0), id: 1, time: 0, dirty: None };
+        let calls = std::cell::Cell::new(0);
+        let grab = |r| {
+            calls.set(calls.get() + 1);
+            img.crop(r)
+        };
+        let input = Input {
+            block: &b,
+            ja: "設定",
+            frame: FRAME,
+            scale: 1.0,
+            web: false,
+            obstacles: &b.lines,
+            occupied: &[],
+            previous: None,
+            options: &Options::default(),
+            tries: 0,
+            grab: &grab,
+            visible: &|_| true,
+        };
+        let r = paint.block(&input).unwrap();
+        assert!(r.footprint.w > 0 && r.footprint.h > 0);
+        assert_eq!(calls.get(), 1, "元位置に収まる訳では候補の描画をしない");
+    }
+
+    #[test]
+    fn normal_tries_visible_candidates_after_an_occluded_candidate() {
+        let paint = Paint::new().unwrap();
+        let b = line("Settings", Rect { x: 100, y: 100, w: 100, h: 20 });
+        let img = crate::wgc::Frame {
+            w: 800,
+            h: 600,
+            bgra: flat_source(&paint, FRAME, &b),
+            origin: (0, 0),
+            id: 1,
+            time: 0,
+            dirty: None,
+        };
+        let grab = |r| img.crop(r);
+        let occupied = [b.bounds()];
+        for all_candidates_hidden in [false, true] {
+            let checks = std::cell::Cell::new(0);
+            // 原位置は見えているが、最初の移設候補だけ（または全候補）が他の窓に隠れている。
+            let visible = |_| {
+                let call = checks.get() + 1;
+                checks.set(call);
+                call == 1 || (!all_candidates_hidden && call > 2)
+            };
+            let input = Input {
+                block: &b,
+                ja: "設定",
+                frame: FRAME,
+                scale: 1.0,
+                web: false,
+                obstacles: &b.lines,
+                occupied: &occupied,
+                previous: None,
+                options: &Options::default(),
+                tries: 0,
+                grab: &grab,
+                visible: &visible,
+            };
+            let result = paint.block(&input);
+            assert!(checks.get() > 2, "見えない候補だけで探索を打ち切らない");
+            if all_candidates_hidden {
+                let missed = result.err().expect("見える空きがないときは待つ");
+                assert_eq!((missed.miss, missed.code), (Miss::Later, "hidden"));
+            } else {
+                let r = result.unwrap();
+                assert!(!intersects(r.footprint, occupied[0]));
+                assert!(!r.painted.fit.contains("normal_crowded"));
+            }
+        }
+    }
+
+    #[test]
+    fn normal_relocates_a_long_translation_and_preserves_capture_coordinates() {
+        let paint = Paint::new().unwrap();
+        let frame = Rect { x: 0, y: 0, w: 800, h: 240 };
+        let b = line("A long subtitle", Rect { x: 100, y: 80, w: 120, h: 20 });
+        let img = crate::wgc::Frame {
+            w: 800,
+            h: 240,
+            bgra: flat_source(&paint, frame, &b),
+            origin: (0, 0),
+            id: 1,
+            time: 0,
+            dirty: None,
+        };
+        let occupied = [Rect { x: 225, y: 60, w: 550, h: 70 }];
+        let grab = |r| img.crop(r);
+        let input = Input {
+            block: &b,
+            ja: "帰宅途中、突然天候が変わりました。荒れ狂う海に船が飲み込まれてしまいました。",
+            frame,
+            scale: 1.0,
+            web: false,
+            obstacles: &b.lines,
+            occupied: &occupied,
+            previous: None,
+            options: &Options::default(),
+            tries: 0,
+            grab: &grab,
+            visible: &|_| true,
+        };
+        let r = paint.block(&input).unwrap();
+        assert!(!r.painted.fit.contains("normal_crowded"), "{}", r.painted.fit);
+        assert!(!intersects(r.footprint, occupied[0]), "{:?}", r.footprint);
+        assert_eq!(clip(r.footprint, frame), r.footprint);
+        assert_eq!(clip(b.bounds(), r.region), b.bounds());
+        assert_eq!(r.pixels.len(), (r.region.w * r.region.h * 4) as usize);
+        assert_eq!((r.painted.w as i32, r.painted.h as i32), (r.region.w, r.region.h));
+        let recipe = r.recipe.as_ref().unwrap();
+        assert_eq!((recipe.w, recipe.h), (r.region.w as usize, r.region.h as usize));
+        // 実際の合成絵を任意で保存。ネット翻訳も本物の窓の取り込みも使わない。
+        if let Some(path) = std::env::var_os("KASANE_QUALITY_SNAPSHOT") {
+            let mut out = img.bgra.clone();
+            for y in 0..r.region.h as usize {
+                for x in 0..r.region.w as usize {
+                    let from = (y * r.region.w as usize + x) * 4;
+                    let to = ((y + r.region.y as usize) * 800 + x + r.region.x as usize) * 4;
+                    for layer in [&r.painted.ground, &r.painted.pixels] {
+                        let alpha = layer[from + 3] as f32 / 255.0;
+                        for k in 0..3 {
+                            out[to + k] =
+                                (out[to + k] as f32 * (1.0 - alpha) + layer[from + k] as f32).min(255.0) as u8;
+                        }
+                    }
+                }
+            }
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            let mut enc = png::Encoder::new(std::fs::File::create(path).unwrap(), 800, 240);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&out).unwrap();
+        }
+    }
+
+    /// KASANE_LAYOUT_CASE = {image, output, blocks: [{text, ja, lines: [[x,y,w,h], ...]}]} の JSON。
+    /// 画像と訳を明示して、OCR・ネット翻訳に依存せず配置と背景復元を目で確認する。
+    #[test]
+    #[ignore = "画像と固定訳を指定して描画する手動検証"]
+    fn layout_image_case() {
+        let path = std::env::var_os("KASANE_LAYOUT_CASE").expect("KASANE_LAYOUT_CASE");
+        let case: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let decoder =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(case["image"].as_str().unwrap()).unwrap()));
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        let channels = match info.color_type {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            _ => panic!("RGB/RGBA PNG が必要"),
+        };
+        let bgra: Vec<u8> =
+            pixels[..info.buffer_size()].chunks_exact(channels).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let img =
+            crate::wgc::Frame { w: info.width, h: info.height, bgra, origin: (0, 0), id: 1, time: 0, dirty: None };
+        let rows = case["blocks"].as_array().unwrap();
+        let blocks: Vec<UiaBlock> = rows
+            .iter()
+            .map(|row| UiaBlock {
+                text: row["text"].as_str().unwrap().into(),
+                role: "text",
+                font: None,
+                fg: None,
+                bg: None,
+                ocr: true,
+                clip: Some(img.bounds()),
+                hints: row["hints"]
+                    .as_array()
+                    .map(|hints| {
+                        hints
+                            .iter()
+                            .map(|hint| {
+                                if hint.is_null() {
+                                    return None;
+                                }
+                                let geometry: crate::geom::LineGeometry = serde_json::from_value(hint.clone()).unwrap();
+                                assert!(geometry.plane().is_some(), "invalid line geometry");
+                                let x_height = hint["x_height"].as_f64().unwrap() as f32;
+                                assert!(x_height.is_finite() && x_height > 0.0);
+                                Some(crate::uia::LineHint {
+                                    bounds: geometry.quad.bounds(),
+                                    geometry: Some(geometry),
+                                    x_height,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                lines: row["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| Rect {
+                        x: r[0].as_i64().unwrap() as i32,
+                        y: r[1].as_i64().unwrap() as i32,
+                        w: r[2].as_i64().unwrap() as i32,
+                        h: r[3].as_i64().unwrap() as i32,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let obstacles: Vec<Rect> = blocks.iter().flat_map(|b| b.lines.clone()).collect();
+        let paint = Paint::new().unwrap();
+        let opts = Options::default();
+        let grab = |r| img.crop(r);
+        let mut out = img.bgra.clone();
+        let mut occupied = Vec::new();
+        let mut metrics = Vec::new();
+        for (b, row) in blocks.iter().zip(rows) {
+            assert!(b.hints.is_empty() || b.hints.len() == b.lines.len(), "one hint per source line is required");
+            let input = Input {
+                block: b,
+                ja: row["ja"].as_str().unwrap(),
+                frame: img.bounds(),
+                scale: 1.0,
+                web: false,
+                obstacles: &obstacles,
+                occupied: &occupied,
+                previous: None,
+                options: &opts,
+                tries: 0,
+                grab: &grab,
+                visible: &|_| true,
+            };
+            let r = if row["text_only"].as_bool() == Some(true) {
+                let geometry =
+                    b.hints.first().and_then(|h| *h).and_then(|h| h.geometry).expect("text_only needs geometry");
+                let room = geometry.size().unwrap();
+                let style = crate::look::typeset::Style {
+                    latin: "Segoe UI".into(),
+                    ja: crate::look::typeset::map_family("Segoe UI", false).into(),
+                    weight: 400,
+                    italic: false,
+                    em: row["source_em"].as_f64().expect("source_em") as f32,
+                    align: Align::Left,
+                    pitch: None,
+                    ja_scale: 1.0,
+                    fill: false,
+                };
+                let (painted, region) = paint
+                    .painter
+                    .text_on_plane(
+                        input.ja,
+                        &style,
+                        room,
+                        geometry.plane().unwrap(),
+                        windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                        None,
+                    )
+                    .unwrap()
+                    .expect("text does not fit the local box");
+                let (x0, y0, x1, y1) = alpha_bounds(&painted.pixels, painted.w as usize, painted.h as usize).unwrap();
+                let footprint =
+                    Rect { x: region.x + x0 as i32, y: region.y + y0 as i32, w: (x1 - x0) as i32, h: (y1 - y0) as i32 };
+                Rendered { painted, region, footprint, pixels: Vec::new(), ink: Vec::new(), recipe: None, top: false }
+            } else {
+                assert!(
+                    b.hints.iter().flatten().filter_map(|h| h.geometry).all(|g| g.quad.angle().abs() < 0.01),
+                    "tilted background is not enabled; use text_only to verify native glyph rendering"
+                );
+                paint.block(&input).unwrap()
+            };
+            metrics.push(
+                serde_json::json!({"fit": r.painted.fit, "region": [r.region.x,r.region.y,r.region.w,r.region.h],
+                "geometry": b.hints.iter().map(|h| h.and_then(|h| h.geometry)).collect::<Vec<_>>() }),
+            );
+            assert!(!r.painted.fit.contains("normal_crowded"), "{}: {}", b.text, r.painted.fit);
+            assert!(occupied.iter().all(|other| !intersects(r.footprint, *other)));
+            assert_eq!(clip(r.footprint, img.bounds()), r.footprint);
+            println!("{} -> {:?} {}", b.text, r.footprint, r.painted.fit);
+            occupied.push(r.footprint);
+            for y in 0..r.region.h as usize {
+                for x in 0..r.region.w as usize {
+                    let from = (y * r.region.w as usize + x) * 4;
+                    let (ox, oy) = (r.region.x + x as i32, r.region.y + y as i32);
+                    if !(0..img.w as i32).contains(&ox) || !(0..img.h as i32).contains(&oy) {
+                        continue;
+                    }
+                    let to = (oy as usize * img.w as usize + ox as usize) * 4;
+                    for layer in [&r.painted.ground, &r.painted.pixels].into_iter().filter(|p| !p.is_empty()) {
+                        let alpha = layer[from + 3] as f32 / 255.0;
+                        for k in 0..3 {
+                            out[to + k] =
+                                (out[to + k] as f32 * (1.0 - alpha) + layer[from + k] as f32).min(255.0) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(path) = case["metrics"].as_str() {
+            std::fs::write(path, serde_json::to_vec_pretty(&metrics).unwrap()).unwrap();
+        }
+        for px in out.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let mut enc = png::Encoder::new(std::fs::File::create(case["output"].as_str().unwrap()).unwrap(), img.w, img.h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&out).unwrap();
+    }
 
     #[test]
     fn room_stops_before_the_neighbours() {
@@ -545,6 +1430,27 @@ mod tests {
         let (down, right) = room(&b, FRAME, 1.0, &obstacles[..1], &opts);
         assert_eq!(right, 800 - 180);
         assert_eq!(down, 7 * 25);
+    }
+
+    #[test]
+    fn k2_sets_the_size_of_an_ocr_line_without_ascenders() {
+        use crate::uia::LineHint;
+        // 「ocean」: OCR の箱は x 高さだけ（10 px）。行の高さからだと 9.5 px と小さすぎる
+        let r = Rect { x: 0, y: 0, w: 60, h: 10 };
+        let plain = UiaBlock { ocr: true, font: None, ..line("ocean", r) };
+        assert!((em_px(&plain, 1.0) - 9.5).abs() < 0.01);
+        // K2 の x 高さ 10 px → em 19.2 px（行の高さの 2.1 倍まで）
+        let hinted =
+            UiaBlock { hints: vec![Some(LineHint { bounds: r, geometry: None, x_height: 10.0 })], ..plain.clone() };
+        assert!((em_px(&hinted, 1.0) - 10.0 / X_HEIGHT_PER_EM).abs() < 0.01);
+        // K2 の行が別の物に付いていても、行の高さから外れすぎない
+        let wild = UiaBlock { hints: vec![Some(LineHint { bounds: r, geometry: None, x_height: 40.0 })], ..plain };
+        assert!((em_px(&wild, 1.0) - 21.0).abs() < 0.01);
+        // 上下を広げるのは上下だけ
+        assert_eq!(
+            taller(Rect { x: 10, y: 10, w: 50, h: 10 }, Rect { x: 0, y: 6, w: 80, h: 20 }),
+            Rect { x: 10, y: 6, w: 50, h: 20 }
+        );
     }
 
     #[test]
@@ -595,6 +1501,87 @@ mod tests {
     }
 
     #[test]
+    fn normal_candidates_respect_extent_switches_when_moving() {
+        let source = Rect { x: 100, y: 100, w: 80, h: 20 };
+        let b = line("Settings", source);
+        let grab = |_| None;
+        let visible = |_| true;
+        for extend in [false, true] {
+            for wrap in [false, true] {
+                let opts = Options { fit: Fit { extend, wrap, ..Fit::default() }, ..Options::default() };
+                let input = Input {
+                    block: &b,
+                    ja: "設定",
+                    frame: FRAME,
+                    scale: 1.0,
+                    web: false,
+                    obstacles: &[source],
+                    occupied: &[source],
+                    // 前回の大きな箱も、切り替えたあとの設定を守る。
+                    previous: Some(Rect { x: 200, y: 200, w: 200, h: 100 }),
+                    options: &opts,
+                    tries: 0,
+                    grab: &grab,
+                    visible: &visible,
+                };
+                let candidates = normal_candidates(&input);
+                assert!(!candidates.is_empty(), "移動は許す: extend={extend} wrap={wrap}");
+                assert!(candidates.iter().all(|r| !intersects(*r, source)));
+                assert!(candidates.iter().all(|r| extend || r.w <= source.w));
+                assert!(candidates.iter().all(|r| wrap || r.h <= source.h));
+                assert_eq!(candidates.iter().any(|r| r.w > source.w), extend);
+                assert_eq!(candidates.iter().any(|r| r.h > source.h), wrap);
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_bounds_ignores_transparent_padding() {
+        let mut px = vec![0u8; 8 * 6 * 4];
+        for y in 2..5 {
+            for x in 3..6 {
+                px[(y * 8 + x) * 4 + 3] = 255;
+            }
+        }
+        assert_eq!(alpha_bounds(&px, 8, 6), Some((3, 2, 6, 5)));
+        assert_eq!(alpha_bounds(&vec![0; 8 * 6 * 4], 8, 6), None);
+    }
+
+    #[test]
+    fn normal_candidates_use_a_wide_subtitle_lane_without_covering_labels() {
+        let frame = Rect { x: 0, y: 0, w: 1600, h: 900 };
+        let source = Rect { x: 140, y: 612, w: 1320, h: 37 };
+        let health_money = Rect { x: 650, y: 680, w: 300, h: 32 };
+        let shown_elsewhere = Rect { x: 700, y: 755, w: 200, h: 32 };
+        let b = UiaBlock { ocr: true, font: None, ..line("A long subtitle", source) };
+        let opts = Options::default();
+        let grab = |_| None;
+        let visible = |_| true;
+        let input = Input {
+            block: &b,
+            ja: "長い字幕の翻訳です。体力やお金の表示とは別の空き領域に収めます。",
+            frame,
+            scale: 1.0,
+            web: false,
+            obstacles: &[source, health_money],
+            occupied: &[shown_elsewhere],
+            previous: None,
+            options: &opts,
+            tries: 0,
+            grab: &grab,
+            visible: &visible,
+        };
+        let candidates = normal_candidates(&input);
+        assert!(!candidates.is_empty());
+        assert!(candidates.iter().all(|r| !intersects(*r, health_money) && !intersects(*r, shown_elsewhere)));
+        let best = candidates[0];
+        assert!(
+            best.w >= source.w && (best.y * 2 + best.h - (source.y * 2 + source.h)).abs() <= source.h,
+            "字幕帯の横幅と原位置の近さを先に使う: {best:?}"
+        );
+    }
+
+    #[test]
     fn blocks_cut_by_the_view_wait_until_fully_visible() {
         let paint = Paint::new().unwrap();
         let b = UiaBlock {
@@ -611,6 +1598,8 @@ mod tests {
             scale: 1.0,
             web: false,
             obstacles: &[],
+            occupied: &[],
+            previous: None,
             options: &opts,
             tries: 0,
             grab: &grab,
@@ -646,6 +1635,8 @@ mod tests {
             scale: 1.0,
             web: false,
             obstacles: &b.lines,
+            occupied: &[],
+            previous: None,
             options: &opts,
             tries: 0,
             grab: &screen,

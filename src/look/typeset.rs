@@ -297,6 +297,32 @@ pub fn fit(
     n0: usize,
     min_scale: f32,
 ) -> Result<Fit> {
+    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, false)
+}
+
+/// 移設先の箱では、字面だけでなく DirectWrite の行送り全体が収まる候補を選ぶ。
+pub fn fit_bounded(
+    dw: &IDWriteFactory,
+    text: &str,
+    st: &Style,
+    maxw: f32,
+    maxh: f32,
+    n0: usize,
+    min_scale: f32,
+) -> Result<Fit> {
+    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, true)
+}
+
+fn fit_impl(
+    dw: &IDWriteFactory,
+    text: &str,
+    st: &Style,
+    maxw: f32,
+    maxh: f32,
+    n0: usize,
+    min_scale: f32,
+    bounded: bool,
+) -> Result<Fit> {
     let u = utf16(text);
     let n = u.len();
     let bps = break_points(text, st.fill);
@@ -333,7 +359,11 @@ pub fn fit(
             let m = Measure { adv: b.adv.iter().map(|a| a * s).collect(), ws: b.ws.clone() };
             let pitch = pitch_for(st, em);
             // k lines need (k-1)*pitch + 1 em of height
-            let kmax = ((((maxh + 0.25 * em - em) / pitch).floor() as i64 + 1).max(1) as usize).min(8);
+            let kmax = if bounded {
+                ((maxh / pitch).floor().max(0.0) as usize).min(8)
+            } else {
+                ((((maxh + 0.25 * em - em) / pitch).floor() as i64 + 1).max(1) as usize).min(8)
+            };
             for k in 1..=kmax {
                 // balance only centred blocks (headings, buttons); left/right-aligned text fills lines (user feedback c13, c20)
                 let balanced = st.align == Align::Center && !st.fill;
@@ -440,5 +470,33 @@ pub fn map_family(latin: &str, web: bool) -> &'static str {
         "Noto Sans JP"
     } else {
         "Yu Gothic UI"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_fit_includes_the_full_directwrite_line_height() {
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let style = Style {
+            latin: "Segoe UI".into(),
+            ja: "Yu Gothic UI".into(),
+            weight: 400,
+            italic: false,
+            em: 32.0,
+            align: Align::Left,
+            pitch: None,
+            ja_scale: 1.0,
+            fill: true,
+        };
+        for height in [30.0, 50.0, 70.0, 110.0] {
+            let f = fit_bounded(&dw, "保存した内容を確かめてから画面を閉じてください。", &style, 300.0, height, 2, 0.4)
+                .unwrap();
+            assert!(!f.overflow, "height={height}");
+            assert!(f.height <= height + 0.5, "height={height} actual={}", f.height);
+            assert!(f.width <= 300.5);
+        }
     }
 }

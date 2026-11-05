@@ -66,13 +66,44 @@ impl Script {
             Script::Other => "other",
         }
     }
+}
 
-    /// 書体の縦の比（x 高さに対して）: 上へ = 字の上 / x − 1、下へ = 字の下 / x。
-    /// ラテン・ほかは Segoe UI（字の下 g・p・y の分をいつも取る。消すための作り）、日本語は全角の枠に合わせた比。
-    fn font(self) -> (f64, f64) {
-        match self {
-            Script::Japanese => (0.70, 0.22),
-            Script::Latin | Script::Other => (0.40, 0.42),
+/// 書きの種類ごとの縦の比（x 高さに対して）: 上へ = 字の上 / x − 1、下へ = 字の下 / x。
+/// 標準は、ラテン・ほかが Segoe UI（字の下 g・p・y の分をいつも取る。消すための作り）、日本語が全角の枠に合わせた比。
+/// 幹ごとに metadata の `kasane.font_ratios` で替わる（K2 v6 はラテン・ほかの上 0.50。decode.py の `ratios_of`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontRatios {
+    pub latin: (f64, f64),
+    pub japanese: (f64, f64),
+    pub other: (f64, f64),
+}
+
+impl Default for FontRatios {
+    fn default() -> Self {
+        Self { latin: (0.40, 0.42), japanese: (0.70, 0.22), other: (0.40, 0.42) }
+    }
+}
+
+impl FontRatios {
+    /// `{"latin": {"up": .., "down": ..}, ...}` を標準の比に重ねる（無い種類・無い値は標準のまま）。
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let mut r = Self::default();
+        for (name, slot) in [("latin", &mut r.latin), ("japanese", &mut r.japanese), ("other", &mut r.other)] {
+            if let Some(up) = v[name]["up"].as_f64() {
+                slot.0 = up;
+            }
+            if let Some(down) = v[name]["down"].as_f64() {
+                slot.1 = down;
+            }
+        }
+        r
+    }
+
+    fn of(&self, s: Script) -> (f64, f64) {
+        match s {
+            Script::Latin => self.latin,
+            Script::Japanese => self.japanese,
+            Script::Other => self.other,
         }
     }
 }
@@ -174,6 +205,8 @@ pub struct Meta {
     /// 幹の入力の大きさ（幅・高さ）
     pub input: (usize, usize),
     pub placement: Placement,
+    /// 幹の縦の比（metadata の `kasane.font_ratios`）
+    pub ratios: FontRatios,
 }
 
 impl Meta {
@@ -387,7 +420,7 @@ fn round2(p: [f64; 2]) -> [f32; 2] {
 }
 
 /// 手順 1〜4: 芯 → 成分 → つなぐ → 四辺形。
-fn decode_text(text: &Planes) -> Vec<(Line, [f64; 2], [f64; 2])> {
+fn decode_text(text: &Planes, ratios: &FontRatios) -> Vec<(Line, [f64; 2], [f64; 2])> {
     let (gh, gw) = (text.h, text.w);
     let mask: Vec<bool> = text.data[..gh * gw].iter().map(|&v| sigmoid(v) > CORE_THRESHOLD).collect();
     let mut segs: Vec<Seg> = components(&mask, gh, gw)
@@ -447,7 +480,7 @@ fn decode_text(text: &Planes) -> Vec<(Line, [f64; 2], [f64; 2])> {
             // 字の上端〜下端: 左右は 0.5 x を戻し、上下は書きの種類ごとの比で広げる
             let (left, right) = (u0 - 0.5 * xh, u1 + 0.5 * xh);
             let script = line_script(s.script_counts, s.script_logits);
-            let (up, down) = script.font();
+            let (up, down) = ratios.of(script);
             let (top, bottom) = (n0 - 0.5 * xh - up * xh, n0 + 0.5 * xh + down * xh);
             let at = |a: f64, b: f64| [a * u[0] + b * n[0], a * u[1] + b * n[1]];
             let base = n0 + 0.5 * xh;
@@ -557,7 +590,7 @@ pub fn decode(raw: &Raw, meta: &Meta) -> Decoded {
 /// 行だけを復号する（手順 1〜5 と窓の px）。本体は今は行だけを使う（部品の頭は、まだ学んでいない幹では
 /// 平らな熱を出し、山が 1 タイルに 1 万を超えて、それだけで 8 ms ほどかかる）。
 pub fn decode_lines(text: &Planes, meta: &Meta) -> Vec<Line> {
-    let mut lines = decode_text(text);
+    let mut lines = decode_text(text, &meta.ratios);
     if let Some(inside) = meta.inside() {
         // 手順 5: 中心が余り（右・下）に入った物は捨てる
         lines.retain(|(l, _, _)| {
@@ -586,7 +619,7 @@ fn dot(p: [f32; 2], v: [f64; 2]) -> f64 {
 /// 手順 8: 隣のタイルの行を 1 本にまとめる（窓の px）。向き・x 高さが近く、同じ行の上にあり、次のどちらか:
 /// - 重なり: 向きの方向に、短いほうの長さの半分以上重なる（重ねの所の中にすっぽり入った行は、両方のタイルで見つかる）
 /// - つなぎ: どちらもタイルの縁に触れていて、向きの方向の隙間が 1 x 以内（縁で切れた行）
-pub fn stitch(a: Vec<Line>, b: &[Line]) -> Vec<Line> {
+pub fn stitch(a: Vec<Line>, b: &[Line], ratios: &FontRatios) -> Vec<Line> {
     let mut out = a;
     for lb in b {
         let mut joined = false;
@@ -623,7 +656,7 @@ pub fn stitch(a: Vec<Line>, b: &[Line]) -> Vec<Line> {
             onehot[Script::ALL.iter().position(|s| *s == la.script).unwrap_or(0)] = 1.0;
             let script = line_script(counts, onehot);
             if script != la.script {
-                let (up, down) = script.font();
+                let (up, down) = ratios.of(script);
                 let xw = la.x_height_window as f64;
                 na0 = bn - (1.0 + up) * xw;
                 na1 = bn + down * xw;

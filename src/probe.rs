@@ -85,7 +85,7 @@ pub fn run(args: &[String]) -> i32 {
             let (new, old) = (crate::panel::load_options(), crate::panel::options());
             if new != old {
                 crate::panel::set_options(new.clone());
-                if new.scale != old.scale || new.fit != old.fit {
+                if new.scale != old.scale || new.match_original_size != old.match_original_size || new.fit != old.fit {
                     readers.restyle_all();
                 }
                 println!(

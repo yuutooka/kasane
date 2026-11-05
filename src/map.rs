@@ -78,6 +78,8 @@ pub struct Unit {
     pub reads: u32,
     /// OCR の欠片: はじめて読んだとき、辺り（字が少しずつ出る先も含む）が止まっていた
     pub calm: bool,
+    /// はじめて読んだ時刻（読んでから描くまでの遅れを数える）
+    pub first_seen: Option<std::time::Instant>,
 }
 
 impl Unit {
@@ -109,9 +111,13 @@ pub struct Placement {
     pub misses: u8,
     /// 描き直すときの材料
     pub block: UiaBlock,
+    /// DPI scale used for this raster (not the reader's latest observation).
+    pub raster_scale: f32,
     pub ja: String,
     /// 取り込んだ範囲（窓の枠からの相対位置）と、そのときの画素
     pub region: Rect,
+    /// 実際に描いた和文の不透明部分（窓の枠からの相対位置）。配置探索では、透明な取り込み余白ではなくこれを避ける。
+    pub footprint: Rect,
     pub sample: Vec<u8>,
     /// 元の字の画素（`region` の大きさ、1 = 字）。字が変わったかはここだけで、地が変わったかはそれ以外で比べる。
     /// 空なら（吹き出し・字の画素が少なすぎる）文字の箱の中の全部の画素で比べる
@@ -133,6 +139,23 @@ pub struct Placement {
     pub paused_at: Option<Instant>,
     /// 最後に読み直したとき、この文が読めた（同じ場所・同じ文）
     pub seen: bool,
+}
+
+impl Placement {
+    pub fn needs_retypeset(&self, next: &UiaBlock, scale: f32) -> bool {
+        !self.note && ((self.raster_scale - scale).abs() > 0.001 || self.block.raster_changed(next))
+    }
+
+    /// 表示・監視・次の配置判定で使う位置を、同じ移動量で更新する。
+    pub fn move_by(&mut self, dx: i32, dy: i32) {
+        self.region.x += dx;
+        self.region.y += dy;
+        self.footprint.x += dx;
+        self.footprint.y += dy;
+        self.rel.x += dx;
+        self.rel.y += dy;
+        self.block.move_lines(dx, dy);
+    }
 }
 
 pub struct Map {
@@ -360,6 +383,7 @@ mod tests {
             bg: None,
             ocr: false,
             clip: None,
+            hints: Vec::new(),
         }
     }
 
