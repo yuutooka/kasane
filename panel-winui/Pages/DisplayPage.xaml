@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Kasane.Panel.Pages.DisplayPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:c="using:Kasane.Panel.Controls">
+    <ScrollViewer>
+        <StackPanel Style="{StaticResource PageStack}">
+            <TextBlock Text="表示" Style="{StaticResource PageTitle}" />
+            <TextBlock Text="訳文の見せ方を選びます。変更すると、表示中の訳文もすぐに描き直されます。" Style="{StaticResource PageLead}" />
+
+            <TextBlock Text="表示モード" Style="{StaticResource GroupTitle}" Margin="0,0,0,8" />
+            <c:SettingGroup x:Name="ModeGroup" />
+
+            <TextBlock Text="訳文" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="表示スタイル" Description="吹き出しでは原文を残し、印にポイントすると訳文を表示します。">
+                    <ComboBox x:Name="StyleChoice" Width="220">
+                        <x:String>置き換え</x:String>
+                        <x:String>吹き出し</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="スクロール時の追従" Description="原文が動いたとき、訳文がどう追いかけるかを選びます。">
+                    <ComboBox x:Name="MotionChoice" Width="220">
+                        <x:String>スムーズ</x:String>
+                        <x:String>予測</x:String>
+                        <x:String>即時</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="訳文をフェードアウトする" Description="訳文を消すとき、短くフェードします。">
+                    <ToggleSwitch x:Name="FadeOut" />
+                </c:SettingRow>
+                <c:SettingRow Header="翻訳待ちの下線を表示する" Description="翻訳を待っている文の下に、細い線を表示します。">
+                    <ToggleSwitch x:Name="Pending" />
+                </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="背景の形" Style="{StaticResource GroupTitle}" />
+            <TextBlock Text="原文を隠す背景の形です。ポイントすると、隠す範囲が縞模様で表示されます。" Style="{StaticResource Caption}" Margin="0,-2,0,10" />
+            <Grid x:Name="Shapes" ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <RadioButton x:Name="ShapeSoft" Grid.Column="0" Style="{StaticResource PictureRadio}" GroupName="shape" Tag="ぼかし" />
+                <RadioButton x:Name="ShapeRect" Grid.Column="1" Style="{StaticResource PictureRadio}" GroupName="shape" Tag="四角形" />
+                <RadioButton x:Name="ShapeBrush" Grid.Column="2" Style="{StaticResource PictureRadio}" GroupName="shape" Tag="筆" />
+            </Grid>
+
+            <TextBlock Text="文字サイズ" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="文字サイズ" Description="原文の文字に対する比率です。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="Scale" Width="240" Minimum="60" Maximum="150" StepFrequency="1" VerticalAlignment="Center" />
+                        <TextBlock x:Name="ScaleText" Width="44" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                        <Button Content="既定に戻す" Click="OnScaleReset" />
+                    </StackPanel>
+                </c:SettingRow>
+                <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">
+                    <Grid Height="100" Padding="16,4,16,14">
+                        <Border Background="{ThemeResource SampleSurfaceBrush}" CornerRadius="3" Padding="16,10,16,10">
+                            <Grid RowSpacing="2">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="28" />
+                                    <RowDefinition Height="*" />
+                                </Grid.RowDefinitions>
+                                <TextBlock Text="Save changes before closing?" FontFamily="Segoe UI" FontSize="18" Foreground="{ThemeResource SampleInkBrush}" />
+                                <TextBlock x:Name="SampleJa" Grid.Row="1" Text="閉じる前に変更を保存しますか?" FontFamily="Yu Gothic UI" FontSize="18"
+                                           Foreground="{ThemeResource SampleInkBrush}" VerticalAlignment="Top" />
+                            </Grid>
+                        </Border>
+                    </Grid>
+                </ContentControl>
+                <c:SettingRow Header="和文の大きさを英字に合わせる" Description="和文は同じ大きさでも英字より大きく見えるため、約 72% に縮めます。">
+                    <ToggleSwitch x:Name="MatchSize" />
+                </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="訳文が収まらないとき" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="縮小する" Description="訳文を縮めて、元の枠に収めます。">
+                    <ToggleSwitch x:Name="Shrink" />
+                </c:SettingRow>
+                <c:SettingRow x:Name="MinScaleRow" Header="最小倍率" Description="縮小するときの下限です（原文の文字に対する倍率）。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="MinScale" Width="240" Minimum="40" Maximum="100" StepFrequency="1" VerticalAlignment="Center" />
+                        <TextBlock x:Name="MinScaleText" Width="56" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow Header="右の余白まで広げる" Description="右隣の文字や線の手前まで広げます。">
+                    <ToggleSwitch x:Name="Extend" />
+                </c:SettingRow>
+                <c:SettingRow Header="下の余白で折り返す" Description="下の文字の手前まで、行を増やします。">
+                    <ToggleSwitch x:Name="Wrap" />
+                </c:SettingRow>
+                <c:SettingRow Header="それでも収まらない場合" Description="上の方法をすべて使っても収まらないときの表示です。">
+                    <ComboBox x:Name="Fallback" Width="300">
+                        <x:String>通常（空いている場所に配置）</x:String>
+                        <x:String>吹き出しで表示</x:String>
+                        <x:String>原文のまま</x:String>
+                        <x:String>その場に表示（はみ出しても表示）</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+            </c:SettingGroup>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

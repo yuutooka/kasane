@@ -1,0 +1,245 @@
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Text.Json.Nodes;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Graphics.Imaging;
+
+namespace Kasane.Panel.Services;
+
+/// <summary>
+/// 状態を切り替えても、ほかの要素が動かないかを確かめる（kasane-panel --layout-check 出力フォルダ）。
+/// 頁ごとに状態を順に変え、変える前と後で、見えている要素の左上の位置（と、文字以外の高さ）を比べる。
+/// 本物の設定を変えないよう、KASANE_HOME を一時フォルダーにして起動すること（README）。
+/// 各状態の絵（頁だけ、窓の地は写らない）と、動いた要素の一覧（layout.txt）を出力フォルダーに書く。
+/// </summary>
+public static class LayoutCheck
+{
+    sealed record Step(string Name, Func<Task> Act);
+
+    public static async void Run(MainWindow window, string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+        var report = new List<string>();
+        try
+        {
+            await Task.Delay(1500);
+            foreach (var (page, steps) in Plan(window))
+            {
+                window.Go(page);
+                await Settle();
+                var pageRoot = window.PageElements.First(p => (string)p.Tag == page);
+                // 頁の中身（スクロールの中）を基準に比べる。スクロールの位置の変化は、別に数える
+                var scroller = (ScrollViewer)((UserControl)pageRoot).Content;
+                var root = (FrameworkElement)scroller.Content;
+                var offset = scroller.VerticalOffset;
+                var before = Snapshot(root);
+                await Shot(pageRoot, Path.Combine(outDir, $"{page}-00-start.png"));
+                var n = 1;
+                foreach (var step in steps)
+                {
+                    await step.Act();
+                    await Settle();
+                    var after = Snapshot(root);
+                    var moved = Compare(before, after);
+                    if (Math.Abs(scroller.VerticalOffset - offset) > 0.5) moved.Insert(0, $"スクロール位置 {offset:0}→{scroller.VerticalOffset:0}");
+                    offset = scroller.VerticalOffset;
+                    report.Add($"{page} / {step.Name}: {(moved.Count == 0 ? "動いた要素なし" : $"{moved.Count} 個が動いた: " + string.Join("; ", moved.Take(6)))}");
+                    await Shot(pageRoot, Path.Combine(outDir, $"{page}-{n++:00}-{step.Name}.png"));
+                    before = after;
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            report.Add("失敗: " + e);
+        }
+        File.WriteAllLines(Path.Combine(outDir, "layout.txt"), report);
+        Application.Current.Exit();
+    }
+
+    static async Task Settle()
+    {
+        Status(Running);
+        await Task.Delay(900);
+        Live.Poll(force: true);
+        await Task.Delay(250);
+    }
+
+    // ---- 本体の状態のまね（一時フォルダーの status.json） ----
+
+    static JsonObject Running = new();
+
+    static void Status(JsonObject s)
+    {
+        if (s.Count == 0) return;
+        var copy = s.DeepClone().AsObject();
+        copy["updated"] = KasaneFiles.Now();
+        KasaneFiles.Write("status.json", copy);
+    }
+
+    static JsonObject RunningStatus(string engine, string[] windows, string state = "ready", string? loading = null, string message = "") => new()
+    {
+        ["running"] = true,
+        ["pid"] = 4242,
+        ["exe"] = @"C:\kasane\kasane.exe",
+        ["engine"] = engine,
+        ["state"] = state,
+        ["loading"] = loading,
+        ["mode"] = "replace",
+        ["message"] = message,
+        ["windows"] = new JsonArray(windows.Select(w => (JsonNode)w).ToArray()),
+        ["tm"] = 31208,
+    };
+
+    static Func<Task> Set(JsonObject status) => () =>
+    {
+        Running = status;
+        if (status.Count == 0) KasaneFiles.Write("status.json", new JsonObject { ["running"] = false, ["updated"] = KasaneFiles.Now() });
+        return Task.CompletedTask;
+    };
+
+    static Func<Task> Do(Action a) => () =>
+    {
+        a();
+        return Task.CompletedTask;
+    };
+
+    static IEnumerable<(string Page, Step[] Steps)> Plan(MainWindow w)
+    {
+        T Find<T>(string page, string name) where T : FrameworkElement =>
+            (T)(w.PageElements.First(p => (string)p.Tag == page).FindName(name)
+                ?? throw new InvalidOperationException($"{page}.{name} が見つからない"));
+        IEnumerable<T> All<T>(string page) where T : DependencyObject => Descendants(w.PageElements.First(p => (string)p.Tag == page)).OfType<T>();
+
+        string[] three = ["main.rs — kasane — Visual Studio Code", "Steam — Library", "Settings — Display"];
+        yield return ("home",
+        [
+            new("停止中", Set(new JsonObject())),
+            new("実行中", Set(RunningStatus("local", []))),
+            new("ウィンドウ3つ", Set(RunningStatus("local", three))),
+            new("ウィンドウ8つ", Set(RunningStatus("local", Enumerable.Range(1, 8).Select(i => $"Window {i}").ToArray()))),
+            new("読み込み中", Set(RunningStatus("local", three, "loading", "deepl"))),
+            new("表示モード", Do(() => Find<ComboBox>("home", "Mode").SelectedIndex = 2)),
+            new("起動の失敗", Do(() => { })),
+        ]);
+        var engines = ((Kasane.Panel.Pages.EnginePage)w.PageElements.First(p => (string)p.Tag == "engine")).Rows;
+        yield return ("engine", engines.Select((r, i) => new Step($"エンジン{i + 1}", Do(() => r.IsChecked = true)))
+            .Append(new Step("読み込み中", Set(RunningStatus("local", three, "loading", "deepl"))))
+            .Append(new Step("失敗", Set(RunningStatus("local", three, "error", null, "DEEPL_API_KEY がありません"))))
+            .Append(new Step("停止中", Set(new JsonObject())))
+            .ToArray());
+        yield return ("display",
+        [
+            new("縮小オフ", Do(() => Find<ToggleSwitch>("display", "Shrink").IsOn = false)),
+            new("縮小オン", Do(() => Find<ToggleSwitch>("display", "Shrink").IsOn = true)),
+            new("モード2", Do(() => All<RadioButton>("display").Where(r => r.GroupName == "mode").ElementAt(1).IsChecked = true)),
+            new("M切り替え", Do(() => All<CheckBox>("display").First().IsChecked = false)),
+            new("形2", Do(() => Find<RadioButton>("display", "ShapeRect").IsChecked = true)),
+            new("形3", Do(() => Find<RadioButton>("display", "ShapeBrush").IsChecked = true)),
+            new("大きさ150", Do(() => Find<Slider>("display", "Scale").Value = 150)),
+            new("大きさ60", Do(() => Find<Slider>("display", "Scale").Value = 60)),
+            new("英字に合わせる", Do(() => Find<ToggleSwitch>("display", "MatchSize").IsOn = true)),
+            new("収まらない場合", Do(() => Find<ComboBox>("display", "Fallback").SelectedIndex = 3)),
+            new("スタイル", Do(() => Find<ComboBox>("display", "StyleChoice").SelectedIndex = 1)),
+        ]);
+        yield return ("recognition", All<ToggleSwitch>("recognition").Select((t, i) => new Step($"切り替え{i + 1}", Do(() => t.IsOn = !t.IsOn))).ToArray());
+        yield return ("learning",
+        [
+            new("保存オン", Do(() => Find<ToggleSwitch>("learning", "Learn").IsOn = true)),
+            new("除外1つ", Do(() => Live.Set("learn_exclude", new JsonArray("keepass.exe")))),
+            new("除外6つ", Do(() => Live.Set("learn_exclude", new JsonArray("a.exe", "b.exe", "c.exe", "d.exe", "e.exe", "f.exe")))),
+            new("上限", Do(() => Find<NumberBox>("learning", "Cap").Value = 4096)),
+        ]);
+        yield return ("developer",
+        [
+            new("自己チェック", Do(() => Find<ToggleSwitch>("developer", "Judge").IsOn = true)),
+            new("実行中", Set(RunningStatus("local", three))),
+            new("停止中", Set(new JsonObject())),
+        ]);
+    }
+
+    // ---- 位置を比べる ----
+
+    sealed record Box(string Name, double X, double Y, double H, bool IsText);
+
+    static IEnumerable<DependencyObject> Descendants(DependencyObject root)
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            yield return child;
+            foreach (var d in Descendants(child)) yield return d;
+        }
+    }
+
+    /// <summary>見えている要素の位置。木の中の道順を名前にする（同じ要素を前後で突き合わせる）。</summary>
+    static Dictionary<string, Box> Snapshot(FrameworkElement root)
+    {
+        var boxes = new Dictionary<string, Box>();
+        void Walk(DependencyObject node, string path)
+        {
+            var count = VisualTreeHelper.GetChildrenCount(node);
+            for (var i = 0; i < count; i++)
+            {
+                var child = VisualTreeHelper.GetChild(node, i);
+                var p = $"{path}/{i}";
+                if (child is FrameworkElement fe)
+                {
+                    if (fe.Visibility != Visibility.Visible || fe.ActualWidth <= 0) continue;
+                    // 吹き出し（Flyout）や、項目の一覧の中身は比べない（顔ぶれが変わるのは想定どおり）
+                    if (fe is Popup) continue;
+                    var name = string.IsNullOrEmpty(fe.Name) ? fe.GetType().Name : $"{fe.GetType().Name}#{fe.Name}";
+                    try
+                    {
+                        var r = fe.TransformToVisual(root).TransformBounds(new Windows.Foundation.Rect(0, 0, fe.ActualWidth, fe.ActualHeight));
+                        boxes[p] = new Box(name, r.X, r.Y, r.Height, fe is TextBlock);
+                    }
+                    catch (ArgumentException)
+                    {
+                        continue;
+                    }
+                    // 部品の中の動き（スイッチの丸・つまみ）と、高さの決まった枠の中の一覧は、比べない
+                    if (fe is ToggleSwitch or Slider or ComboBox or NumberBox or TextBox or CheckBox or RadioButton or Button) continue;
+                    if (fe is ScrollViewer) continue;
+                }
+                Walk(child, p);
+            }
+        }
+        Walk(root, "");
+        return boxes;
+    }
+
+    static List<string> Compare(Dictionary<string, Box> before, Dictionary<string, Box> after)
+    {
+        var moved = new List<string>();
+        foreach (var (path, a) in before)
+        {
+            if (!after.TryGetValue(path, out var b) || a.Name != b.Name) continue;
+            var shifted = Math.Abs(a.X - b.X) > 0.5 || Math.Abs(a.Y - b.Y) > 0.5;
+            var resized = !a.IsText && Math.Abs(a.H - b.H) > 0.5;
+            if (shifted || resized) moved.Add($"{a.Name} ({a.X:0},{a.Y:0},h{a.H:0}→{b.X:0},{b.Y:0},h{b.H:0})");
+        }
+        return moved;
+    }
+
+    static async Task Shot(FrameworkElement root, string path)
+    {
+        var target = root is UserControl { Content: ScrollViewer { Content: FrameworkElement content } } ? content : root;
+        var bitmap = new RenderTargetBitmap();
+        await bitmap.RenderAsync(target);
+        var pixels = await bitmap.GetPixelsAsync();
+        using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+            (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, pixels.ToArray());
+        await encoder.FlushAsync();
+        stream.Seek(0);
+        var bytes = new byte[stream.Size];
+        await stream.AsStreamForRead().ReadExactlyAsync(bytes);
+        await File.WriteAllBytesAsync(path, bytes);
+    }
+}

@@ -1,0 +1,42 @@
+namespace Kasane.Panel.Services;
+
+/// <summary>settings.json の項目の型。</summary>
+public enum Kind { Bool, Number, Integer, Text, Choice, List }
+
+/// <summary>settings.json の 1 項目（本体の src/panel.rs が読むもの）。Default が null なら、本体の既定が状況しだい。</summary>
+public sealed record Item(string Key, Kind Kind, object? Default, string Where, string[]? Values = null);
+
+/// <summary>本体が読む項目の一覧（src/panel.rs・main.rs）。開発者向けの頁で、すべてを変えられるようにする。</summary>
+public static class Schema
+{
+    public static readonly Item[] Known =
+    [
+        new("engine", Kind.Choice, "deepl", "翻訳エンジン", Engines.All.Select(e => e.Id).Append("mock").ToArray()),
+        new("mode", Kind.Choice, "replace", "ホーム・表示", ["replace", "always", "hover", "off"]),
+        new("modes", Kind.List, "replace, off", "表示"),
+        new("style", Kind.Choice, "inplace", "表示", ["inplace", "note"]),
+        new("shape", Kind.Choice, "soft", "表示", ["soft", "rect", "brush"]),
+        new("motion", Kind.Choice, "smooth", "表示", ["smooth", "predict", "jump"]),
+        new("fade_out", Kind.Bool, true, "表示"),
+        new("pending", Kind.Bool, true, "表示"),
+        new("scale", Kind.Number, 1.0, "表示（0.6〜1.5）"),
+        new("match_original_size", Kind.Bool, false, "表示"),
+        new("shrink", Kind.Bool, true, "表示"),
+        new("min_scale", Kind.Number, 0.7, "表示（0.4〜1.0）"),
+        new("extend", Kind.Bool, true, "表示"),
+        new("wrap", Kind.Bool, true, "表示"),
+        new("fallback", Kind.Choice, "normal", "表示", ["normal", "note", "english", "here"]),
+        new("k2", Kind.Bool, true, "文字認識"),
+        new("prefetch", Kind.Bool, true, "文字認識"),
+        new("capture", Kind.Bool, false, "文字認識"),
+        new("all_out", Kind.Bool, false, "文字認識"),
+        new("learn", Kind.Bool, false, "学習データ"),
+        new("learn_cap_mb", Kind.Integer, 2048L, "学習データ（64 以上）"),
+        new("learn_exclude", Kind.List, "", "学習データ"),
+        new("learn_chat", Kind.Bool, false, "学習データ"),
+        new("judge", Kind.Bool, false, "開発者向け（capture も必要）"),
+        new("tilted_text", Kind.Bool, null, "開発者向け（既定は環境変数 KASANE_TILTED_TEXT）"),
+    ];
+
+    public static Item? Find(string key) => Known.FirstOrDefault(i => i.Key == key);
+}

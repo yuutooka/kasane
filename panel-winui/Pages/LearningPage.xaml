@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Kasane.Panel.Pages.LearningPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:c="using:Kasane.Panel.Controls">
+    <ScrollViewer>
+        <StackPanel Style="{StaticResource PageStack}">
+            <TextBlock Text="学習データ" Style="{StaticResource PageTitle}" />
+            <TextBlock Text="文字認識のモデルを育てるため、翻訳中のウィンドウの画像と読み取り結果を、この PC の中だけに保存します。文章そのものは保存せず、入力欄とパスワード欄は塗りつぶしてから保存します。" Style="{StaticResource PageLead}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="学習データを保存する" Description="保存先は %USERPROFILE%\.kasane\learn です。">
+                    <ToggleSwitch x:Name="Learn" />
+                </c:SettingRow>
+                <c:SettingRow Header="保存する量の上限" Description="上限を超えると、古いものから削除します。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <TextBlock x:Name="Usage" Width="150" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text2Brush}" />
+                        <NumberBox x:Name="Cap" Width="150" Minimum="64" Maximum="1000000" SmallChange="256" LargeChange="1024"
+                                   SpinButtonPlacementMode="Compact" />
+                        <TextBlock Text="MB" VerticalAlignment="Center" Foreground="{ThemeResource Text2Brush}" />
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow Header="チャットアプリも保存する" Description="Discord などのチャットアプリは、標準では保存しません。">
+                    <ToggleSwitch x:Name="Chat" />
+                </c:SettingRow>
+                <c:SettingRow Header="保存先" Description="保存された学習データのフォルダーを開きます。">
+                    <Button Content="フォルダーを開く" Click="OnOpenFolder" />
+                </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="保存しないアプリ" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="アプリを追加" Description="プロセス名で指定します（例: keepass.exe）。">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBox x:Name="NewApp" Width="220" PlaceholderText="プロセス名" />
+                        <Button x:Name="AddApp" Content="追加" Click="OnAddApp" />
+                    </StackPanel>
+                </c:SettingRow>
+                <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">
+                    <Grid Height="168">
+                        <ScrollViewer Padding="0,4,0,4">
+                            <StackPanel x:Name="Excluded" />
+                        </ScrollViewer>
+                        <TextBlock x:Name="ExcludedEmpty" Margin="16,0,16,0" VerticalAlignment="Center"
+                                   Foreground="{ThemeResource Text2Brush}" Text="追加したアプリはありません。" />
+                    </Grid>
+                </ContentControl>
+            </c:SettingGroup>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

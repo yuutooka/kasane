@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Kasane.Panel.Pages.EnginePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:c="using:Kasane.Panel.Controls">
+    <ScrollViewer>
+        <StackPanel Style="{StaticResource PageStack}">
+            <TextBlock Text="翻訳エンジン" Style="{StaticResource PageTitle}" />
+            <TextBlock Text="画面の英語を翻訳するエンジンを選びます。変更はすぐに反映されます。" Style="{StaticResource PageLead}" />
+
+            <TextBlock Text="インターネットを使う" Style="{StaticResource GroupTitle}" Margin="0,0,0,8" />
+            <c:SettingGroup x:Name="NetGroup" />
+            <TextBlock Text="この PC だけで動く" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup x:Name="LocalGroup" />
+
+            <!-- 選んだエンジンの説明: 高さは一定。深い青では、奥へ続く覗き窓になる -->
+            <Grid x:Name="Detail" Height="150" Margin="0,20,0,0" Background="{ThemeResource DetailBrush}">
+                <Grid x:Name="Well" Visibility="Collapsed">
+                    <Image x:Name="WellWater" Stretch="UniformToFill" Margin="-24" />
+                    <Image x:Name="WellGrid" Stretch="None" Margin="-24" Opacity="0.9" />
+                    <!-- 内側の縁を四方から沈める（奥へ続いて見える） -->
+                    <Rectangle Height="36" VerticalAlignment="Top">
+                        <Rectangle.Fill>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#E6010609" Offset="0" />
+                                <GradientStop Color="#00010609" Offset="1" />
+                            </LinearGradientBrush>
+                        </Rectangle.Fill>
+                    </Rectangle>
+                    <Rectangle Height="36" VerticalAlignment="Bottom">
+                        <Rectangle.Fill>
+                            <LinearGradientBrush StartPoint="0,1" EndPoint="0,0">
+                                <GradientStop Color="#E6010609" Offset="0" />
+                                <GradientStop Color="#00010609" Offset="1" />
+                            </LinearGradientBrush>
+                        </Rectangle.Fill>
+                    </Rectangle>
+                    <Rectangle Width="56" HorizontalAlignment="Left">
+                        <Rectangle.Fill>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                <GradientStop Color="#E6010609" Offset="0" />
+                                <GradientStop Color="#00010609" Offset="1" />
+                            </LinearGradientBrush>
+                        </Rectangle.Fill>
+                    </Rectangle>
+                    <Rectangle Width="56" HorizontalAlignment="Right">
+                        <Rectangle.Fill>
+                            <LinearGradientBrush StartPoint="1,0" EndPoint="0,0">
+                                <GradientStop Color="#E6010609" Offset="0" />
+                                <GradientStop Color="#00010609" Offset="1" />
+                            </LinearGradientBrush>
+                        </Rectangle.Fill>
+                    </Rectangle>
+                    <Border BorderBrush="{ThemeResource FrameLineBrush}" BorderThickness="1" />
+                </Grid>
+                <Grid Padding="20,16,20,14" RowSpacing="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="44" />
+                        <RowDefinition Height="20" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Grid>
+                        <TextBlock x:Name="DetailName" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource Text1Brush}" />
+                        <TextBlock x:Name="DetailState" Width="180" TextAlignment="Right" FontSize="12.5" Foreground="{ThemeResource AccentBrush}"
+                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+                    <TextBlock x:Name="DetailText" Grid.Row="1" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
+                               Foreground="{ThemeResource Text2Brush}" LineHeight="22" />
+                    <TextBlock x:Name="DetailNote" Grid.Row="2" FontSize="12.5" TextTrimming="CharacterEllipsis"
+                               Foreground="{ThemeResource CautionBrush}" />
+                    <Grid Grid.Row="3" VerticalAlignment="Bottom" ColumnSpacing="24">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="96" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock FontSize="12.5" Foreground="{ThemeResource Text2Brush}">
+                            <Run Text="送信" /><Run Text="  " /><Run x:Name="FactSend" Foreground="{ThemeResource Text1Brush}" />
+                        </TextBlock>
+                        <TextBlock Grid.Column="1" FontSize="12.5" Foreground="{ThemeResource Text2Brush}" TextTrimming="CharacterEllipsis">
+                            <Run Text="必要なもの" /><Run Text="  " /><Run x:Name="FactNeeds" Foreground="{ThemeResource Text1Brush}" />
+                        </TextBlock>
+                        <TextBlock x:Name="FactKeyLine" Grid.Column="2" FontSize="12.5" Foreground="{ThemeResource Text2Brush}">
+                            <Run Text="API キー" /><Run Text="  " /><Run x:Name="FactKey" Foreground="{ThemeResource Text1Brush}" />
+                        </TextBlock>
+                    </Grid>
+                </Grid>
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

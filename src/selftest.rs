@@ -11,8 +11,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC,
     DeleteObject, DrawTextW, EndPaint, ExcludeClipRect, FillRect, GetDC, GetPixel, InvalidateRect, ReleaseDC,
     SelectObject, SetBkMode, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_LEFT,
-    DT_SINGLELINE, DT_WORDBREAK,
-    FW_NORMAL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DT_SINGLELINE, DT_WORDBREAK, FW_NORMAL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -128,7 +127,12 @@ impl Scroll {
                 let s = (std::f64::consts::TAU * f * t + p).sin() - p.sin();
                 ((ax * s).round() as i32, (ay * s).round() as i32)
             };
-            return [w(a, 0.0, 0.8, 0.0), w(0.0, 0.4 * a, 1.1, 1.0), w(0.8 * a, 0.3 * a, 0.6, 2.0), w(-1.2 * a, 0.0, 0.9, 3.0)];
+            return [
+                w(a, 0.0, 0.8, 0.0),
+                w(0.0, 0.4 * a, 1.1, 1.0),
+                w(0.8 * a, 0.3 * a, 0.6, 2.0),
+                w(-1.2 * a, 0.0, 0.9, 3.0),
+            ];
         }
         let y = match &self.path {
             Some(p) => p.get((t * 1000.0) as usize).or(p.last()).map_or(0, |y| y.round() as i32),
@@ -162,7 +166,13 @@ fn scroll_path(profile: &str, speed: f64, seed: u64, secs: f64) -> Option<Vec<f3
                     if rand() < 0.2 {
                         dir = -dir;
                     }
-                    let notches = if rand() < 0.7 { 1.0 } else if rand() < 0.7 { 2.0 } else { 3.0 };
+                    let notches = if rand() < 0.7 {
+                        1.0
+                    } else if rand() < 0.7 {
+                        2.0
+                    } else {
+                        3.0
+                    };
                     target += dir * notch * notches;
                     if !(0.0..=SCROLL_MAX).contains(&target) {
                         target = target.clamp(0.0, SCROLL_MAX);
@@ -1724,7 +1734,9 @@ pub fn motion_bench(args: &[String]) -> i32 {
     originals.sort_by(|a, b| (a.3 .1 + a.4 .1).total_cmp(&(b.3 .1 + b.4 .1)));
     let reshows = events
         .iter()
-        .filter(|e| matches!(e, MotionEvent::Show { t, rel, origin, .. } if *t >= start && rel.1 + origin.1 < text_bottom))
+        .filter(
+            |e| matches!(e, MotionEvent::Show { t, rel, origin, .. } if *t >= start && rel.1 + origin.1 < text_bottom),
+        )
         .count();
     if originals.is_empty() {
         eprintln!("動き始める前に訳が出ませんでした（{} 件の記録）", events.len());

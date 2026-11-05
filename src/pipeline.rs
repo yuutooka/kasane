@@ -878,10 +878,7 @@ impl Reader {
         let independent: Vec<bool> = changed
             .iter()
             .enumerate()
-            .map(|(k, &i)| {
-                full_scans[k]
-                    && shifts[k].is_some_and(|d| independent_match(&self.map, i, d))
-            })
+            .map(|(k, &i)| full_scans[k] && shifts[k].is_some_and(|d| independent_match(&self.map, i, d)))
             .collect();
         let moves = choose_moves(&areas, &shifts, &visible, &independent);
         let mut paused = false;
@@ -939,11 +936,8 @@ impl Reader {
                 if self.feeder.send(Cmd::Move { key: s.id, dx, dy }) {
                     self.lag.moved();
                     event("ずらす", &s.text);
-                    let detail = format!(
-                        "dx={dx} dy={dy} support={} independent={}",
-                        support((dx, dy)),
-                        independent[k]
-                    );
+                    let detail =
+                        format!("dx={dx} dy={dy} support={} independent={}", support((dx, dy)), independent[k]);
                     trace::record(&app, fno, Stage::Motion, "scroll_move", s.id, &s.text, Some(s.rel), detail);
                     moved = true;
                     s.move_by(dx, dy);
@@ -3464,30 +3458,18 @@ mod tests {
         // ページの中の 2 つが同じずれ → 動かす。窓の枠の 1 つは別の入れ物なので、ページの票を使えない
         let areas = [page_area, page_area, window];
         let shifts = [Some((0, -40)), Some((0, -40)), Some((0, -40))];
-        assert_eq!(
-            choose_moves(&areas, &shifts, &[3, 3, 2], &[false; 3]),
-            vec![Some((0, -40)), Some((0, -40)), None]
-        );
+        assert_eq!(choose_moves(&areas, &shifts, &[3, 3, 2], &[false; 3]), vec![Some((0, -40)), Some((0, -40)), None]);
         // ずれがそろわない → 隠す。入れ物に見えている訳が 1 つだけなら、それ 1 つで動かす
         let shifts = [Some((0, -40)), Some((12, 0)), Some((5, 5))];
-        assert_eq!(
-            choose_moves(&areas, &shifts, &[2, 2, 1], &[false; 3]),
-            vec![None, None, Some((5, 5))]
-        );
-        assert_eq!(
-            choose_moves(&areas, &[None, None, None], &[2, 2, 1], &[false; 3]),
-            vec![None, None, None]
-        );
+        assert_eq!(choose_moves(&areas, &shifts, &[2, 2, 1], &[false; 3]), vec![None, None, Some((5, 5))]);
+        assert_eq!(choose_moves(&areas, &[None, None, None], &[2, 2, 1], &[false; 3]), vec![None, None, None]);
     }
 
     #[test]
     fn distinct_labels_can_move_independently_without_a_scroll_vote() {
         let same_area = Rect { x: 0, y: 0, w: 800, h: 600 };
         let shifts = [Some((10, 0)), Some((0, -12)), Some((-8, 6))];
-        assert_eq!(
-            choose_moves(&[same_area; 3], &shifts, &[3; 3], &[true, true, true]),
-            shifts.to_vec()
-        );
+        assert_eq!(choose_moves(&[same_area; 3], &shifts, &[3; 3], &[true, true, true]), shifts.to_vec());
         // 大きなジャンプや同名の個体は、個別採用条件を満たさなければ保留する。
         assert_eq!(
             choose_moves(&[same_area; 3], &shifts, &[3; 3], &[true, false, false]),
@@ -3532,7 +3514,13 @@ mod tests {
         ];
         let moves = [(12, 3), (-9, 4), (5, -11)];
         let blank = || crate::wgc::Frame {
-            w: 360, h: 180, bgra: vec![240u8; 360 * 180 * 4], origin: (0, 0), id: 1, time: 0, dirty: None,
+            w: 360,
+            h: 180,
+            bgra: vec![240u8; 360 * 180 * 4],
+            origin: (0, 0),
+            id: 1,
+            time: 0,
+            dirty: None,
         };
         let mut before = blank();
         let mut after = blank();

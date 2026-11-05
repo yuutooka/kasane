@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Kasane.Panel.Pages.HomePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:c="using:Kasane.Panel.Controls">
+    <ScrollViewer>
+        <StackPanel Style="{StaticResource PageStack}">
+            <TextBlock Text="ホーム" Style="{StaticResource PageTitle}" />
+            <TextBlock Text="kasane の状態です。このウィンドウを閉じても、kasane は動き続けます。" Style="{StaticResource PageLead}" />
+
+            <!-- 状態: 高さは一定（起動・停止・読み込み・失敗で動かない） -->
+            <c:SettingGroup>
+                <ContentControl HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" IsTabStop="False">
+                    <Grid x:Name="StateArea" Height="112" Padding="20,16,20,14" ColumnSpacing="20" RowSpacing="4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <TextBlock x:Name="StateTitle" Text="停止中" FontSize="20" FontWeight="SemiBold"
+                                   FontFamily="{StaticResource DisplayFont}" Foreground="{ThemeResource Text1Brush}" />
+                        <TextBlock x:Name="StateDetail" Grid.Row="1" Text="" Foreground="{ThemeResource Text2Brush}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="28" VerticalAlignment="Bottom">
+                            <TextBlock FontSize="12.5" Foreground="{ThemeResource Text2Brush}">
+                                <Run Text="翻訳中のウィンドウ" /><Run Text="  " /><Run x:Name="WindowCount" Text="0" Foreground="{ThemeResource Text1Brush}" />
+                            </TextBlock>
+                            <TextBlock FontSize="12.5" Foreground="{ThemeResource Text2Brush}">
+                                <Run Text="翻訳メモリ" /><Run Text="  " /><Run x:Name="MemoryCount" Text="0" Foreground="{ThemeResource Text1Brush}" /><Run Text=" 件" />
+                            </TextBlock>
+                        </StackPanel>
+                        <Button x:Name="StartStop" Grid.Column="1" Grid.RowSpan="2" Width="108" VerticalAlignment="Top"
+                                Content="起動" Click="OnStartStop" />
+                    </Grid>
+                </ContentControl>
+            </c:SettingGroup>
+
+            <TextBlock Text="表示" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="表示モード" Description="Ctrl+Alt+M でも切り替えられます。">
+                    <ComboBox x:Name="Mode" Width="300">
+                        <x:String>翻訳を表示（ポイントで原文）</x:String>
+                        <x:String>常に翻訳</x:String>
+                        <x:String>ポイントしたときだけ翻訳</x:String>
+                        <x:String>原文のみ</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="翻訳中のウィンドウ" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">
+                    <Grid Height="168">
+                        <ScrollViewer Padding="0,4,0,4">
+                            <ItemsControl x:Name="WindowList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="x:String">
+                                        <Grid Height="40" Padding="20,0,20,0" ColumnSpacing="14">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <FontIcon Glyph="&#xE737;" FontSize="14" Foreground="{ThemeResource Text2Brush}" />
+                                            <TextBlock Grid.Column="1" Text="{x:Bind}" VerticalAlignment="Center"
+                                                       Foreground="{ThemeResource Text1Brush}" TextTrimming="CharacterEllipsis" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                        <TextBlock x:Name="WindowEmpty" Margin="20,0,20,0" VerticalAlignment="Center" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource Text2Brush}"
+                                   Text="翻訳したいウィンドウにカーソルを置いて、Ctrl+Alt+T を押してください。" />
+                    </Grid>
+                </ContentControl>
+            </c:SettingGroup>
+
+            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,12,0,0">
+                <Button x:Name="Refresh" Content="すべて再翻訳" Click="OnRefresh" />
+                <Button x:Name="ClearMemory" Content="翻訳メモリを消去…">
+                    <Button.Flyout>
+                        <Flyout x:Name="ClearFlyout">
+                            <StackPanel Width="300" Spacing="14">
+                                <TextBlock x:Name="ClearQuestion" TextWrapping="Wrap"
+                                           Text="翻訳メモリを消去して、表示中の訳文を作り直します。元に戻すことはできません。" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button Content="消去" Style="{StaticResource AccentButtonStyle}" Click="OnClearMemory" />
+                                    <Button Content="キャンセル" Click="OnClearCancel" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Flyout>
+                    </Button.Flyout>
+                </Button>
+            </StackPanel>
+
+            <TextBlock Text="ショートカット" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="カーソルの下のウィンドウを翻訳 / 翻訳をやめる" MinHeight="48">
+                    <TextBlock Text="Ctrl+Alt+T" Foreground="{ThemeResource Text2Brush}" />
+                </c:SettingRow>
+                <c:SettingRow Header="すべて再翻訳" MinHeight="48">
+                    <TextBlock Text="Ctrl+Alt+R、または訳文の上で右ダブルクリック" Foreground="{ThemeResource Text2Brush}" />
+                </c:SettingRow>
+                <c:SettingRow Header="表示モードを切り替え" MinHeight="48">
+                    <TextBlock Text="Ctrl+Alt+M" Foreground="{ThemeResource Text2Brush}" />
+                </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="このウィンドウ" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="外観" Description="このウィンドウの色と背景を選びます。">
+                    <ComboBox x:Name="LookChoice" Width="220" />
+                </c:SettingRow>
+            </c:SettingGroup>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>
