@@ -822,9 +822,12 @@ fn extend_right(
         let i = (y * w + x) * 4;
         (px[i] as i32 * 29 + px[i + 1] as i32 * 150 + px[i + 2] as i32 * 77) >> 8
     };
+    // 地の明るさは、行のすぐ右（語の間の 2 倍まで）だけで決める。右端まで見ると、ボタンの面より外の暗い枠・まわりの
+    // 地が多くなって地と取り違え、明るい面を字の続きとみなして、消す箱を枠まで広げていた（ゲームのメニュー）
+    let near = limit.min(x1 + (2 * gap).max(8));
     let mut hist = [0u32; 256];
     for y in top..bottom {
-        for x in x1..limit {
+        for x in x1..near {
             hist[luma(x, y) as usize] += 1;
         }
     }

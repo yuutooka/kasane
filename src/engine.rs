@@ -8,6 +8,7 @@
 //! | Azure AI Translator（F0） | 未測定。文は自然、短い札は苦手 | 1 画面 0.2〜0.5 秒、まとめて届く | 月 200 万字まで無料。送った文は保存されない |
 //! | ローカル（`local`: Hy-MT2-1.8B） | 68.2 | 短い札 0.2 秒、文 1〜2 秒 | ネットに送らない（local.rs） |
 //! | ローカル（`local-quality`: Hy-MT2-7B） | 86.2 | 1 画面 8 秒前後 | 〃 |
+//! | ローカル（`local-light`: FuguMT＋opus-mt、CPU） | 61.5 | 短い札 0.035 秒、段落 0.38 秒 | 〃。いちばん軽い。GPU・NPU を使わず、裏のサーバーも無い（marian.rs） |
 //! | Mock | – | すぐ | 自動テスト用。決まった訳を返す |
 //!
 //! 指示文と例は調査 B のもの（tl/system_prompt.txt, tl/examples.json）。
@@ -45,6 +46,9 @@ pub struct Request {
     /// desktop / web / devtool / game / chat / document
     pub kind: &'static str,
     pub blocks: Vec<ReqBlock>,
+    /// 文脈を添える（設定 `context`）: 窓の題名・アプリ・画面のほかの文を、翻訳器に背景として渡す。切ると、訳す文だけを
+    /// 渡す（画面の種類による丁寧さの選び方は残す）
+    pub context: bool,
 }
 
 impl Request {
@@ -67,6 +71,10 @@ impl Request {
                 o
             })
             .collect();
+        if !self.context {
+            // 文脈を添えない: アプリと窓の題名は渡さない（画面の種類だけ）
+            return json!({ "app": { "kind": self.kind }, "blocks": blocks }).to_string();
+        }
         json!({ "app": { "process": self.process, "title": self.title, "kind": self.kind }, "blocks": blocks })
             .to_string()
     }
@@ -79,7 +87,7 @@ pub trait Engine: Send {
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String>;
 }
 
-/// 名前からエンジンを作る（claude / deepl / sarashina / azure / local / local-npu / local-quality / mock）。
+/// 名前からエンジンを作る（claude / deepl / sarashina / azure / local / local-npu / local-quality / local-light / mock）。
 pub fn create(name: &str) -> Result<Box<dyn Engine>, String> {
     match name {
         "claude" => Ok(Box::new(Claude::new()?)),
@@ -89,7 +97,7 @@ pub fn create(name: &str) -> Result<Box<dyn Engine>, String> {
         "mock" => Ok(Box::new(Mock)),
         local if crate::local::is_local(local) => Ok(Box::new(crate::local::Local::new(local)?)),
         other => Err(format!(
-            "知らないエンジンです: {other}（claude / deepl / sarashina / azure / local / local-npu / local-quality / mock）"
+            "知らないエンジンです: {other}（claude / deepl / sarashina / azure / local / local-npu / local-quality / local-light / mock）"
         )),
     }
 }
@@ -118,6 +126,10 @@ impl Engine for Mock {
     }
 
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+        // 開発用: 訳が届くまでの時間をまねる（`KASANE_MOCK_DELAY_MS`。エンジンの速さで追い方が変わるかを試す）
+        if let Some(ms) = std::env::var("KASANE_MOCK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         for b in req.blocks.iter().filter(|b| !b.ctx) {
             let ja = MOCK_DICTIONARY
                 .iter()
@@ -185,13 +197,17 @@ impl Engine for DeepL {
             "chat" => "prefer_less",
             _ => "default",
         };
-        let body = json!({
+        let mut body = json!({
             "text": todo.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
             "source_lang": "EN",
             "target_lang": "JA",
             "context": context,
             "formality": formality,
         });
+        if !req.context {
+            // 文脈を添えない（設定 `context`）: 訳す文だけを送る
+            body.as_object_mut().map(|o| o.remove("context"));
+        }
         let auth = format!("DeepL-Auth-Key {}", self.key);
         let (status, text) =
             net::post_json(self.host, "/v2/translate", &[("Authorization", auth.as_str())], &body.to_string())?;
@@ -584,6 +600,23 @@ impl Drop for Claude {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn without_context_the_window_title_is_not_sent() {
+        let block = ReqBlock { id: 1, role: "button", text: "Save".into(), max: None, ctx: false, ja: None };
+        let mut req = Request {
+            process: "Game.exe".into(),
+            title: "Secret project".into(),
+            kind: "game",
+            blocks: vec![block],
+            context: true,
+        };
+        assert!(req.screen_json().contains("Secret project"));
+        req.context = false;
+        let json = req.screen_json();
+        assert!(!json.contains("Secret project") && !json.contains("Game.exe"), "{json}");
+        assert!(json.contains("\"kind\":\"game\"") && json.contains("Save"), "{json}");
+    }
+
     use super::*;
 
     #[test]

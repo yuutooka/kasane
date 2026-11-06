@@ -40,13 +40,16 @@ public static class LayoutCheck
                 var n = 1;
                 foreach (var step in steps)
                 {
+                    // 操作そのものに UI のスレッドがかかった時間（ファイルを待っていないかを見る）
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
                     await step.Act();
+                    var busy = clock.Elapsed.TotalMilliseconds;
                     await Settle();
                     var after = Snapshot(root);
                     var moved = Compare(before, after);
                     if (Math.Abs(scroller.VerticalOffset - offset) > 0.5) moved.Insert(0, $"スクロール位置 {offset:0}→{scroller.VerticalOffset:0}");
                     offset = scroller.VerticalOffset;
-                    report.Add($"{page} / {step.Name}: {(moved.Count == 0 ? "動いた要素なし" : $"{moved.Count} 個が動いた: " + string.Join("; ", moved.Take(6)))}");
+                    report.Add($"{page} / {step.Name}: {(moved.Count == 0 ? "動いた要素なし" : $"{moved.Count} 個が動いた: " + string.Join("; ", moved.Take(6)))}（操作 {busy:0.0} ms）");
                     await Shot(pageRoot, Path.Combine(outDir, $"{page}-{n++:00}-{step.Name}.png"));
                     before = after;
                 }
@@ -57,6 +60,33 @@ public static class LayoutCheck
             report.Add("失敗: " + e);
         }
         File.WriteAllLines(Path.Combine(outDir, "layout.txt"), report);
+        Application.Current.Exit();
+    }
+
+    /// <summary>
+    /// 頁ぜんぶ（スクロールの先まで）を、中身の地の色の上に描いて保存する（kasane-panel --full-shots 出力フォルダー）。
+    /// kasane は動いていて 3 つのウィンドウを訳している、という状態で撮る。見た目の見直し用。
+    /// </summary>
+    public static async void FullShots(MainWindow window, string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+        try
+        {
+            await Task.Delay(1500);
+            Running = RunningStatus("local", ["main.rs — kasane — Visual Studio Code", "Steam — Library", "Settings — Display"]);
+            foreach (var page in new[] { "home", "engine", "display", "recognition", "learning", "developer" })
+            {
+                window.Go(page);
+                await Settle();
+                await Task.Delay(400);
+                var pageRoot = window.PageElements.First(p => (string)p.Tag == page);
+                await Shot(pageRoot, Path.Combine(outDir, $"{page}.png"), Look.ContentColor());
+            }
+        }
+        catch (Exception e)
+        {
+            File.WriteAllText(Path.Combine(outDir, "error.txt"), e.ToString());
+        }
         Application.Current.Exit();
     }
 
@@ -130,6 +160,7 @@ public static class LayoutCheck
             .Append(new Step("読み込み中", Set(RunningStatus("local", three, "loading", "deepl"))))
             .Append(new Step("失敗", Set(RunningStatus("local", three, "error", null, "DEEPL_API_KEY がありません"))))
             .Append(new Step("停止中", Set(new JsonObject())))
+            .Append(new Step("文脈オフ", Do(() => Find<ToggleSwitch>("engine", "ContextSwitch").IsOn = false)))
             .ToArray());
         yield return ("display",
         [
@@ -144,14 +175,28 @@ public static class LayoutCheck
             new("英字に合わせる", Do(() => Find<ToggleSwitch>("display", "MatchSize").IsOn = true)),
             new("収まらない場合", Do(() => Find<ComboBox>("display", "Fallback").SelectedIndex = 3)),
             new("スタイル", Do(() => Find<ComboBox>("display", "StyleChoice").SelectedIndex = 1)),
+            new("小さな動き", Do(() => Find<ToggleSwitch>("display", "FineMotion").IsOn = false)),
+            new("追従2", Do(() => Find<ComboBox>("display", "MotionChoice").SelectedIndex = 1)),
+            new("追従3", Do(() => Find<ComboBox>("display", "MotionChoice").SelectedIndex = 2)),
+            new("追従4", Do(() => Find<ComboBox>("display", "MotionChoice").SelectedIndex = 3)),
+            new("追従5", Do(() => Find<ComboBox>("display", "MotionChoice").SelectedIndex = 4)),
+            new("透かす", Do(() => Find<ToggleSwitch>("display", "Peek").IsOn = true)),
+            new("待ち時間", Do(() => Find<Slider>("display", "PeekWait").Value = 1500)),
         ]);
-        yield return ("recognition", All<ToggleSwitch>("recognition").Select((t, i) => new Step($"切り替え{i + 1}", Do(() => t.IsOn = !t.IsOn))).ToArray());
+        // 頁が隠れている間は部品が木に無いので、名前で引く（切り替えるときに引く）
+        yield return ("recognition", new[] { "Uia", "K2", "Prefetch", "Capture", "AllOut" }
+            .Select(name => new Step(name, Do(() =>
+            {
+                var t = Find<ToggleSwitch>("recognition", name);
+                t.IsOn = !t.IsOn;
+            }))).ToArray());
         yield return ("learning",
         [
             new("保存オン", Do(() => Find<ToggleSwitch>("learning", "Learn").IsOn = true)),
             new("除外1つ", Do(() => Live.Set("learn_exclude", new JsonArray("keepass.exe")))),
             new("除外6つ", Do(() => Live.Set("learn_exclude", new JsonArray("a.exe", "b.exe", "c.exe", "d.exe", "e.exe", "f.exe")))),
             new("上限", Do(() => Find<NumberBox>("learning", "Cap").Value = 4096)),
+            new("動きの材料", Do(() => Find<ToggleSwitch>("learning", "W1Collect").IsOn = true)),
         ]);
         yield return ("developer",
         [
@@ -226,12 +271,26 @@ public static class LayoutCheck
         return moved;
     }
 
-    static async Task Shot(FrameworkElement root, string path)
+    static async Task Shot(FrameworkElement root, string path, Windows.UI.Color? background = null)
     {
         var target = root is UserControl { Content: ScrollViewer { Content: FrameworkElement content } } ? content : root;
         var bitmap = new RenderTargetBitmap();
         await bitmap.RenderAsync(target);
         var pixels = await bitmap.GetPixelsAsync();
+        if (background is { } bg)
+        {
+            // 透けている所を、中身の地の色で埋める（画素は前乗算の BGRA）
+            var data = pixels.ToArray();
+            for (var i = 0; i < data.Length; i += 4)
+            {
+                var a = data[i + 3] / 255.0;
+                data[i] = (byte)(data[i] + bg.B * (1 - a));
+                data[i + 1] = (byte)(data[i + 1] + bg.G * (1 - a));
+                data[i + 2] = (byte)(data[i + 2] + bg.R * (1 - a));
+                data[i + 3] = 255;
+            }
+            pixels = data.AsBuffer();
+        }
         using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
         var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
         encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,

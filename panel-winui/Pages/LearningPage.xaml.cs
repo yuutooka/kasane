@@ -14,6 +14,11 @@ public sealed partial class LearningPage : UserControl
         InitializeComponent();
         Bind.Toggle(Learn, "learn", false);
         Bind.Toggle(Chat, "learn_chat", false);
+        Bind.Toggle(W1Collect, "w1_collect", false);
+        // 保存しないときは、上限とチャットの行は効かないので、隠さずに無効にする
+        void Enable() => CapRow.IsEnabled = ChatRow.IsEnabled = Learn.IsOn;
+        Learn.Toggled += (_, _) => Enable();
+        Loaded += (_, _) => Enable();
         Cap.ValueChanged += (_, e) =>
         {
             if (Live.Syncing || double.IsNaN(e.NewValue)) return;
@@ -35,7 +40,7 @@ public sealed partial class LearningPage : UserControl
     void Show()
     {
         var cap = Live.Num(Live.Settings["learn_cap_mb"]) ?? 2048;
-        if (Math.Abs(Cap.Value - cap) > 0.5) Cap.Value = cap;
+        if (double.IsNaN(Cap.Value) || Math.Abs(Cap.Value - cap) > 0.5) Cap.Value = cap;
 
         var names = Names();
         var key = string.Join("\n", names);
@@ -44,7 +49,7 @@ public sealed partial class LearningPage : UserControl
         Excluded.Children.Clear();
         foreach (var name in names)
         {
-            var row = new Grid { Height = 40, Padding = new Thickness(16, 0, 12, 0) };
+            var row = new Grid { Height = 40, Padding = new Thickness(16, 0, 8, 0) };
             row.Children.Add(new TextBlock { Text = name, VerticalAlignment = VerticalAlignment.Center });
             var remove = new Button
             {
@@ -97,6 +102,12 @@ public sealed partial class LearningPage : UserControl
     void OnOpenFolder(object sender, RoutedEventArgs e)
     {
         var dir = KasaneFiles.PathOf("learn");
+        Launcher.Open(Directory.Exists(dir) ? dir : KasaneFiles.Dir);
+    }
+
+    void OnOpenW1Folder(object sender, RoutedEventArgs e)
+    {
+        var dir = KasaneFiles.PathOf("w1data");
         Launcher.Open(Directory.Exists(dir) ? dir : KasaneFiles.Dir);
     }
 }

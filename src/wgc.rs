@@ -9,6 +9,10 @@
 //!
 //! 変わった所（DirtyRegions、Windows 11 24H2 から）も受け取る。取り出したフレーム全部の分を合わせて、
 //! 使う 1 枚に付ける（間のフレームを読み戻さずに捨てても、そこで変わった所を取りこぼさない）。
+//!
+//! 読み戻しは GPU を待たない: 届いたフレームを 2 枚の読み戻し用の板に交互に写し、写し終わった板だけを読む
+//! （`D3D11_MAP_FLAG_DO_NOT_WAIT`）。写し終わっていなければ前の絵を使い、次に見るときに読む。前は写して
+//! すぐ読んでいたので、ゲームが GPU を使っている間、1 枚ごとに 50 ms ほど待っていた（7 Days、1920x1080）。
 
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -26,10 +30,10 @@ use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, DXGI_ERROR_WAS_STILL_DRAWING};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -81,7 +85,12 @@ pub struct WindowCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
-    staging: Option<(u32, u32, ID3D11Texture2D)>,
+    /// 読み戻し用の板 2 枚（大きさと板）。届いたフレームを交互に写す
+    staging: [Option<(u32, u32, ID3D11Texture2D)>; 2],
+    /// 写したが、まだ読んでいないフレーム
+    pending: Option<Pending>,
+    /// 最後に読んだ絵の、プールから取り出した時刻と読み終えた時刻
+    timing: (i64, i64),
     last: Option<Frame>,
     /// 前に読み戻してから取り出したフレームの、変わった所（絵の座標）。None = 分からない所があった
     dirty: Option<Vec<Rect>>,
@@ -90,6 +99,22 @@ pub struct WindowCapture {
     /// 全力（lag.rs）: 毎フレーム届けてもらい、プールがいっぱいでも待たない
     fast: bool,
 }
+
+/// 読み戻し用の板に写したが、まだ読んでいないフレーム。
+struct Pending {
+    slot: usize,
+    w: u32,
+    h: u32,
+    time: i64,
+    /// プールから取り出した時刻（lag::now_100ns）
+    taken: i64,
+    origin: (i32, i32),
+    /// 前に読んだ 1 枚から変わった所（絵の座標）。None = 分からない
+    dirty: Option<Vec<Rect>>,
+}
+
+/// 写したばかりの板を読めるか試す長さ（GPU が空いていれば写し終わる。ゲームが GPU を使っていれば待たない）
+const READ_SPIN: Duration = Duration::from_millis(3);
 
 static BORDERLESS: Once = Once::new();
 /// 届く間隔の下限（100 ns 単位。50 ms）
@@ -148,7 +173,9 @@ impl WindowCapture {
                 pool,
                 session,
                 pool_size,
-                staging: None,
+                staging: [None, None],
+                pending: None,
+                timing: (0, 0),
                 last: None,
                 dirty: None,
                 count: 0,
@@ -189,13 +216,20 @@ impl WindowCapture {
         }
     }
 
+    /// 最後に読んだ絵を、プールから取り出した時刻と読み終えた時刻（lag::now_100ns）。遅れの内訳を測る
+    pub fn timing(&self) -> (i64, i64) {
+        self.timing
+    }
+
     /// 新しい絵が届いていれば読み戻して true（待たない）。
     pub fn poll(&mut self) -> bool {
         self.drain().unwrap_or(false)
     }
 
-    /// プールにたまったフレームを全部取り出し、一番新しいものを読み戻す。新しい絵があれば true。
+    /// プールにたまったフレームを全部取り出し、一番新しいものを読み戻し用の板に写す。写し終わった板があれば
+    /// 読んで、新しい絵があれば true（GPU は待たない）。
     fn drain(&mut self) -> Result<bool> {
+        let mut prof = crate::lag::Prof::new();
         let mut newest = None;
         let mut taken = 0;
         while let Ok(f) = self.pool.TryGetNextFrame() {
@@ -204,18 +238,34 @@ impl WindowCapture {
             taken += 1;
         }
         if taken >= 2 {
-            // プールがいっぱいだった（その間の変化を取りこぼしている）: 次の 1 枚を少しだけ待つ（全力では待たない）
-            if !self.fast {
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            while let Ok(f) = self.pool.TryGetNextFrame() {
-                self.add_dirty(&f);
-                newest = Some(f);
-            }
-            // 取りこぼした間に、どこが変わったかは分からない
+            // プールがいっぱいだった: 取りこぼした間に、どこが変わったかは分からない（前は次の 1 枚を 40 ms 待って
+            // いたが、待つほど見張りが遅れて、またプールがいっぱいになっていた）
             self.dirty = None;
         }
-        let Some(frame) = newest else { return Ok(false) };
+        prof.mark("take");
+        let copied = newest.is_some();
+        if let Some(frame) = newest {
+            self.copy(&frame)?;
+        }
+        prof.mark("copy");
+        // 写したばかりなら、GPU が空いていれば写し終わるのは一瞬: 少しだけ（`READ_SPIN`）読めるか試す。ゲームが
+        // GPU を使っていて写し終わらなければ、待たずに次に見るときに読む
+        let mut r = self.read_pending();
+        if copied {
+            let until = Instant::now() + READ_SPIN;
+            while matches!(r, Ok(false)) && self.pending.is_some() && Instant::now() < until {
+                std::thread::yield_now();
+                r = self.read_pending();
+            }
+        }
+        prof.mark("read");
+        prof.report("wgc");
+        r
+    }
+
+    /// フレームを、まだ読んでいない板（前に写して読んでいない物があれば、もう一方）に写す。前に写して読んで
+    /// いない物は、読まずにこちらに替える（変わった所は合わせる）。
+    fn copy(&mut self, frame: &Direct3D11CaptureFrame) -> Result<()> {
         let time = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
         let content = frame.ContentSize()?;
         if content.Width != self.pool_size.Width || content.Height != self.pool_size.Height {
@@ -231,24 +281,58 @@ impl WindowCapture {
             tex.GetDesc(&mut desc);
             let w = (content.Width as u32).min(desc.Width);
             let h = (content.Height as u32).min(desc.Height);
-            let staging = self.staging_for(&desc)?;
+            let replaced = self.pending.take();
+            // 前に写した板（読んでいなければそれ）と違う方へ写す
+            let slot = replaced.as_ref().map_or_else(|| (self.count as usize + 1) % 2, |p| 1 - p.slot);
+            let staging = self.staging_for(slot, &desc)?;
             self.ctx.CopyResource(&staging, &tex);
+            // すぐ GPU に送る（送らないと、読みに行くまで写し始めない）
+            self.ctx.Flush();
+            // 最初の 1 枚は全部が新しい。読んでいないまま替えた物の変わった所も合わせる
+            let mut dirty = if self.last.is_none() { None } else { self.dirty.take() };
+            if let Some(old) = replaced {
+                dirty = match (dirty, old.dirty) {
+                    (Some(mut a), Some(b)) => {
+                        a.extend(b);
+                        Some(a)
+                    }
+                    _ => None,
+                };
+            }
+            self.dirty = Some(Vec::new());
+            let origin = self.origin_for(w, h);
+            let taken = crate::lag::now_100ns();
+            self.pending = Some(Pending { slot, w, h, time, taken, origin, dirty });
+        }
+        Ok(())
+    }
+
+    /// 写し終わった板があれば読んで、新しい絵にする（写し終わっていなければ false。待たない）。
+    fn read_pending(&mut self) -> Result<bool> {
+        let Some(p) = self.pending.as_ref() else { return Ok(false) };
+        let Some((_, _, staging)) = self.staging[p.slot].clone() else { return Ok(false) };
+        unsafe {
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-            let row = (w * 4) as usize;
-            let mut bgra = vec![0u8; row * h as usize];
-            for y in 0..h as usize {
+            match self.ctx.Map(&staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut map)) {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            let p = self.pending.take().expect("pending");
+            let row = (p.w * 4) as usize;
+            let mut bgra = vec![0u8; row * p.h as usize];
+            for y in 0..p.h as usize {
                 let src = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), row);
                 bgra[y * row..(y + 1) * row].copy_from_slice(src);
             }
             self.ctx.Unmap(&staging, 0);
-            let origin = self.origin_for(w, h);
             self.count += 1;
-            // 最初の 1 枚は全部が新しい。変わった所は画面の座標にして渡し、次の分を集め直す
-            let dirty = if self.last.is_none() { None } else { self.dirty.take() }
-                .map(|v| v.into_iter().map(|r| Rect { x: r.x + origin.0, y: r.y + origin.1, ..r }).collect());
-            self.dirty = Some(Vec::new());
-            self.last = Some(Frame { w, h, bgra, origin, id: self.count, time, dirty });
+            // 変わった所は画面の座標にして渡す
+            let dirty = p
+                .dirty
+                .map(|v| v.into_iter().map(|r| Rect { x: r.x + p.origin.0, y: r.y + p.origin.1, ..r }).collect());
+            self.last = Some(Frame { w: p.w, h: p.h, bgra, origin: p.origin, id: self.count, time: p.time, dirty });
+            self.timing = (p.taken, crate::lag::now_100ns());
         }
         Ok(true)
     }
@@ -269,8 +353,8 @@ impl WindowCapture {
         }
     }
 
-    fn staging_for(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
-        if let Some((w, h, t)) = &self.staging {
+    fn staging_for(&mut self, slot: usize, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+        if let Some((w, h, t)) = &self.staging[slot] {
             if (*w, *h) == (desc.Width, desc.Height) {
                 return Ok(t.clone());
             }
@@ -283,7 +367,7 @@ impl WindowCapture {
         let mut t = None;
         unsafe { self.d3d.CreateTexture2D(&d, None, Some(&mut t))? };
         let t = t.expect("CreateTexture2D returned no texture");
-        self.staging = Some((desc.Width, desc.Height, t.clone()));
+        self.staging[slot] = Some((desc.Width, desc.Height, t.clone()));
         Ok(t)
     }
 

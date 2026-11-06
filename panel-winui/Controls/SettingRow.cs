@@ -1,6 +1,7 @@
 using Kasane.Panel.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 
 namespace Kasane.Panel.Controls;
@@ -12,7 +13,8 @@ public sealed partial class SettingRow : ContentControl
         DependencyProperty.Register(nameof(Header), typeof(string), typeof(SettingRow), new PropertyMetadata(""));
 
     public static readonly DependencyProperty DescriptionProperty =
-        DependencyProperty.Register(nameof(Description), typeof(string), typeof(SettingRow), new PropertyMetadata(""));
+        DependencyProperty.Register(nameof(Description), typeof(string), typeof(SettingRow),
+            new PropertyMetadata("", (d, _) => ((SettingRow)d).ShowDescription()));
 
     public string Header
     {
@@ -29,6 +31,22 @@ public sealed partial class SettingRow : ContentControl
     public SettingRow()
     {
         DefaultStyleKey = typeof(SettingRow);
+    }
+
+    TextBlock? _description;
+
+    protected override void OnApplyTemplate()
+    {
+        base.OnApplyTemplate();
+        _description = GetTemplateChild("DescriptionText") as TextBlock;
+        ShowDescription();
+    }
+
+    /// <summary>説明の無い行は、説明の行を詰める（見出しが上に寄らないように）。</summary>
+    void ShowDescription()
+    {
+        if (_description is not null)
+            _description.Visibility = string.IsNullOrEmpty(Description) ? Visibility.Collapsed : Visibility.Visible;
     }
 }
 
@@ -65,7 +83,9 @@ public sealed partial class SettingGroup : StackPanel
             var bottom = i == rows.Count - 1 ? r : 0;
             var corner = rows.Count == 1 ? new CornerRadius(r) : new CornerRadius(top, top, bottom, bottom);
             var edge = new Thickness(Look.RowEdge ? 1 : 0);
-            switch (rows[i])
+            // 中身を包むだけの ContentControl は地を塗らないので、中の Grid に塗る
+            var target = rows[i] is ContentControl { Content: Grid wrapped } and not SettingRow and not ButtonBase ? wrapped : rows[i];
+            switch (target)
             {
                 case Control c:
                     c.Background = Look.Brush("ListBrush");
@@ -74,7 +94,8 @@ public sealed partial class SettingGroup : StackPanel
                     c.CornerRadius = corner;
                     break;
                 case Grid p:
-                    p.Background = Look.Brush("ListBrush");
+                    // 高さを決めた欄（一覧・ログ）は、紙でも地を付ける（ただの空白に見えないように）
+                    p.Background = Look.Brush(p.Tag as string == "area" ? "DetailBrush" : "ListBrush");
                     p.BorderBrush = Look.Brush("RowBorderBrush");
                     p.BorderThickness = edge;
                     p.CornerRadius = corner;

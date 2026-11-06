@@ -5,23 +5,32 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:c="using:Kasane.Panel.Controls">
     <ScrollViewer>
+      <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ。窓が広いときや左の列を畳んだとき、中身は左へ寄る） -->
+      <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" MaxWidth="1000" />
+        </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="文字認識" Style="{StaticResource PageTitle}" />
             <TextBlock Text="画面の英語の見つけ方と、処理に使う力を選びます。" Style="{StaticResource PageLead}" />
             <c:SettingGroup>
-                <c:SettingRow Header="NPU で文字を検出する" Description="OCR が見落とした文字（模様の上の文字や飾り文字など）を補います。NPU が無い PC では使われません。">
+                <c:SettingRow Header="UI オートメーションで読む" Description="読み取りが遅いアプリでオフにすると、画面の文字を OCR だけで読みます。">
+                    <ToggleSwitch x:Name="Uia" />
+                </c:SettingRow>
+                <c:SettingRow Header="NPU で文字を検出する" Description="OCR が見落とした文字（模様の上の文字や飾り文字など）を補います。">
                     <ToggleSwitch x:Name="K2" />
                 </c:SettingRow>
-                <c:SettingRow Header="先読み翻訳" Description="スクロールする前に、続きの段落を翻訳しておきます。ブラウザなどの文書だけが対象で、翻訳する量が増えます。">
+                <c:SettingRow Header="先読み翻訳" Description="スクロールする前に、ブラウザなどの文書の続きの段落を翻訳しておきます。">
                     <ToggleSwitch x:Name="Prefetch" />
                 </c:SettingRow>
-                <c:SettingRow Header="画面キャプチャに翻訳を含める" Description="録画、スクリーンショット、画面共有に訳文を映します。オフにすると、元の画面だけが映ります。">
+                <c:SettingRow Header="画面キャプチャに翻訳を含める" Description="録画、スクリーンショット、画面共有に訳文を映します。">
                     <ToggleSwitch x:Name="Capture" />
                 </c:SettingRow>
-                <c:SettingRow Header="パフォーマンス優先" Description="監視と読み直しの間隔を詰め、優先度を上げます。ほかのアプリの動作が重くなることがあります。">
+                <c:SettingRow Header="パフォーマンス優先" Description="監視の間隔を詰めて優先度を上げるため、ほかのアプリが重くなることがあります。">
                     <ToggleSwitch x:Name="AllOut" />
                 </c:SettingRow>
             </c:SettingGroup>
         </StackPanel>
+      </Grid>
     </ScrollViewer>
 </UserControl>

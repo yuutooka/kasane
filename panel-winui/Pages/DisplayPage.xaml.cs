@@ -1,10 +1,35 @@
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Kasane.Panel.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Kasane.Panel.Pages;
+
+/// <summary>
+/// 背景の形の見本の絵。%USERPROFILE%\.kasane\panel-samples に、本物の処理で作った見本（design/tools/real_samples.ps1 と
+/// make_real_samples.py）があればそれを、無ければパネルに入っている絵（Assets/shape-*.png）を使う。
+/// </summary>
+public readonly record struct Samples(string Dir, string Prefix, bool Real)
+{
+    public static Samples Find()
+    {
+        var real = KasaneFiles.PathOf("panel-samples");
+        if (File.Exists(Path.Combine(real, "before.png")) && File.Exists(Path.Combine(real, "soft.png")))
+            return new Samples(real, "", true);
+        return new Samples(Path.Combine(AppContext.BaseDirectory, "Assets"), "shape-", false);
+    }
+
+    /// <summary>名前（before / soft / soft-highlight / soft-zebra など）の絵。</summary>
+    public BitmapImage? Load(string name)
+    {
+        var path = Path.Combine(Dir, Prefix + name + ".png");
+        return File.Exists(path) ? new BitmapImage(new Uri(path)) : null;
+    }
+}
 
 public sealed partial class DisplayPage : UserControl
 {
@@ -30,12 +55,14 @@ public sealed partial class DisplayPage : UserControl
             };
             var cycle = new CheckBox
             {
-                Content = "Ctrl+Alt+M の切り替えに含める",
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 16, 0),
                 MinWidth = 0,
+                Padding = new Thickness(0),
             };
+            // 字は見出しに 1 回だけ。読み上げには、どのモードのチェックかを名前で伝える
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(cycle, $"{label}を Ctrl+Alt+M の切り替えに含める");
             cycle.Click += (_, _) => SaveCycle();
             row.Children.Add(radio);
             row.Children.Add(cycle);
@@ -47,14 +74,47 @@ public sealed partial class DisplayPage : UserControl
         Live.Changed += ShowCycle;
 
         Bind.Choice(StyleChoice, "style", ["inplace", "note"], "inplace");
-        Bind.Choice(MotionChoice, "motion", ["smooth", "predict", "jump"], "smooth");
+        Bind.Choice(MotionChoice, "motion", MotionIds, "smooth");
+        // 選んでいる付いていき方の説明を、行の説明に出す（どれも 1 行に収まる長さ）
+        MotionChoice.SelectionChanged += (_, _) => ShowMotion();
+        ShowMotion();
+        Bind.Toggle(FineMotion, "fine_motion", true);
         Bind.Toggle(FadeOut, "fade_out", true);
         Bind.Toggle(Pending, "pending", true);
 
-        ShapeSoft.Content = Picture("shape-soft");
-        ShapeRect.Content = Picture("shape-rect");
-        ShapeBrush.Content = Picture("shape-brush");
+        // 常に翻訳のときだけ働く。ほかの表示モードでは薄く見せる（設定は前もって変えられる）
+        Bind.Toggle(Peek, "peek", false);
+        Bind.Slider(PeekWait, "peek_after_ms", 600, 1, shown: v => PeekWaitText.Text = $"{v / 1000:0.0#} 秒");
+        Peek.Toggled += (_, _) => PeekWaitRow.IsEnabled = Peek.IsOn;
+        Live.Changed += ShowPeek;
+
         Bind.Radios([ShapeSoft, ShapeRect, ShapeBrush], "shape", ["soft", "rect", "brush"], "soft");
+        _samples = Samples.Find();
+        if (_samples.Real)
+            SampleNote.Text = "原文を隠す背景の形です。見本は kasane が実際に処理した画面で、ポイントすると、字を消して作り直した所と、背景を重ねた広さ（薄く）を表示します。";
+        _pixels = Prefs.SamplePixels;
+        Live.Changed += ShowSample;
+        Prefs.Changed += ShowSample;
+        Compare.Checked += (_, _) =>
+        {
+            SampleBefore.Opacity = 1;
+            ShowSample();
+        };
+        Compare.Unchecked += (_, _) =>
+        {
+            SampleBefore.Opacity = 0;
+            ShowSample();
+        };
+        // ポイントしたとき: 標準は訳した後のまま、作り直した所と重ねた広さを強調（開発者向けの頁で、前の見せ方〈訳す前に縞〉も選べる）。
+        // 右クリックで作り直した所の強調を入り切り、右ダブルクリックで訳文を描く前の背景。外れると戻る
+        Sample.PointerEntered += (_, _) =>
+        {
+            _hovering = true;
+            ShowHover();
+        };
+        Sample.PointerExited += (_, _) => Leave();
+        Sample.PointerCanceled += (_, _) => Leave();
+        Sample.RightTapped += OnSampleRightTapped;
 
         Bind.Slider(Scale, "scale", 1.0, 0.01, shown: _ => ShowScale());
         Bind.Toggle(MatchSize, "match_original_size", false);
@@ -63,10 +123,35 @@ public sealed partial class DisplayPage : UserControl
         Bind.Toggle(Shrink, "shrink", true, fit: true);
         Shrink.Toggled += (_, _) => MinScaleRow.IsEnabled = Shrink.IsOn;
         Bind.Slider(MinScale, "min_scale", 0.7, 0.01, fit: true,
-            shown: v => MinScaleText.Text = $"{v / 100:0.00} 倍");
+            shown: v => MinScaleText.Text = $"{v:0}%");
         Bind.Toggle(Extend, "extend", true, fit: true);
         Bind.Toggle(Wrap, "wrap", true, fit: true);
         Bind.Choice(Fallback, "fallback", ["normal", "note", "english", "here"], "normal", fit: true);
+    }
+
+    static readonly string[] MotionIds = ["smooth", "predict", "predict_soft", "predict_old", "jump"];
+
+    static readonly string[] MotionNotes =
+    [
+        "前の位置から次の位置へつなぎます。行き過ぎませんが、いちばん遅れます。",
+        "速さを測って先回りします。最も遅れず、急に止まると少し行き過ぎます。",
+        "表示の遅れの分だけ先回りし、行き過ぎやがくつきが少ない動きです。",
+        "前の作りの先読みです。新しい先読みと比べるためのものです。",
+        "原文が動いたら、すぐその位置へ移します。",
+    ];
+
+    void ShowMotion()
+    {
+        var i = MotionChoice.SelectedIndex;
+        MotionRow.Description = i >= 0 && i < MotionNotes.Length ? MotionNotes[i] : "原文が動いたとき、訳文がどう追いかけるかを選びます。";
+    }
+
+    void ShowPeek()
+    {
+        var always = Live.Str(Live.Settings, "mode", "replace") == "always";
+        PeekRow.Opacity = always ? 1 : 0.5;
+        PeekWaitRow.Opacity = always ? 1 : 0.5;
+        PeekWaitRow.IsEnabled = Peek.IsOn;
     }
 
     void ShowCycle()
@@ -108,21 +193,101 @@ public sealed partial class DisplayPage : UserControl
 
     void OnScaleReset(object sender, RoutedEventArgs e) => Scale.Value = 100;
 
-    /// <summary>背景の形の見本。ポイントすると、隠す範囲を縞模様で見せる絵に替える。</summary>
-    static FrameworkElement Picture(string name)
+    readonly Samples _samples;
+    string _shownSample = "";
+    bool _hovering;
+    bool _pixels = true;
+    bool _erased;
+    long _lastRight = -1_000_000;
+    string _lastAction = "";
+
+    [DllImport("user32.dll")]
+    static extern uint GetDoubleClickTime();
+
+    static readonly long DoubleClickMs = GetDoubleClickTime();
+
+    void Leave()
     {
-        var plain = Asset(name + ".png");
-        var zebra = Asset(name + "-zebra.png");
-        var image = new Image { Source = plain, Stretch = Microsoft.UI.Xaml.Media.Stretch.UniformToFill, Height = 120 };
-        var frame = new Border { Child = image, CornerRadius = new CornerRadius(4), Height = 120 };
-        frame.PointerEntered += (_, _) => image.Source = zebra ?? plain;
-        frame.PointerExited += (_, _) => image.Source = plain;
-        return frame;
+        _hovering = false;
+        _erased = false;
+        ShowHover();
     }
 
-    static BitmapImage? Asset(string name)
+    /// <summary>ポイントしている間だけ、強調の絵を出す。作り直した所は入っているときだけ、訳文を描く前の背景は右ダブルクリックの後だけ。</summary>
+    void ShowHover()
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "Assets", name);
-        return File.Exists(path) ? new BitmapImage(new Uri(path)) : null;
+        SampleHover.Opacity = _hovering ? 1 : 0;
+        SamplePixels.Opacity = _hovering && _pixels ? 1 : 0;
+        SampleErased.Opacity = _hovering && _erased ? 1 : 0;
+    }
+
+    /// <summary>
+    /// 右クリック: 作り直した所の強調を入り切り（残る）。訳文を描く前の背景を出しているときは、それを戻す。
+    /// 右ダブルクリック（Windows のダブルクリックの間隔で 2 回）: 1 回目の入り切りを戻し、訳文を描く前の背景を出す。
+    /// </summary>
+    void OnSampleRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        for (var d = e.OriginalSource as DependencyObject; d is not null; d = VisualTreeHelper.GetParent(d))
+        {
+            if (d == Compare) return;
+        }
+        e.Handled = true;
+        var now = Environment.TickCount64;
+        var twice = now - _lastRight <= DoubleClickMs;
+        _lastRight = now;
+        if (twice && _lastAction == "pixels" && SampleErased.Source is not null)
+        {
+            SetPixels(!_pixels);
+            _erased = true;
+            _lastAction = "erased";
+        }
+        else if (twice && _lastAction == "exit")
+        {
+            // 戻した直後の 2 回目は、何もしない（ダブルクリックで戻したとき、強調まで切り替わらないように）
+            _lastAction = "";
+        }
+        else if (_erased)
+        {
+            _erased = false;
+            _lastAction = "exit";
+        }
+        else
+        {
+            SetPixels(!_pixels);
+            _lastAction = "pixels";
+        }
+        _hovering = true;
+        ShowHover();
+    }
+
+    void SetPixels(bool on)
+    {
+        _pixels = on;
+        Prefs.SamplePixels = on;
+    }
+
+    /// <summary>選んでいる形の見本を出す（形か、ポイントしたときの見せ方が変わったときだけ絵を替える）。</summary>
+    void ShowSample()
+    {
+        var shape = Live.Str(Live.Settings, "shape", "soft");
+        if (shape is not ("soft" or "rect" or "brush")) shape = "soft";
+        var zebra = Prefs.SampleHover == "zebra";
+        var before = Compare.IsChecked == true;
+        var color = Prefs.SampleColor;
+        var key = $"{shape}|{zebra}|{before}|{color}";
+        if (key == _shownSample) return;
+        _shownSample = key;
+        SampleAfter.Source = _samples.Load(shape);
+        SampleBefore.Source = _samples.Load("before");
+        SampleErased.Source = _samples.Load($"{shape}-erased");
+        // ポイントしたとき: 標準は、いま見ている画面（訳した後か、訳す前か）のまま、重ねた広さ（-cover）をごく薄く、
+        // その上に作り直した所（-highlight。水色か青）。作り直した所の絵が無い前の見本では、-highlight だけ。
+        // 前の見せ方（訳す前に縞）も設定で選べる
+        var view = before ? $"{shape}-before" : shape;
+        var lit = _samples.Load(color == "blue" ? $"{view}-highlight-blue" : $"{view}-highlight")
+            ?? _samples.Load($"{view}-highlight") ?? _samples.Load($"{shape}-highlight");
+        var cover = zebra ? null : _samples.Load($"{view}-cover");
+        SampleHover.Source = zebra ? _samples.Load($"{shape}-zebra") : cover ?? lit;
+        SamplePixels.Source = cover is null ? null : lit;
     }
 }

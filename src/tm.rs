@@ -25,9 +25,12 @@ pub struct Tm {
 pub fn rank(engine: &str) -> u8 {
     match engine {
         "mock" => 0,
-        "local" | "local-npu" => 1,
-        "local-quality" => 2,
-        _ => 3,
+        // 61.5 点（docs/handoff/translate/light/）
+        "local-light" => 1,
+        // 64〜67 点
+        "local" | "local-npu" => 2,
+        "local-quality" => 3,
+        _ => 4,
     }
 }
 
@@ -136,6 +139,11 @@ mod tests {
         assert_eq!(tm.get("a.exe", "button", "Save", rank("deepl")), None);
         tm.put("a.exe", "button", "Save", "保存", "deepl");
         assert_eq!(tm.get("a.exe", "button", "Save", rank("local")).as_deref(), Some("保存"));
+        // 軽いエンジンは、ほかのローカルの訳を使えるが、ほかのローカルは軽いエンジンの訳を使わない
+        tm.put("a.exe", "button", "Open", "オープン", "local-light");
+        assert_eq!(tm.get("a.exe", "button", "Open", rank("local")), None);
+        tm.put("a.exe", "button", "Open", "開く", "local");
+        assert_eq!(tm.get("a.exe", "button", "Open", rank("local-light")).as_deref(), Some("開く"));
         tm.clear();
         assert_eq!(tm.len(), 0);
     }

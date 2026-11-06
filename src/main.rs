@@ -20,6 +20,7 @@ mod local;
 #[allow(dead_code)] // 調査の試作を取り込んだもの。M1 で順に使い始める
 mod look;
 mod map;
+mod marian;
 mod net;
 mod observe;
 mod ocr;
@@ -35,6 +36,7 @@ mod tl;
 mod tm;
 mod trace;
 mod uia;
+mod w1data;
 mod wgc;
 
 use std::collections::HashMap;
@@ -73,7 +75,7 @@ fn main() {
         Some("bench") if args.get(1).is_some_and(|a| a == "motion") => selftest::motion_bench(&args[2..]),
         Some("probe") => probe::run(&args[1..]),
         Some("shot") => probe::shot(&args[1..]),
-        Some("panel") => open_panel(),
+        Some("panel") => open_panel(&args[1..]),
         Some("uia") if args.len() == 2 => uia_dump(&args[1]),
         Some("judge") if args.len() == 2 => judge_file(&args[1]),
         Some("w1") => w1_file(&args[1..]),
@@ -85,7 +87,7 @@ fn main() {
         Some("translate") if args.len() >= 3 => translate_cli(&args[1], &args[2..]),
         Some(_) => {
             eprintln!(
-                "使い方: kasane [--engine deepl|claude|sarashina|azure|local|local-npu|local-quality]   ホットキーで窓を選ぶ（既定は操作パネルの設定、無ければ deepl）\n\
+                "使い方: kasane [--engine deepl|claude|sarashina|azure|local|local-npu|local-quality|local-light]   ホットキーで窓を選ぶ（既定は操作パネルの設定、無ければ deepl）\n\
                  \x20      kasane selftest     自前の窓で自動テスト\n\
                  \x20      kasane selftest-capture [出力フォルダ]   自前の窓で取り込みと除外を検証\n\
                  \x20      kasane uia <題名>   題名にその文字を含む窓から UIA で読んだ文字を表示する\n\
@@ -99,23 +101,65 @@ fn main() {
 }
 
 /// 操作パネル（Godot、panel/）を開く。Godot は PATH の `godot`（Steam 版を起動する godot.cmd）を使う。
-fn open_panel() -> i32 {
+/// 操作パネルを開いて、待たずに戻る（`kasane panel [--page engine] [--godot]`）。
+/// WinUI のパネル（`panel-winui/`）の exe を探して開く。探す順: 環境変数 `KASANE_PANEL` が exe を指していればそれ、
+/// このリポジトリの `panel-winui` の Release、Debug のビルド。どれも無ければビルドの仕方を出して、前の Godot のパネルを
+/// 開く。`--godot` か、`KASANE_PANEL` が Godot のプロジェクト（project.godot のあるフォルダー）なら Godot のパネル。
+/// ほかの引数（`--page engine` など）は WinUI のパネルにそのまま渡す。
+fn open_panel(args: &[String]) -> i32 {
     use std::os::windows::process::CommandExt;
-    let dir =
-        std::env::var("KASANE_PANEL").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "\\panel").to_string());
+    use std::path::{Path, PathBuf};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    match std::process::Command::new("cmd")
-        .args(["/c", "godot", "--path", &dir])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(_) => 0,
-        Err(e) => {
-            eprintln!("操作パネルを開けません（{dir}）: {e}");
-            1
+    let env = std::env::var("KASANE_PANEL").ok().filter(|v| !v.is_empty());
+    let godot_dir = env
+        .as_deref()
+        .filter(|v| Path::new(v).join("project.godot").is_file())
+        .map(str::to_string)
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "\\panel").to_string());
+    let open_godot = |why: Option<&str>| -> i32 {
+        if let Some(why) = why {
+            eprintln!("{why}");
         }
+        match std::process::Command::new("cmd")
+            .args(["/c", "godot", "--path", &godot_dir])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("操作パネルを開けません（{godot_dir}）: {e}");
+                1
+            }
+        }
+    };
+    let godot = args.iter().any(|a| a == "--godot")
+        || env.as_deref().is_some_and(|v| Path::new(v).join("project.godot").is_file());
+    if godot {
+        return open_godot(None);
+    }
+    let build = |kind: &str| -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("panel-winui\\bin\\x64\\{kind}\\net10.0-windows10.0.19041.0\\win-x64\\kasane-panel.exe"))
+    };
+    let exe = env
+        .as_deref()
+        .filter(|v| v.to_ascii_lowercase().ends_with(".exe"))
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([build("Release"), build("Debug")])
+        .find(|p| p.is_file());
+    let Some(exe) = exe else {
+        return open_godot(Some(
+            "WinUI の操作パネルがビルドされていません。前の Godot のパネルを開きます。\n\
+             ビルド: dotnet build panel-winui -c Release -p:Platform=x64",
+        ));
+    };
+    let pass: Vec<&String> = args.iter().filter(|a| *a != "--godot").collect();
+    match std::process::Command::new(&exe).args(pass).spawn() {
+        Ok(_) => 0,
+        Err(e) => open_godot(Some(&format!("WinUI の操作パネルを開けません（{}）: {e}", exe.display()))),
     }
 }
 
@@ -134,6 +178,7 @@ fn translate_cli(name: &str, texts: &[String]) -> i32 {
         process: "kasane.exe".into(),
         title: "kasane translate".into(),
         kind: "desktop",
+        context: true,
         blocks: texts
             .iter()
             .enumerate()

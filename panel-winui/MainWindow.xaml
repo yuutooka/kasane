@@ -30,11 +30,15 @@
             </StackPanel>
         </Grid>
 
-        <NavigationView x:Name="Nav" Grid.Row="1" PaneDisplayMode="Left" OpenPaneLength="236"
-                        IsBackButtonVisible="Collapsed" IsSettingsVisible="False" IsPaneToggleButtonVisible="False"
+        <!-- ☰ で左の列を開く・アイコンだけに畳む（Left のまま閉じると、アイコンだけの細い列になる） -->
+        <!-- 窓が狭くても、畳んだときは中身が広がるように（既定では 1008 未満で、列が中身の上に重なる作りになる） -->
+        <NavigationView x:Name="Nav" Grid.Row="1" PaneDisplayMode="Left" OpenPaneLength="236" CompactPaneLength="48"
+                        ExpandedModeThresholdWidth="0" CompactModeThresholdWidth="0"
+                        IsBackButtonVisible="Collapsed" IsSettingsVisible="False" IsPaneToggleButtonVisible="True"
+                        PaneOpening="OnPaneOpening" PaneClosing="OnPaneClosing"
                         IsTitleBarAutoPaddingEnabled="False" SelectionChanged="OnNavigate">
             <NavigationView.MenuItems>
-                <NavigationViewItem Content="ホーム" Tag="home" IsSelected="True">
+                <NavigationViewItem Content="ホーム" Tag="home">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE80F;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
                 <NavigationViewItem Content="翻訳エンジン" Tag="engine">
@@ -54,7 +58,7 @@
                 </NavigationViewItem>
             </NavigationView.MenuItems>
             <NavigationView.PaneFooter>
-                <StackPanel Orientation="Horizontal" Spacing="10" Padding="18,10,10,14">
+                <StackPanel x:Name="StatusLine" Orientation="Horizontal" Spacing="20" Padding="20,10,10,14">
                     <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="{ThemeResource AccentBrush}" VerticalAlignment="Center" />
                     <TextBlock x:Name="StatusText" Text="停止中" FontSize="12.5" Foreground="{ThemeResource Text2Brush}" />
                 </StackPanel>

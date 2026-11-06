@@ -139,6 +139,13 @@ pub struct Placement {
     pub paused_at: Option<Instant>,
     /// 最後に読み直したとき、この文が読めた（同じ場所・同じ文）
     pub seen: bool,
+    /// 最後に動かした時刻（動きの段・読み直しで別の場所に見つけた）。動いている間は OCR の読み落としを数えない
+    pub moved_at: Option<Instant>,
+    /// 字が少しだけ変わって見えたが、隠さずに待っている（読み直しで同じ文と分かれば、その場で描き直す）
+    pub held_at: Option<Instant>,
+    /// 描いた地（BGRA、premultiplied、`region` の大きさ）。地を作り直したら差し替える（開発用の書き出し:
+    /// `kasane probe --ground` の erased.png）
+    pub ground: Vec<u8>,
 }
 
 impl Placement {
@@ -155,6 +162,7 @@ impl Placement {
         self.rel.x += dx;
         self.rel.y += dy;
         self.block.move_lines(dx, dy);
+        self.moved_at = Some(Instant::now());
     }
 }
 

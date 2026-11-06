@@ -23,13 +23,24 @@ public sealed partial class MainWindow : Window
         if (File.Exists(icon)) AppWindow.SetIcon(icon);
 
         PlaceWindow();
+        Look.Flat = _args.Contains("--flat");
         Look.Init(this, Root);
         Look.Applied += ShowDeepWater;
         ShowDeepWater();
         Live.Changed += ShowStatus;
 
-        if (Arg("--look") is { } look && Enum.TryParse<LookKind>(look, true, out var kind)) Look.Set(kind);
-        if (Arg("--page") is { } page) Go(page);
+        // 確かめる用: --style standard|paper|acrylic、--mode system|light|dark（指定すると、選んだものとして残る）
+        if (Arg("--style") is { } style && Enum.TryParse<LookStyle>(style, true, out var st)) Look.Set(st);
+        if (Arg("--mode") is { } mode && Enum.TryParse<LookMode>(mode, true, out var md)) Look.Set(md);
+        Go(Arg("--page") ?? "home");
+        // 左の列は、前に閉じたときのまま（開いているか、アイコンだけか）。NavigationView は最初の配置で列を開くので、
+        // 読み込みが済んでから戻し、それまでの開け閉めは残さない
+        Nav.Loaded += (_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            Nav.IsPaneOpen = Prefs.PaneOpen;
+            ShowPane(Nav.IsPaneOpen);
+            _paneReady = true;
+        });
 
         Live.Start(DispatcherQueue);
         Root.Loaded += (_, _) =>
@@ -39,6 +50,16 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) => SaveBounds();
 
         if (Arg("--layout-check") is { } output) LayoutCheck.Run(this, output);
+        if (Arg("--full-shots") is { } shots) LayoutCheck.FullShots(this, shots);
+        if (Arg("--engine-check") is { } engineOut) EngineCheck.Run(this, engineOut);
+        if (_args.Contains("--toggle-pane"))
+        {
+            var timer = DispatcherQueue.CreateTimer();
+            timer.Interval = TimeSpan.FromMilliseconds(1500);
+            timer.IsRepeating = false;
+            timer.Tick += (_, _) => Nav.IsPaneOpen = !Nav.IsPaneOpen;
+            timer.Start();
+        }
     }
 
     string? Arg(string name)
@@ -89,7 +110,7 @@ public sealed partial class MainWindow : Window
 
     void ShowDeepWater()
     {
-        var deep = Look.Actual == LookKind.Deep;
+        var deep = Look.Style == LookStyle.Deep;
         if (deep && DeepWater.Source is null)
         {
             var path = Path.Combine(AppContext.BaseDirectory, "Assets", "deep.png");
@@ -102,6 +123,28 @@ public sealed partial class MainWindow : Window
     {
         StatusText.Text = Live.Running ? "実行中" : "停止中";
         StatusDot.Opacity = Live.Running ? 1 : 0.3;
+        ToolTipService.SetToolTip(StatusLine, StatusText.Text);
+    }
+
+    bool _paneReady;
+
+    void OnPaneOpening(NavigationView sender, object args)
+    {
+        ShowPane(true);
+        if (_paneReady) Prefs.PaneOpen = true;
+    }
+
+    void OnPaneClosing(NavigationView sender, NavigationViewPaneClosingEventArgs args)
+    {
+        ShowPane(false);
+        if (_paneReady) Prefs.PaneOpen = false;
+    }
+
+    /// <summary>アイコンだけのときは、下の状態も点だけにする（点は列の真ん中に）。</summary>
+    void ShowPane(bool open)
+    {
+        StatusText.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        StatusLine.Padding = open ? new Thickness(20, 10, 10, 14) : new Thickness(20, 10, 0, 14);
     }
 
     void OnNavigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)

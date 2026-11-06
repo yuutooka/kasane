@@ -157,10 +157,41 @@ pub enum Style {
 pub enum Motion {
     /// 次の位置まで、なめらかにつなぐ（標準）
     Smooth,
-    /// なめらかに、さらに速さから少し先を読む（遅れにくい。止まるとき少し行き過ぎて戻る）
+    /// 先読み: 撮った時刻どうしで速さを測り、撮ってから画面に出るまでの分だけ先に置いて、次の絵が届くはずの頃まで
+    /// その速さで進む。止まったと分かればすぐ戻す（遅れがいちばん少ない。急に止まると少し行き過ぎる）
     Predict,
+    /// 先読み・やわらか: 画面に出るまでの分だけ先に置き、それ以上は進まない（先読みは少なめ・2 回の合成でつなぐ。
+    /// 行き過ぎにくく、がくつきにくい。少し遅れる）
+    PredictSoft,
+    /// 先読み（前の作り）: 届いた間隔で速さを測り、つなぐ時間の 8 割ぶん先まで進んで、届かなければ戻る
+    PredictOld,
     /// すぐ次の位置へ跳ぶ（前の作り）
     Jump,
+}
+
+impl Motion {
+    pub const ALL: [Motion; 5] =
+        [Motion::Smooth, Motion::Predict, Motion::PredictSoft, Motion::PredictOld, Motion::Jump];
+
+    /// settings.json の名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            Motion::Smooth => "smooth",
+            Motion::Predict => "predict",
+            Motion::PredictSoft => "predict_soft",
+            Motion::PredictOld => "predict_old",
+            Motion::Jump => "jump",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Motion> {
+        Motion::ALL.into_iter().find(|m| m.name() == s)
+    }
+
+    /// 撮った時刻で先読みする（止まったと分かったら戻す）か。
+    pub fn by_capture_time(self) -> bool {
+        matches!(self, Motion::Predict | Motion::PredictSoft)
+    }
 }
 
 impl Fit {
@@ -223,6 +254,20 @@ pub struct Options {
     pub fade_out: bool,
     /// 自作の検出器 K2（NPU）で、窓全体の OCR が読み落とした英語の行を見つけて読み直す（M8。NPU が無ければ何もしない）
     pub k2: bool,
+    /// UI Automation で窓の文字を読む（切ると OCR だけで読む: UIA が遅いアプリや、UIA の文字の位置がずれるアプリ用。
+    /// 標準は入）
+    pub uia: bool,
+    /// 小さな動きも追う: 字が変わって見えた訳ごとに、縦横 ±4 px の中で、描いたときの画素といちばん合う所（動いていない
+    /// 所も含む）を選んで、そこへずらす（端数の位置で揺れるメニュー・ゲームの字を、隠さずに 1 px 単位で追う）。標準は入
+    pub fine_motion: bool,
+    /// W1（見る係）を本物の画面で学び直す材料を、端末の中に貯める（w1data.rs。標準は切）
+    pub w1_collect: bool,
+    /// 翻訳器に文脈を添える（窓の題名・アプリ・画面のほかの文、訳し済みの文。標準は入）。切ると訳す文だけを送る
+    pub context: bool,
+    /// 見せ方が「常に重ねる」のとき、訳にマウスを乗せて `peek_after_ms` 待つと、地を薄くして原文をうっすら見せる
+    /// （標準は切）
+    pub peek: bool,
+    pub peek_after_ms: u64,
     /// 開発用: K2 の形状を使って単行の傾斜描画を試す。
     pub tilted_text: bool,
     /// 開発用の審判（judge.rs）: 訳を重ねた画面を K2 で見て、おかしそうな画面を残す（標準は切ってある。`capture` も要る）
@@ -304,6 +349,12 @@ impl Default for Options {
             capture: false,
             prefetch: true,
             k2: true,
+            uia: true,
+            fine_motion: true,
+            w1_collect: false,
+            context: true,
+            peek: false,
+            peek_after_ms: 600,
             tilted_text: false,
             judge: false,
             all_out: false,
@@ -355,11 +406,7 @@ pub fn load_options() -> Options {
             Some("brush") => Shape::Brush,
             _ => d.shape,
         },
-        motion: match v["motion"].as_str() {
-            Some("predict") => Motion::Predict,
-            Some("jump") => Motion::Jump,
-            _ => d.motion,
-        },
+        motion: v["motion"].as_str().and_then(Motion::from_name).unwrap_or(d.motion),
         pending: v["pending"].as_bool().unwrap_or(d.pending),
         scale: v["scale"].as_f64().map(|s| (s as f32).clamp(0.6, 1.5)).unwrap_or(d.scale),
         match_original_size: v["match_original_size"].as_bool().unwrap_or(d.match_original_size),
@@ -367,6 +414,12 @@ pub fn load_options() -> Options {
         prefetch: v["prefetch"].as_bool().unwrap_or(d.prefetch),
         fade_out: v["fade_out"].as_bool().unwrap_or(d.fade_out),
         k2: v["k2"].as_bool().unwrap_or(d.k2),
+        uia: v["uia"].as_bool().unwrap_or(d.uia),
+        fine_motion: v["fine_motion"].as_bool().unwrap_or(d.fine_motion),
+        w1_collect: v["w1_collect"].as_bool().unwrap_or(d.w1_collect),
+        context: v["context"].as_bool().unwrap_or(d.context),
+        peek: v["peek"].as_bool().unwrap_or(d.peek),
+        peek_after_ms: v["peek_after_ms"].as_u64().unwrap_or(d.peek_after_ms).clamp(100, 5000),
         tilted_text: v["tilted_text"].as_bool().unwrap_or(d.tilted_text),
         judge: v["judge"].as_bool().unwrap_or(d.judge) || std::env::var_os("KASANE_JUDGE").is_some(),
         all_out: v["all_out"].as_bool().unwrap_or(d.all_out),

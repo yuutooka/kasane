@@ -5,12 +5,17 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:c="using:Kasane.Panel.Controls">
     <ScrollViewer>
+      <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ。窓が広いときや左の列を畳んだとき、中身は左へ寄る） -->
+      <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" MaxWidth="1000" />
+        </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="開発者向け" Style="{StaticResource PageTitle}" />
             <TextBlock Text="確認用の機能と、kasane の設定ファイル（settings.json）のすべての項目です。" Style="{StaticResource PageLead}" />
 
             <c:SettingGroup>
-                <c:SettingRow Header="表示の自己チェック（問題のある画面を保存）" Description="訳文を重ねた画面を NPU で調べ、おかしそうな画面を保存します。オンにすると「画面キャプチャに翻訳を含める」もオンになります。">
+                <c:SettingRow Header="表示の自己チェック（問題のある画面を保存）" Description="訳文を重ねた画面を NPU で調べ、おかしそうな画面を保存します。「画面キャプチャに翻訳を含める」もオンになります。">
                     <ToggleSwitch x:Name="Judge" />
                 </c:SettingRow>
                 <c:SettingRow Header="傾いた文字の翻訳（試験的）" Description="開発途中の機能です。NPU での文字検出と「ぼかし」の背景が必要です。">
@@ -18,20 +23,36 @@
                 </c:SettingRow>
             </c:SettingGroup>
 
+            <TextBlock Text="このウィンドウの詳しい設定" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="背景の形の見本にポイントしたとき" Description="塗った範囲の見せ方です。">
+                    <ComboBox x:Name="SampleHover" Width="300">
+                        <x:String>範囲を薄く強調（訳文のまま）</x:String>
+                        <x:String>原文の上に縞で表示</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="作り直した所の色" Description="見本にポイントしたときの、kasane が字を消して作り直した所の色です。">
+                    <ComboBox x:Name="SampleColor" Width="300">
+                        <x:String>水色（標準）</x:String>
+                        <x:String>青</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+            </c:SettingGroup>
+
             <TextBlock Text="kasane の情報" Style="{StaticResource GroupTitle}" />
             <c:SettingGroup>
-                <c:SettingRow Header="プロセス ID" MinHeight="44">
+                <c:SettingRow Header="プロセス ID" MinHeight="48" Padding="16,8,16,8">
                     <TextBlock x:Name="Pid" Width="460" TextAlignment="Right" FontFamily="{StaticResource CodeFont}" Foreground="{ThemeResource Text2Brush}" />
                 </c:SettingRow>
-                <c:SettingRow Header="状態" MinHeight="44">
+                <c:SettingRow Header="状態" MinHeight="48" Padding="16,8,16,8">
                     <TextBlock x:Name="State" FontFamily="{StaticResource CodeFont}" Foreground="{ThemeResource Text2Brush}"
                                Width="460" TextAlignment="Right" TextTrimming="CharacterEllipsis" />
                 </c:SettingRow>
-                <c:SettingRow Header="起動するファイル" MinHeight="44">
+                <c:SettingRow Header="起動するファイル" MinHeight="48" Padding="16,8,16,8">
                     <TextBlock x:Name="Exe" FontFamily="{StaticResource CodeFont}" Foreground="{ThemeResource Text2Brush}"
-                               Width="460" TextAlignment="Right" TextTrimming="CharacterEllipsis" />
+                               Width="460" TextAlignment="Right" IsTextSelectionEnabled="True" />
                 </c:SettingRow>
-                <c:SettingRow Header="データのフォルダー" MinHeight="44">
+                <c:SettingRow Header="データのフォルダー" MinHeight="48" Padding="16,8,16,8">
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button Content="フォルダーを開く" Click="OnOpenFolder" />
                         <Button Content="kasane clips を開く" Click="OnClips" />
@@ -42,7 +63,7 @@
             <TextBlock Text="kasane.log" Style="{StaticResource GroupTitle}" />
             <c:SettingGroup>
                 <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">
-                    <Grid Height="200">
+                    <Grid Height="200" Tag="area">
                         <ScrollViewer x:Name="LogScroll" Padding="16,10,16,10">
                             <TextBlock x:Name="Log" FontFamily="{StaticResource CodeFont}" FontSize="12" TextWrapping="Wrap"
                                        IsTextSelectionEnabled="True" Foreground="{ThemeResource Text2Brush}" />
@@ -51,13 +72,14 @@
                 </ContentControl>
             </c:SettingGroup>
             <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,12,0,0">
-                <Button Content="ログを開く" Click="OnOpenLog" />
+                <Button x:Name="OpenLog" Content="ログを開く" Click="OnOpenLog" />
             </StackPanel>
             <TextBlock Text="settings.json のすべての項目" Style="{StaticResource GroupTitle}" />
             <TextBlock Style="{StaticResource Caption}" Margin="0,-2,0,10"
-                       Text="変更はすぐに書き込まれます。「既定」を押すと項目を削除し、kasane の既定値に戻します。このパネルが知らない項目もそのまま残り、ここで変更できます。" />
+                       Text="変更はすぐに書き込まれます。「既定」を押すと項目を削除し、既定値に戻します。このパネルが知らない項目も、ここで変更できます。" />
             <c:SettingGroup x:Name="Items" />
 
         </StackPanel>
+      </Grid>
     </ScrollViewer>
 </UserControl>

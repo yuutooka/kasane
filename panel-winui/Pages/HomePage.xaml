@@ -5,6 +5,11 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:c="using:Kasane.Panel.Controls">
     <ScrollViewer>
+      <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ。窓が広いときや左の列を畳んだとき、中身は左へ寄る） -->
+      <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" MaxWidth="1000" />
+        </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="ホーム" Style="{StaticResource PageTitle}" />
             <TextBlock Text="kasane の状態です。このウィンドウを閉じても、kasane は動き続けます。" Style="{StaticResource PageLead}" />
@@ -12,7 +17,7 @@
             <!-- 状態: 高さは一定（起動・停止・読み込み・失敗で動かない） -->
             <c:SettingGroup>
                 <ContentControl HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" IsTabStop="False">
-                    <Grid x:Name="StateArea" Height="112" Padding="20,16,20,14" ColumnSpacing="20" RowSpacing="4">
+                    <Grid x:Name="StateArea" Height="112" Padding="16,16,16,14" ColumnSpacing="20" RowSpacing="4">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
@@ -55,12 +60,12 @@
             <TextBlock Text="翻訳中のウィンドウ" Style="{StaticResource GroupTitle}" />
             <c:SettingGroup>
                 <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">
-                    <Grid Height="168">
+                    <Grid Height="128" Tag="area">
                         <ScrollViewer Padding="0,4,0,4">
                             <ItemsControl x:Name="WindowList">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="x:String">
-                                        <Grid Height="40" Padding="20,0,20,0" ColumnSpacing="14">
+                                        <Grid Height="40" Padding="16,0,16,0" ColumnSpacing="14">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="*" />
@@ -73,7 +78,7 @@
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
                         </ScrollViewer>
-                        <TextBlock x:Name="WindowEmpty" Margin="20,0,20,0" VerticalAlignment="Center" TextWrapping="Wrap"
+                        <TextBlock x:Name="WindowEmpty" Margin="16,0,16,0" VerticalAlignment="Center" TextWrapping="Wrap"
                                    Foreground="{ThemeResource Text2Brush}"
                                    Text="翻訳したいウィンドウにカーソルを置いて、Ctrl+Alt+T を押してください。" />
                     </Grid>
@@ -113,10 +118,14 @@
 
             <TextBlock Text="このウィンドウ" Style="{StaticResource GroupTitle}" />
             <c:SettingGroup>
-                <c:SettingRow Header="外観" Description="このウィンドウの色と背景を選びます。">
-                    <ComboBox x:Name="LookChoice" Width="220" />
+                <c:SettingRow Header="スタイル" Description="このウィンドウの背景と質感を選びます。">
+                    <ComboBox x:Name="StyleChoice" Width="300" />
+                </c:SettingRow>
+                <c:SettingRow Header="色のモード" Description="ライトとダークを選びます。">
+                    <ComboBox x:Name="ModeChoice" Width="300" />
                 </c:SettingRow>
             </c:SettingGroup>
         </StackPanel>
+      </Grid>
     </ScrollViewer>
 </UserControl>

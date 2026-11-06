@@ -5,27 +5,56 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:c="using:Kasane.Panel.Controls">
     <ScrollViewer>
+      <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ。窓が広いときや左の列を畳んだとき、中身は左へ寄る） -->
+      <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" MaxWidth="1000" />
+        </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="表示" Style="{StaticResource PageTitle}" />
             <TextBlock Text="訳文の見せ方を選びます。変更すると、表示中の訳文もすぐに描き直されます。" Style="{StaticResource PageLead}" />
 
-            <TextBlock Text="表示モード" Style="{StaticResource GroupTitle}" Margin="0,0,0,8" />
+            <Grid Margin="0,0,0,8">
+                <TextBlock Text="表示モード" Style="{StaticResource GroupTitle}" Margin="0" />
+                <TextBlock Text="Ctrl+Alt+M の切り替えに含める" Style="{StaticResource Caption}" HorizontalAlignment="Right"
+                           VerticalAlignment="Bottom" Margin="0,0,16,0" />
+            </Grid>
             <c:SettingGroup x:Name="ModeGroup" />
+
+            <TextBlock Text="「常に翻訳」のとき" Style="{StaticResource GroupTitle}" />
+            <TextBlock Style="{StaticResource Caption}" Margin="0,-2,0,10" Text="表示モードが「常に翻訳」のときだけ働きます。ほかのモードでは薄く表示します。" />
+            <c:SettingGroup>
+                <c:SettingRow x:Name="PeekRow" Header="ポイントして待つと原文を透かす"
+                              Description="訳文にポインターを乗せて少し待つと、背景を薄くして原文をうっすら見せます。外すと戻ります。">
+                    <ToggleSwitch x:Name="Peek" />
+                </c:SettingRow>
+                <c:SettingRow x:Name="PeekWaitRow" Header="透かすまでの待ち時間" Description="ポインターを乗せてから、原文を透かすまでの時間です。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="PeekWait" Width="240" Minimum="200" Maximum="2000" StepFrequency="50" VerticalAlignment="Center" />
+                        <TextBlock x:Name="PeekWaitText" Width="56" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                    </StackPanel>
+                </c:SettingRow>
+            </c:SettingGroup>
 
             <TextBlock Text="訳文" Style="{StaticResource GroupTitle}" />
             <c:SettingGroup>
                 <c:SettingRow Header="表示スタイル" Description="吹き出しでは原文を残し、印にポイントすると訳文を表示します。">
-                    <ComboBox x:Name="StyleChoice" Width="220">
+                    <ComboBox x:Name="StyleChoice" Width="300">
                         <x:String>置き換え</x:String>
                         <x:String>吹き出し</x:String>
                     </ComboBox>
                 </c:SettingRow>
-                <c:SettingRow Header="スクロール時の追従" Description="原文が動いたとき、訳文がどう追いかけるかを選びます。">
-                    <ComboBox x:Name="MotionChoice" Width="220">
-                        <x:String>スムーズ</x:String>
-                        <x:String>予測</x:String>
-                        <x:String>即時</x:String>
+                <c:SettingRow x:Name="MotionRow" Header="スクロール時の追従" Description="原文が動いたとき、訳文がどう追いかけるかを選びます。">
+                    <ComboBox x:Name="MotionChoice" Width="300">
+                        <x:String>なめらか（先読みなし）</x:String>
+                        <x:String>先読み</x:String>
+                        <x:String>先読み・やわらか</x:String>
+                        <x:String>先読み（前の作り）</x:String>
+                        <x:String>すぐ跳ぶ</x:String>
                     </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="小さな動きも追う" Description="文字がわずかに揺れたり動いたりしても、訳文を合わせ続けます。">
+                    <ToggleSwitch x:Name="FineMotion" />
                 </c:SettingRow>
                 <c:SettingRow Header="訳文をフェードアウトする" Description="訳文を消すとき、短くフェードします。">
                     <ToggleSwitch x:Name="FadeOut" />
@@ -36,31 +65,61 @@
             </c:SettingGroup>
 
             <TextBlock Text="背景の形" Style="{StaticResource GroupTitle}" />
-            <TextBlock Text="原文を隠す背景の形です。ポイントすると、隠す範囲が縞模様で表示されます。" Style="{StaticResource Caption}" Margin="0,-2,0,10" />
-            <Grid x:Name="Shapes" ColumnSpacing="12">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <RadioButton x:Name="ShapeSoft" Grid.Column="0" Style="{StaticResource PictureRadio}" GroupName="shape" Tag="ぼかし" />
-                <RadioButton x:Name="ShapeRect" Grid.Column="1" Style="{StaticResource PictureRadio}" GroupName="shape" Tag="四角形" />
-                <RadioButton x:Name="ShapeBrush" Grid.Column="2" Style="{StaticResource PictureRadio}" GroupName="shape" Tag="筆" />
+            <TextBlock x:Name="SampleNote" Style="{StaticResource Caption}" Margin="0,-2,0,10"
+                       Text="原文を隠す背景の形です。見本にポイントすると、字を消して作り直した所と、背景を重ねた広さ（薄く）を表示します。" />
+            <!-- 見本: 高さは一定。訳した後・訳す前・ポイントしたときの絵（重ねた広さ・作り直した所）・訳文を描く前の背景を重ね、
+                 不透明度だけをゆっくり変える -->
+            <Grid Height="210">
+              <Grid x:Name="Sample" HorizontalAlignment="Center" VerticalAlignment="Center" CornerRadius="4">
+                <Image x:Name="SampleAfter" Stretch="Uniform" />
+                <Image x:Name="SampleBefore" Stretch="Uniform" Opacity="0">
+                    <Image.OpacityTransition>
+                        <ScalarTransition Duration="0:0:0.3" />
+                    </Image.OpacityTransition>
+                </Image>
+                <Image x:Name="SampleHover" Stretch="Uniform" Opacity="0">
+                    <Image.OpacityTransition>
+                        <ScalarTransition Duration="0:0:0.45" />
+                    </Image.OpacityTransition>
+                </Image>
+                <Image x:Name="SamplePixels" Stretch="Uniform" Opacity="0">
+                    <Image.OpacityTransition>
+                        <ScalarTransition Duration="0:0:0.45" />
+                    </Image.OpacityTransition>
+                </Image>
+                <Image x:Name="SampleErased" Stretch="Uniform" Opacity="0">
+                    <Image.OpacityTransition>
+                        <ScalarTransition Duration="0:0:0.35" />
+                    </Image.OpacityTransition>
+                </Image>
+                <ToggleButton x:Name="Compare" Content="訳す前" HorizontalAlignment="Right" VerticalAlignment="Top"
+                              Margin="0,10,10,0" Padding="12,4,12,5" FontSize="12.5"
+                              ToolTipService.ToolTip="訳す前の画面と比べます" />
+              </Grid>
             </Grid>
+            <TextBlock x:Name="SampleHint" HorizontalAlignment="Center" Margin="0,6,0,0" FontSize="12"
+                       Foreground="{ThemeResource Text3Brush}" TextTrimming="CharacterEllipsis"
+                       Text="右クリック: 作り直した所の強調を入り切り　・　右ダブルクリック: 訳文を描く前の背景（右クリックで戻る）" />
+            <StackPanel x:Name="Shapes" Orientation="Horizontal" Spacing="28" Margin="0,8,0,0">
+                <RadioButton x:Name="ShapeSoft" GroupName="shape" Content="ぼかし" MinWidth="0" />
+                <RadioButton x:Name="ShapeRect" GroupName="shape" Content="四角形" MinWidth="0" />
+                <RadioButton x:Name="ShapeBrush" GroupName="shape" Content="筆" MinWidth="0" />
+            </StackPanel>
 
             <TextBlock Text="文字サイズ" Style="{StaticResource GroupTitle}" />
             <c:SettingGroup>
-                <c:SettingRow Header="文字サイズ" Description="原文の文字に対する比率です。">
+                <c:SettingRow Header="大きさ" Description="原文の文字に対する比率です。">
                     <StackPanel Orientation="Horizontal" Spacing="12">
                         <Slider x:Name="Scale" Width="240" Minimum="60" Maximum="150" StepFrequency="1" VerticalAlignment="Center" />
-                        <TextBlock x:Name="ScaleText" Width="44" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                        <TextBlock x:Name="ScaleText" Width="56" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
                         <Button Content="既定に戻す" Click="OnScaleReset" />
                     </StackPanel>
                 </c:SettingRow>
                 <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">
-                    <Grid Height="100" Padding="16,4,16,14">
-                        <Border Background="{ThemeResource SampleSurfaceBrush}" CornerRadius="3" Padding="16,10,16,10">
-                            <Grid RowSpacing="2">
+                    <Grid Height="112" Padding="16,10,16,10">
+                        <Border Background="{ThemeResource SampleSurfaceBrush}" CornerRadius="3" Padding="16,8,16,8">
+                            <!-- 中の高さは一定（150% の和文まで入る）。大きさを変えても、この欄の外は動かない -->
+                            <Grid RowSpacing="2" Height="76">
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="28" />
                                     <RowDefinition Height="*" />
@@ -82,7 +141,7 @@
                 <c:SettingRow Header="縮小する" Description="訳文を縮めて、元の枠に収めます。">
                     <ToggleSwitch x:Name="Shrink" />
                 </c:SettingRow>
-                <c:SettingRow x:Name="MinScaleRow" Header="最小倍率" Description="縮小するときの下限です（原文の文字に対する倍率）。">
+                <c:SettingRow x:Name="MinScaleRow" Header="最小倍率" Description="縮小するときの下限です（原文の文字に対する比率）。">
                     <StackPanel Orientation="Horizontal" Spacing="12">
                         <Slider x:Name="MinScale" Width="240" Minimum="40" Maximum="100" StepFrequency="1" VerticalAlignment="Center" />
                         <TextBlock x:Name="MinScaleText" Width="56" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
@@ -104,5 +163,6 @@
                 </c:SettingRow>
             </c:SettingGroup>
         </StackPanel>
+      </Grid>
     </ScrollViewer>
 </UserControl>

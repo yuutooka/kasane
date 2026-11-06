@@ -5,6 +5,11 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:c="using:Kasane.Panel.Controls">
     <ScrollViewer>
+      <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ。窓が広いときや左の列を畳んだとき、中身は左へ寄る） -->
+      <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" MaxWidth="1000" />
+        </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="翻訳エンジン" Style="{StaticResource PageTitle}" />
             <TextBlock Text="画面の英語を翻訳するエンジンを選びます。変更はすぐに反映されます。" Style="{StaticResource PageLead}" />
@@ -15,7 +20,7 @@
             <c:SettingGroup x:Name="LocalGroup" />
 
             <!-- 選んだエンジンの説明: 高さは一定。深い青では、奥へ続く覗き窓になる -->
-            <Grid x:Name="Detail" Height="150" Margin="0,20,0,0" Background="{ThemeResource DetailBrush}">
+            <Grid x:Name="Detail" Height="146" Margin="0,20,0,0" Background="{ThemeResource DetailBrush}">
                 <Grid x:Name="Well" Visibility="Collapsed">
                     <Image x:Name="WellWater" Stretch="UniformToFill" Margin="-24" />
                     <Image x:Name="WellGrid" Stretch="None" Margin="-24" Opacity="0.9" />
@@ -54,30 +59,30 @@
                     </Rectangle>
                     <Border BorderBrush="{ThemeResource FrameLineBrush}" BorderThickness="1" />
                 </Grid>
-                <Grid Padding="20,16,20,14" RowSpacing="4">
+                <Grid Padding="16,16,16,14" RowSpacing="4">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="44" />
                         <RowDefinition Height="20" />
-                        <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
                     <Grid>
                         <TextBlock x:Name="DetailName" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource Text1Brush}" />
-                        <TextBlock x:Name="DetailState" Width="180" TextAlignment="Right" FontSize="12.5" Foreground="{ThemeResource AccentBrush}"
+                        <TextBlock x:Name="DetailState" Width="180" TextAlignment="Right" FontSize="12.5" Foreground="{ThemeResource Text2Brush}"
                                    HorizontalAlignment="Right" VerticalAlignment="Center" />
                     </Grid>
-                    <TextBlock x:Name="DetailText" Grid.Row="1" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
+                    <TextBlock x:Name="DetailText" Grid.Row="2" Margin="0,6,0,0" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
                                Foreground="{ThemeResource Text2Brush}" LineHeight="22" />
-                    <TextBlock x:Name="DetailNote" Grid.Row="2" FontSize="12.5" TextTrimming="CharacterEllipsis"
+                    <TextBlock x:Name="DetailNote" Grid.Row="3" FontSize="12.5" TextTrimming="CharacterEllipsis"
                                Foreground="{ThemeResource CautionBrush}" />
-                    <Grid Grid.Row="3" VerticalAlignment="Bottom" ColumnSpacing="24">
+                    <Grid Grid.Row="1" ColumnSpacing="24">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="96" />
+                            <ColumnDefinition Width="Auto" MinWidth="200" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <TextBlock FontSize="12.5" Foreground="{ThemeResource Text2Brush}">
-                            <Run Text="送信" /><Run Text="  " /><Run x:Name="FactSend" Foreground="{ThemeResource Text1Brush}" />
+                            <Run Text="インターネットへの送信" /><Run Text="  " /><Run x:Name="FactSend" Foreground="{ThemeResource Text1Brush}" />
                         </TextBlock>
                         <TextBlock Grid.Column="1" FontSize="12.5" Foreground="{ThemeResource Text2Brush}" TextTrimming="CharacterEllipsis">
                             <Run Text="必要なもの" /><Run Text="  " /><Run x:Name="FactNeeds" Foreground="{ThemeResource Text1Brush}" />
@@ -88,6 +93,15 @@
                     </Grid>
                 </Grid>
             </Grid>
+
+            <TextBlock Text="翻訳に添えるもの" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="画面の文脈を翻訳に添える"
+                              Description="窓の題名や画面のほかの文を一緒に送り、用語や言い回しをそろえます。切ると、訳す文だけを送ります。">
+                    <ToggleSwitch x:Name="ContextSwitch" />
+                </c:SettingRow>
+            </c:SettingGroup>
         </StackPanel>
+      </Grid>
     </ScrollViewer>
 </UserControl>

@@ -19,13 +19,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2, IDCompositionVisual3,
+    IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionTarget,
+    IDCompositionVisual2, IDCompositionVisual3,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -67,6 +68,10 @@ const BLOCK_FADE_IN_S: f64 = 0.12;
 const BLOCK_FADE_OUT_S: f64 = 0.15;
 /// マウスを乗せたとき・外したときの原文への切り替え（ユーザーの判定: 0.1 秒）
 const HOVER_FADE_S: f64 = 0.1;
+/// 乗せて待ったとき（設定 `peek`）の、和文と地の不透明度: 地を薄くして原文をうっすら見せる。切り替えの長さ
+const PEEK_TEXT: f32 = 0.9;
+const PEEK_GROUND: f32 = 0.5;
+const PEEK_FADE_S: f64 = 0.25;
 /// カーソルを見る間隔（ms）。訳が出ている間だけ。
 const HOVER_POLL_MS: u32 = 33;
 const TIMER_ALIVE: usize = 1;
@@ -144,6 +149,12 @@ pub enum Cmd {
         id: u32,
         dx: i32,
         dy: i32,
+        /// その位置を見た絵を撮った時刻（100 ns。分からなければ 0）。先読みの速さはこの時刻どうしで測る
+        at: i64,
+    },
+    /// 入れ物の中身が止まった（新しい絵で動いていなかった）: 先読みをやめて実際の位置へ戻す。
+    SettleContainer {
+        id: u32,
     },
     /// 入れ物を片付ける（中に置いた訳も）。
     RemoveContainer {
@@ -178,6 +189,12 @@ pub enum Cmd {
         key: u64,
         dx: i32,
         dy: i32,
+        /// その位置を見た絵を撮った時刻（100 ns。分からなければ 0）
+        at: i64,
+    },
+    /// 字が止まった（新しい絵で動いていなかった）: 先読みをやめて実際の位置へ戻す。
+    Settle {
+        key: u64,
     },
     /// 訳の地の層だけを差し替える（和文はそのまま。§17.2）。`fade` 秒で前の地となじませる（0 ならすぐ）。
     Ground {
@@ -602,6 +619,17 @@ const GLIDE_GAP_S: f64 = 0.15;
 const GLIDE_BACK_S: f64 = 0.12;
 /// 先読みする量の上限（物理 px。拡大率を掛ける）
 const GLIDE_LEAD_PX: f32 = 24.0;
+/// 先読み: 位置を見た絵を撮ってから、その速さで進めてよい長さ（それより先は、次の絵が来るまで待つ）
+const PREDICT_MAX_S: f64 = 0.1;
+/// 先読み: 速さを測るのに使う点の数と、さかのぼる長さ（100 ns）
+const PREDICT_POINTS: usize = 6;
+const PREDICT_WINDOW_100NS: i64 = 1_200_000;
+/// 先読み: 見えている位置から先読みの道へ移る長さ（1 回の合成ほど）
+const CONVERGE_S: f64 = 0.016;
+/// 先読み: 進み終えてから、次の位置が届かなければ実際の位置へ戻り始めるまで
+const BACK_AFTER_S: f64 = 0.03;
+/// 止まったと分かったとき、実際の位置へ戻る長さ
+const SETTLE_S: f64 = 0.03;
 /// 地を差し替えるとき、前の地となじませる長さ（パイプラインが選ぶ。ここでは上限だけ）
 const GROUND_FADE_MAX_S: f64 = 0.5;
 
@@ -611,8 +639,8 @@ const GROUND_FADE_MAX_S: f64 = 0.5;
 #[derive(Clone, Copy, Debug)]
 pub enum MotionEvent {
     Show { t: i64, key: u64, container: u32, rel: (f32, f32), origin: (f32, f32) },
-    Glide { t: i64, key: u64, from: (f32, f32), ahead: (f32, f32), to: (f32, f32), dur: f64, hold: f64 },
-    Container { t: i64, id: u32, from: (f32, f32), ahead: (f32, f32), to: (f32, f32), dur: f64, hold: f64 },
+    Glide { t: i64, key: u64, x: Curve, y: Curve },
+    Container { t: i64, id: u32, x: Curve, y: Curve },
     Pause { t: i64, key: u64, paused: bool },
     Remove { t: i64, key: u64 },
 }
@@ -628,66 +656,215 @@ fn log_motion(e: MotionEvent) {
     }
 }
 
-/// `Glide::at` の 1 つの向きの写し（動きの試しで、記録から見えていた位置を計算する）。`t` は動かしてからの秒。
-pub fn glide_pos(from: f32, ahead: f32, to: f32, dur: f64, hold: f64, t: f64) -> f32 {
-    let lerp = |a: f32, b: f32, k: f64| a + (b - a) * k as f32;
-    if t < dur {
-        return lerp(from, ahead, t / dur);
-    }
-    let t = t - dur - hold;
-    if ahead == to || t >= GLIDE_BACK_S {
-        return to;
-    }
-    if t < 0.0 {
-        return ahead;
-    }
-    let u = t / GLIDE_BACK_S;
-    lerp(ahead, to, 2.0 * u - u * u)
+/// 位置の曲線（1 つの向き）。区間 i は `segs[i].0` 秒から始まり、値 = c0 + c1·s + c2·s²（s は区間の始まりからの秒）。
+/// `end` 秒からは `last` にとどまる。DComp のアニメーションと、動きの試しの記録（見えていた位置の計算）の両方に使う
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Curve {
+    n: usize,
+    segs: [(f64, f32, f32, f32); 4],
+    end: f64,
+    last: f32,
 }
 
-/// 位置の動き（§17.3）: いま見えている位置から行き先へ、DComp のアニメーションでつなぐ。先読みしたときは、
-/// 行き先の少し先まで進み、次のずれが届かなければ（止まった）行き先へ戻る。見えている位置はここで計算する
+impl Curve {
+    /// `v` にとどまる。
+    pub fn rest(v: f32) -> Self {
+        Curve { last: v, ..Default::default() }
+    }
+
+    fn push(&mut self, begin: f64, c0: f32, c1: f32, c2: f32) {
+        if self.n < self.segs.len() {
+            self.segs[self.n] = (begin, c0, c1, c2);
+            self.n += 1;
+        }
+    }
+
+    /// `a` から `b` へ `dur` 秒でゆっくり止まる（2 次）区間を `begin` 秒から足す。
+    fn ease(&mut self, begin: f64, a: f32, b: f32, dur: f64) {
+        let d = dur as f32;
+        self.push(begin, a, 2.0 * (b - a) / d, -(b - a) / (d * d));
+    }
+
+    /// 始めてから `t` 秒の値。
+    pub fn at(&self, t: f64) -> f32 {
+        if self.n == 0 || t >= self.end {
+            return self.last;
+        }
+        let t = t.max(0.0);
+        let i = (0..self.n).rev().find(|&i| self.segs[i].0 <= t).unwrap_or(0);
+        let (b, c0, c1, c2) = self.segs[i];
+        let s = (t - b) as f32;
+        c0 + c1 * s + c2 * s * s
+    }
+
+    /// visual の位置に当てる（区間が無ければすぐその値に）。
+    fn apply(
+        &self,
+        dcomp: &IDCompositionDesktopDevice,
+        set: impl Fn(Option<&IDCompositionAnimation>, f32),
+    ) -> Result<()> {
+        if self.n == 0 {
+            set(None, self.last);
+            return Ok(());
+        }
+        unsafe {
+            let anim = dcomp.CreateAnimation()?;
+            for &(b, c0, c1, c2) in &self.segs[..self.n] {
+                anim.AddCubic(b, c0, c1, c2, 0.0)?;
+            }
+            anim.End(self.end, self.last)?;
+            set(Some(&anim), self.last);
+        }
+        Ok(())
+    }
+}
+
+/// 位置の動き（§17.3）: いま見えている位置から行き先へ、DComp のアニメーションでつなぐ。見えている位置はここで計算する
 /// （DComp からは読めない）。
+/// - 先読み（Predict）: 位置を見た絵を撮った時刻どうしで速さを測り（直近の数点の一次の当てはめ）、
+///   「撮ってから画面に出るまで」の分だけ先の位置に置いて、その速さで進み続ける（見てから `PREDICT_MAX_S` まで、
+///   先読みの量は `GLIDE_LEAD_PX` まで）。次の位置が届けば置き直し、止まったと分かれば（`settle`）すぐ実際の位置へ戻る。
+///   何も届かなければ、少し待って実際の位置へ戻る
+/// - なめらか（Smooth）: 前の位置から行き先へ、前にずらしてからの時間でつなぐ
+/// - すぐ跳ぶ（Jump）: 行き先へ跳ぶ
 #[derive(Clone, Copy, Default)]
 struct Glide {
     t0: Option<Instant>,
-    from: (f32, f32),
-    ahead: (f32, f32),
+    x: Curve,
+    y: Curve,
     to: (f32, f32),
-    dur: f64,
-    hold: f64,
-    /// 前にずらした時刻（速さを測る）
+    /// 前にずらした時刻（なめらかのつなぐ時間・続いているか）
     last: Option<Instant>,
+    /// 先読みの材料: 位置を見た絵を撮った時刻（100 ns）と、そのときの行き先（古い順）
+    hist: [(i64, f32, f32); PREDICT_POINTS],
+    hist_n: usize,
 }
 
 impl Glide {
     /// 止まっている位置 `to` に置いた。
     fn rest(to: (f32, f32)) -> Self {
-        Glide { to, ahead: to, from: to, ..Default::default() }
+        Glide { to, x: Curve::rest(to.0), y: Curve::rest(to.1), ..Default::default() }
     }
 
     /// 時刻 `now` に見えている位置。
     fn at(&self, now: Instant) -> (f32, f32) {
         let Some(t0) = self.t0 else { return self.to };
         let t = now.saturating_duration_since(t0).as_secs_f64();
-        let lerp = |a: (f32, f32), b: (f32, f32), k: f64| (a.0 + (b.0 - a.0) * k as f32, a.1 + (b.1 - a.1) * k as f32);
-        if t < self.dur {
-            return lerp(self.from, self.ahead, t / self.dur);
+        (self.x.at(t), self.y.at(t))
+    }
+
+    /// 撮った時刻 `at` に `to` にあったと覚える（古い物・窓より前の物は捨てる）。
+    fn remember(&mut self, at: i64, to: (f32, f32)) {
+        let keep: Vec<(i64, f32, f32)> =
+            self.hist[..self.hist_n].iter().copied().filter(|h| h.0 < at && at - h.0 <= PREDICT_WINDOW_100NS).collect();
+        let skip = (keep.len() + 1).saturating_sub(PREDICT_POINTS);
+        self.hist_n = 0;
+        for h in keep.into_iter().skip(skip).chain(std::iter::once((at, to.0, to.1))) {
+            self.hist[self.hist_n] = h;
+            self.hist_n += 1;
         }
-        let t = t - self.dur - self.hold;
-        if self.ahead == self.to || t >= GLIDE_BACK_S {
-            return self.to;
+    }
+
+    /// 先読みに使う速さ（px/秒）と、最後の 2 点の間（秒）。速さは、撮った時刻に対する一次の当てはめの傾きと、
+    /// 最後の 2 点の傾きの、小さい方（向きが違えば 0: 折り返し）。止まりかけ（ホイールの減速）で行き過ぎない。
+    /// 2 点・8 ms に満たなければ None。
+    fn velocity(&self) -> Option<((f32, f32), f64)> {
+        let h = &self.hist[..self.hist_n];
+        let (fit, n) = (self.fit()?, h.len());
+        let dt = (h[n - 1].0 - h[n - 2].0) as f64 / 1e7;
+        if dt <= 0.0 {
+            return None;
         }
-        if t < 0.0 {
-            return self.ahead;
+        let pick = |w: f32, l: f32| {
+            if w * l <= 0.0 {
+                0.0
+            } else if w.abs() < l.abs() {
+                w
+            } else {
+                l
+            }
+        };
+        let last = ((h[n - 1].1 - h[n - 2].1) / dt as f32, (h[n - 1].2 - h[n - 2].2) / dt as f32);
+        Some(((pick(fit.0, last.0), pick(fit.1, last.1)), dt))
+    }
+
+    /// 覚えた位置の、撮った時刻に対する一次の当てはめの傾き（px/秒）。2 点・8 ms に満たなければ None。
+    fn fit(&self) -> Option<(f32, f32)> {
+        let h = &self.hist[..self.hist_n];
+        if h.len() < 2 || h[h.len() - 1].0 - h[0].0 < 80_000 {
+            return None;
         }
-        let u = t / GLIDE_BACK_S;
-        lerp(self.ahead, self.to, 2.0 * u - u * u)
+        let t0 = h[h.len() - 1].0;
+        let ts: Vec<f64> = h.iter().map(|p| (p.0 - t0) as f64 / 1e7).collect();
+        let mt = ts.iter().sum::<f64>() / ts.len() as f64;
+        let den: f64 = ts.iter().map(|t| (t - mt) * (t - mt)).sum();
+        if den <= 0.0 {
+            return None;
+        }
+        let slope = |v: &dyn Fn(&(i64, f32, f32)) -> f32| {
+            let mv = h.iter().map(|p| v(p) as f64).sum::<f64>() / h.len() as f64;
+            (h.iter().zip(&ts).map(|(p, t)| (t - mt) * (v(p) as f64 - mv)).sum::<f64>() / den) as f32
+        };
+        Some((slope(&|p| p.1), slope(&|p| p.2)))
     }
 }
 
-/// `vs`（同じ位置で動く visual: 訳の和文と地など）を行き先 `to`（親からの相対）へ動かす。1 回のずれは `step`。
+/// 先読みの 1 つの向きの曲線: いま `from` に見えていて、撮った時刻に `to` にあり、速さ `v`（px/秒）、撮ってから
+/// 画面に出るまで `h` 秒。進み続けるのは `coast` 秒（次の絵が届くはずの頃）まで、先読みの量は `cap` px まで。
+#[cfg(test)]
+fn predict_curve(from: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32) -> Curve {
+    predict_curve_with(from, to, v, h, coast, cap, CONVERGE_S)
+}
+
+/// `predict_curve` の、見えている位置から先読みの道へ移る長さ `conv` を選べる形（やわらかは 2 回の合成）。
+fn predict_curve_with(from: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32, conv: f64) -> Curve {
+    let target = |t: f64| to + (v * (h + t) as f32).clamp(-cap, cap);
+    let mut c = Curve::default();
+    // 見えている位置から先読みの道へ移る
+    c.push(0.0, from, (target(conv) - from) / conv as f32, 0.0);
+    // その速さで進み続ける（見てから PREDICT_MAX_S まで・次の絵が届くはずの頃まで・先読みの量が cap に届くまで）
+    let capped = if v.abs() > 1e-3 { (cap / v.abs()) as f64 - h } else { f64::INFINITY };
+    let t1 = (PREDICT_MAX_S - h).min(coast).min(capped).max(conv);
+    if t1 > conv {
+        c.push(conv, target(conv), v, 0.0);
+    }
+    let a = target(t1);
+    if (a - to).abs() < 0.01 {
+        c.end = t1;
+        c.last = to;
+        return c;
+    }
+    // 次の位置が届かなければ（止まった・絵が来ない）、少し待って実際の位置へ戻る
+    c.push(t1, a, 0.0, 0.0);
+    c.ease(t1 + BACK_AFTER_S, a, to, GLIDE_BACK_S);
+    c.end = t1 + BACK_AFTER_S + GLIDE_BACK_S;
+    c.last = to;
+    c
+}
+
+/// 曲線を `vs` に当てる。
+fn apply_glide(dcomp: &IDCompositionDesktopDevice, vs: &[&IDCompositionVisual2], g: &Glide) -> Result<()> {
+    for v in vs {
+        g.x.apply(dcomp, |anim, last| unsafe {
+            let _ = match anim {
+                Some(a) => v.SetOffsetX(a),
+                None => v.SetOffsetX2(last),
+            };
+        })?;
+        g.y.apply(dcomp, |anim, last| unsafe {
+            let _ = match anim {
+                Some(a) => v.SetOffsetY(a),
+                None => v.SetOffsetY2(last),
+            };
+        })?;
+    }
+    Ok(())
+}
+
+/// `vs`（同じ位置で動く visual: 訳の和文と地など）を行き先 `to`（親からの相対）へ動かす。1 回のずれは `step`、
+/// `at` はその位置を見た絵を撮った時刻（100 ns。分からなければ 0）、`until_next` は次に画面を合成するまでの秒。
 /// Commit は呼び出し側。
+#[allow(clippy::too_many_arguments)]
 fn glide(
     dcomp: &IDCompositionDesktopDevice,
     vs: &[&IDCompositionVisual2],
@@ -695,66 +872,90 @@ fn glide(
     to: (f32, f32),
     step: (f32, f32),
     scale: f32,
+    at: i64,
+    until_next: f64,
 ) -> Result<()> {
     let now = Instant::now();
     let motion = crate::panel::options().motion;
     if motion == Motion::Jump {
         *g = Glide { last: Some(now), ..Glide::rest(to) };
-        for v in vs {
-            unsafe {
-                v.SetOffsetX2(to.0)?;
-                v.SetOffsetY2(to.1)?;
-            }
-        }
-        return Ok(());
+        return apply_glide(dcomp, vs, g);
     }
     let from = g.at(now);
     let gap = g.last.map(|l| now.duration_since(l).as_secs_f64());
     let going = gap.is_some_and(|s| s < GLIDE_GAP_S);
-    let dur = if going { gap.unwrap_or(0.0).clamp(GLIDE_MIN_S, GLIDE_MAX_S) } else { 0.06 };
-    // 先読み: 同じ速さで、つなぐ時間の 8 割ぶん先へ（上限あり）
-    let lead = |d: f32| {
-        let cap = GLIDE_LEAD_PX * scale.max(1.0);
-        if motion == Motion::Predict && going {
-            (d / gap.unwrap_or(1.0).max(1e-3) as f32 * (0.8 * dur) as f32).clamp(-cap, cap)
-        } else {
-            0.0
-        }
-    };
-    let ahead = (to.0 + lead(step.0), to.1 + lead(step.1));
-    let hold = if ahead == to { 0.0 } else { dur };
-    let curve =
-        |a: f32, b: f32, c: f32| -> Result<windows::Win32::Graphics::DirectComposition::IDCompositionAnimation> {
-            unsafe {
-                let anim = dcomp.CreateAnimation()?;
-                anim.AddCubic(0.0, a, ((b - a) as f64 / dur) as f32, 0.0, 0.0)?;
-                if b == c {
-                    anim.End(dur, c)?;
-                } else {
-                    // 先読みで行き過ぎた所に少しとどまり、行き先へ戻る（ゆっくり止まる 2 次の曲線）
-                    let back = GLIDE_BACK_S;
-                    anim.AddCubic(dur, b, 0.0, 0.0, 0.0)?;
-                    anim.AddCubic(
-                        dur + hold,
-                        b,
-                        (2.0 * (c - b) as f64 / back) as f32,
-                        (-(c - b) as f64 / (back * back)) as f32,
-                        0.0,
-                    )?;
-                    anim.End(dur + hold + back, c)?;
-                }
-                Ok(anim)
-            }
-        };
-    let (ax, ay) = (curve(from.0, ahead.0, to.0)?, curve(from.1, ahead.1, to.1)?);
-    for v in vs {
-        unsafe {
-            v.SetOffsetX(&ax)?;
-            v.SetOffsetY(&ay)?;
+    let mut next = Glide { t0: Some(now), to, last: Some(now), ..Default::default() };
+    if going {
+        (next.hist, next.hist_n) = (g.hist, g.hist_n);
+    }
+    if motion.by_capture_time() && at > 0 {
+        next.remember(at, to);
+        if let Some((v, gap)) = next.velocity() {
+            let age = ((crate::lag::now_100ns() - at) as f64 / 1e7).max(0.0);
+            let h = (age + until_next).min(PREDICT_MAX_S);
+            let s = scale.max(1.0);
+            // 先読み: 次の絵が届くはずの頃まで進む（届かなければ、そこで待つ）。やわらか: 画面に出るまでの分だけ先に
+            // 置き、それ以上は進まない（先読みは半分まで・2 回の合成でつなぐ）
+            let (coast, cap, conv) = if motion == Motion::PredictSoft {
+                (0.0, GLIDE_LEAD_PX * 0.5 * s, 2.0 * CONVERGE_S)
+            } else {
+                (gap.clamp(0.008, 0.05), GLIDE_LEAD_PX * s, CONVERGE_S)
+            };
+            next.x = predict_curve_with(from.0, to.0, v.0, h, coast, cap, conv);
+            next.y = predict_curve_with(from.1, to.1, v.1, h, coast, cap, conv);
+            *g = next;
+            return apply_glide(dcomp, vs, g);
         }
     }
-    *g = Glide { t0: Some(now), from, ahead, to, dur, hold, last: Some(now) };
-    Ok(())
+    let dur = if going { gap.unwrap_or(0.0).clamp(GLIDE_MIN_S, GLIDE_MAX_S) } else { 0.06 };
+    if motion == Motion::PredictOld && going {
+        // 前の作りの先読み: 同じ速さで、つなぐ時間の 8 割ぶん先へ（上限あり）進み、同じだけとどまって、届かなければ戻る
+        let cap = GLIDE_LEAD_PX * scale.max(1.0);
+        let lead = |d: f32| (d / gap.unwrap_or(1.0).max(1e-3) as f32 * (0.8 * dur) as f32).clamp(-cap, cap);
+        for (c, a, b, d) in [(&mut next.x, from.0, to.0, step.0), (&mut next.y, from.1, to.1, step.1)] {
+            let ahead = b + lead(d);
+            c.push(0.0, a, (ahead - a) / dur as f32, 0.0);
+            if ahead == b {
+                c.end = dur;
+            } else {
+                c.push(dur, ahead, 0.0, 0.0);
+                c.ease(2.0 * dur, ahead, b, GLIDE_BACK_S);
+                c.end = 2.0 * dur + GLIDE_BACK_S;
+            }
+            c.last = b;
+        }
+        *g = next;
+        return apply_glide(dcomp, vs, g);
+    }
+    // なめらか（先読みの速さがまだ分からないときも）: 前の位置から行き先へ、前にずらしてからの時間でつなぐ
+    for (c, a, b) in [(&mut next.x, from.0, to.0), (&mut next.y, from.1, to.1)] {
+        c.push(0.0, a, (b - a) / dur as f32, 0.0);
+        c.end = dur;
+        c.last = b;
+    }
+    *g = next;
+    apply_glide(dcomp, vs, g)
+}
+
+/// 止まったと分かった（新しい絵で、動いていた字が動いていなかった）: 先読みをやめて、いま見えている位置から実際の
+/// 位置へすぐ戻す。
+fn settle(dcomp: &IDCompositionDesktopDevice, vs: &[&IDCompositionVisual2], g: &mut Glide) -> Result<bool> {
+    let now = Instant::now();
+    let from = g.at(now);
+    let to = g.to;
+    if (from.0 - to.0).abs() < 0.5 && (from.1 - to.1).abs() < 0.5 {
+        g.hist_n = 0;
+        return Ok(false);
+    }
+    let mut next = Glide { t0: Some(now), to, ..Default::default() };
+    for (c, a, b) in [(&mut next.x, from.0, to.0), (&mut next.y, from.1, to.1)] {
+        c.ease(0.0, a, b, SETTLE_S);
+        c.end = SETTLE_S;
+        c.last = b;
+    }
+    *g = next;
+    apply_glide(dcomp, vs, g)?;
+    Ok(true)
 }
 
 /// 訳を載せる親 1 組: 地の visual と、その手前の和文の visual。どの訳の地も、どの訳の和文より奥に来る
@@ -805,6 +1006,11 @@ struct BlockVisual {
     y: i32,
     hover: Rect,
     hovered: bool,
+    /// カーソルが乗った時刻（乗っている間だけ）
+    hover_since: Option<Instant>,
+    /// 乗せて待ったので原文をうっすら見せたい（設定 `peek`。hover() が決める）と、いまそう見せているか
+    peek: bool,
+    peeking: bool,
     /// 下の画素が変わったので隠している
     paused: bool,
     /// いま見せているか（不透明度の行き先）。吹き出しは印と吹き出しそれぞれ
@@ -878,26 +1084,37 @@ fn sync(dcomp: &IDCompositionDesktopDevice, b: &mut BlockVisual, mode: Mode, sec
         return false; // 待ちの線は自分で明滅している
     }
     let (want, chip) = desired(b, mode);
-    let set = |v: &IDCompositionVisual3, on: bool| unsafe {
+    let peek = want && b.peek && matches!(b.kind, Kind::Translation);
+    // (和文, 地) の不透明度: 隠す・見せる・原文をうっすら（乗せて待った）
+    let level = |on: bool, peek: bool| match (on, peek) {
+        (false, _) => (0.0, 0.0),
+        (true, false) => (1.0, 1.0),
+        (true, true) => (PEEK_TEXT, PEEK_GROUND),
+    };
+    let set = |v: &IDCompositionVisual3, from: f32, to: f32, seconds: f64| unsafe {
         if seconds <= 0.0 {
-            let _ = v.SetOpacity2(if on { 1.0 } else { 0.0 });
+            let _ = v.SetOpacity2(to);
         } else {
-            let (from, to) = if on { (0.0, 1.0) } else { (1.0, 0.0) };
             let _ = fade(dcomp, v, from, to, seconds);
         }
     };
     let mut changed = false;
-    if want != b.shown {
-        set(&b.visual3, want);
+    if want != b.shown || peek != b.peeking {
+        let (from, to) = (level(b.shown, b.peeking), level(want, peek));
+        // うっすらへの出入りだけなら、ゆっくり
+        let seconds = if want == b.shown && seconds > 0.0 { PEEK_FADE_S } else { seconds };
+        set(&b.visual3, from.0, to.0, seconds);
         if let Some(l) = &b.layers {
-            set(&l.ground3, want);
+            set(&l.ground3, from.1, to.1, seconds);
         }
         b.shown = want;
+        b.peeking = peek;
         changed = true;
     }
     if let Kind::Note { chip3, .. } = &b.kind {
         if chip != b.chip_shown {
-            set(chip3, chip);
+            let (from, to) = if chip { (0.0, 1.0) } else { (1.0, 0.0) };
+            set(chip3, from, to, seconds);
             b.chip_shown = chip;
             changed = true;
         }
@@ -1073,6 +1290,8 @@ impl State {
 
     /// 届いた指示を当てはめる。(出している訳の数, 絵を貼った回数) を返す。
     fn apply(&mut self, batch: Vec<Cmd>) -> (usize, u64) {
+        // 次に画面を合成するまで（先読みは、撮ってから画面に出るまでの分だけ進める）
+        let until_next = self.until_next_frame();
         for cmd in batch {
             match cmd {
                 Cmd::Show { key, x, y, painted, hover, top, container } => {
@@ -1090,7 +1309,36 @@ impl State {
                         eprintln!("入れ物を作れません: {e}");
                     }
                 }
-                Cmd::ScrollContainer { id, dx, dy } => self.scroll_container(id, dx, dy),
+                Cmd::ScrollContainer { id, dx, dy, at } => self.scroll_container(id, dx, dy, at, until_next),
+                Cmd::SettleContainer { id } => {
+                    if let Some(c) = self.containers.get_mut(&id) {
+                        let vs = [&c.normal.grounds, &c.normal.texts, &c.top.grounds, &c.top.texts];
+                        if settle(&self.gfx.dcomp, &vs, &mut c.glide).unwrap_or(false) {
+                            log_motion(MotionEvent::Container {
+                                t: crate::lag::now_100ns(),
+                                id,
+                                x: c.glide.x,
+                                y: c.glide.y,
+                            });
+                        }
+                    }
+                }
+                Cmd::Settle { key } => {
+                    if let Some(b) = self.blocks.get_mut(&key) {
+                        if !matches!(b.kind, Kind::Note { .. }) {
+                            let ground = b.layers.as_ref().map(|l| &l.ground);
+                            let vs: Vec<&IDCompositionVisual2> = std::iter::once(&b.visual).chain(ground).collect();
+                            if settle(&self.gfx.dcomp, &vs, &mut b.glide).unwrap_or(false) {
+                                log_motion(MotionEvent::Glide {
+                                    t: crate::lag::now_100ns(),
+                                    key,
+                                    x: b.glide.x,
+                                    y: b.glide.y,
+                                });
+                            }
+                        }
+                    }
+                }
                 Cmd::RemoveContainer { id } => self.remove_container(id),
                 Cmd::Note { key, x, y, marker, chip_x, chip_y, chip, hover } => {
                     if let Err(e) = self.note(key, (x, y, marker), (chip_x, chip_y, chip), hover) {
@@ -1103,7 +1351,7 @@ impl State {
                     }
                 }
                 Cmd::Pause { key, paused } => self.pause(key, paused),
-                Cmd::Move { key, dx, dy } => {
+                Cmd::Move { key, dx, dy, at } => {
                     let (ox, oy) = self.blocks.get(&key).map_or((0, 0), |b| self.origin(b.container));
                     let scale = self.scale;
                     if let Some(b) = self.blocks.get_mut(&key) {
@@ -1125,17 +1373,9 @@ impl State {
                                 let ground = b.layers.as_ref().map(|l| &l.ground);
                                 let vs: Vec<&IDCompositionVisual2> = std::iter::once(&b.visual).chain(ground).collect();
                                 let step = (dx as f32, dy as f32);
-                                let _ = glide(&self.gfx.dcomp, &vs, &mut b.glide, to, step, scale);
+                                let _ = glide(&self.gfx.dcomp, &vs, &mut b.glide, to, step, scale, at, until_next);
                                 let g = b.glide;
-                                log_motion(MotionEvent::Glide {
-                                    t: crate::lag::now_100ns(),
-                                    key,
-                                    from: g.from,
-                                    ahead: g.ahead,
-                                    to: g.to,
-                                    dur: g.dur,
-                                    hold: g.hold,
-                                });
+                                log_motion(MotionEvent::Glide { t: crate::lag::now_100ns(), key, x: g.x, y: g.y });
                             }
                         }
                     }
@@ -1194,24 +1434,16 @@ impl State {
     }
 
     /// 入れ物の中身（子の訳）をまとめてずらす（なめらかに）。外枠（切る範囲）は窓に対して動かない。
-    fn scroll_container(&mut self, id: u32, dx: i32, dy: i32) {
+    fn scroll_container(&mut self, id: u32, dx: i32, dy: i32, at: i64, until_next: f64) {
         let scale = self.scale;
         let Some(c) = self.containers.get_mut(&id) else { return };
         c.ox += dx;
         c.oy += dy;
         let to = (c.ox as f32, c.oy as f32);
         let vs = [&c.normal.grounds, &c.normal.texts, &c.top.grounds, &c.top.texts];
-        let _ = glide(&self.gfx.dcomp, &vs, &mut c.glide, to, (dx as f32, dy as f32), scale);
+        let _ = glide(&self.gfx.dcomp, &vs, &mut c.glide, to, (dx as f32, dy as f32), scale, at, until_next);
         let g = c.glide;
-        log_motion(MotionEvent::Container {
-            t: crate::lag::now_100ns(),
-            id,
-            from: g.from,
-            ahead: g.ahead,
-            to: g.to,
-            dur: g.dur,
-            hold: g.hold,
-        });
+        log_motion(MotionEvent::Container { t: crate::lag::now_100ns(), id, x: g.x, y: g.y });
         for b in self.blocks.values_mut().filter(|b| b.container == id) {
             b.x += dx;
             b.y += dy;
@@ -1350,6 +1582,7 @@ impl State {
                 b.hover = hover;
                 // 地の不透明度を和文にそろえ直す（作り直した地は透明から始まる）
                 b.shown = false;
+                b.peeking = false;
                 if let Some(l) = &b.layers {
                     l.ground3.SetOpacity2(0.0)?;
                 }
@@ -1380,6 +1613,9 @@ impl State {
                 y,
                 hover,
                 hovered: false,
+                hover_since: None,
+                peek: false,
+                peeking: false,
                 paused: false,
                 shown: false,
                 chip_shown: false,
@@ -1427,6 +1663,9 @@ impl State {
                 y: my,
                 hover,
                 hovered: false,
+                hover_since: None,
+                peek: false,
+                peeking: false,
                 paused: false,
                 shown: false,
                 chip_shown: false,
@@ -1472,6 +1711,9 @@ impl State {
                     y,
                     hover,
                     hovered: false,
+                    hover_since: None,
+                    peek: false,
+                    peeking: false,
                     paused: false,
                     shown: true,
                     chip_shown: false,
@@ -1548,6 +1790,15 @@ impl State {
         }
     }
 
+    /// 次に画面を合成するまでの秒（DComp の見積り。読めなければ半フレームほど）。
+    fn until_next_frame(&self) -> f64 {
+        unsafe { self.gfx.dcomp.GetFrameStatistics() }
+            .ok()
+            .filter(|s| s.timeFrequency > 0)
+            .map(|s| ((s.nextEstimatedFrameTime - s.currentTime) as f64 / s.timeFrequency as f64).clamp(0.0, 0.05))
+            .unwrap_or(0.008)
+    }
+
     /// 訳が出ている間（と、片付けるフェードの間）だけカーソルを見る。
     fn update_hover_timer(&mut self) {
         let want = !self.blocks.is_empty() || !self.fading.is_empty();
@@ -1578,10 +1829,20 @@ impl State {
         let (rx, ry) = (cx - self.frame.x, cy - self.frame.y);
         // 見せ方が変わっていれば（Ctrl+Alt+M・操作パネル）、ここで全部の訳に当てはまる
         let mode = crate::panel::mode();
+        // 「常に重ねる」で乗せて待ったら、原文をうっすら見せる（設定 `peek`）
+        let o = crate::panel::options();
+        let (peek_on, after) = (o.peek && mode == Mode::Always, Duration::from_millis(o.peek_after_ms));
         let mut changed = false;
         for b in self.blocks.values_mut() {
             let h = b.hover;
-            b.hovered = rx >= h.x && rx < h.x + h.w && ry >= h.y && ry < h.y + h.h;
+            let inside = rx >= h.x && rx < h.x + h.w && ry >= h.y && ry < h.y + h.h;
+            if !inside {
+                b.hover_since = None;
+            } else if b.hover_since.is_none() {
+                b.hover_since = Some(Instant::now());
+            }
+            b.hovered = inside;
+            b.peek = peek_on && b.hover_since.is_some_and(|t| t.elapsed() >= after);
             changed |= sync(&self.gfx.dcomp, b, mode, HOVER_FADE_S);
         }
         if changed {
@@ -1712,5 +1973,68 @@ fn fade(dcomp: &IDCompositionDesktopDevice, v: &IDCompositionVisual3, from: f32,
         anim.AddCubic(0.0, from, ((to - from) as f64 / seconds) as f32, 0.0, 0.0)?;
         anim.End(seconds, to)?;
         v.SetOpacity(&anim)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_curve_follows_its_pieces_and_then_stays() {
+        let mut c = Curve::default();
+        c.push(0.0, 10.0, 100.0, 0.0);
+        c.push(0.1, 20.0, 0.0, 0.0);
+        c.end = 0.2;
+        c.last = 5.0;
+        assert_eq!(c.at(-1.0), 10.0);
+        assert!((c.at(0.05) - 15.0).abs() < 1e-4);
+        assert_eq!(c.at(0.15), 20.0);
+        assert_eq!(c.at(0.2), 5.0);
+        assert_eq!(Curve::rest(3.0).at(1.0), 3.0);
+    }
+
+    #[test]
+    fn the_prediction_runs_ahead_by_the_display_delay_then_comes_back() {
+        // 100 px/s で動いていて、撮ってから画面に出るまで 50 ms: 1 回の合成のあとは 6.6 px 先、見てから 0.1 秒
+        // （ここから 50 ms）まで進み、そのあと届かなければ実際の位置へ戻る
+        let c = predict_curve(0.0, 0.0, 100.0, 0.05, 1.0, 24.0);
+        assert!((c.at(CONVERGE_S) - 100.0 * (0.05 + CONVERGE_S) as f32).abs() < 0.01);
+        assert!((c.at(0.05) - 10.0).abs() < 0.01);
+        assert!((c.at(0.05 + BACK_AFTER_S * 0.5) - 10.0).abs() < 0.01);
+        assert_eq!(c.at(10.0), 0.0);
+        // 先読みの量は上限まで
+        let fast = predict_curve(0.0, 0.0, 2000.0, 0.05, 1.0, 24.0);
+        assert!((0..100).all(|i| fast.at(i as f64 * 0.005) <= 24.0 + 1e-3));
+        // 止まっていれば、行き先へ移るだけ
+        let still = predict_curve(3.0, 0.0, 0.0, 0.05, 1.0, 24.0);
+        // 進むのは次の絵が届くはずの頃まで
+        let short = predict_curve(0.0, 0.0, 100.0, 0.02, 0.03, 24.0);
+        assert!((short.at(0.03) - 5.0).abs() < 0.01 && (short.at(0.04) - 5.0).abs() < 0.01);
+        assert_eq!(still.at(1.0), 0.0);
+    }
+
+    #[test]
+    fn speed_comes_from_the_capture_times() {
+        let mut g = Glide::default();
+        // 60 Hz で 2 px ずつ（120 px/s）。届いた時刻ではなく撮った時刻で測る
+        for k in 0..4 {
+            g.remember(1_000_000 + k * 166_667, (2.0 * k as f32, 0.0));
+        }
+        let ((vx, vy), gap) = g.velocity().expect("speed");
+        assert!((vx - 120.0).abs() < 1.0, "{vx}");
+        assert!(vy.abs() < 1e-3);
+        assert!((gap - 0.0166667).abs() < 1e-4);
+        // 止まりかけ（最後の 1 歩が遅い）は、遅い方の速さ。折り返したら 0
+        g.remember(1_000_000 + 4 * 166_667, (6.5, 0.0));
+        assert!((g.velocity().expect("speed").0 .0 - 30.0).abs() < 1.0);
+        g.remember(1_000_000 + 5 * 166_667, (5.0, 0.0));
+        assert_eq!(g.velocity().expect("speed").0 .0, 0.0);
+        // 1 点だけ・古い点は使わない
+        let mut one = Glide::default();
+        one.remember(5_000_000, (1.0, 1.0));
+        assert!(one.velocity().is_none());
+        one.remember(5_000_000 + 2 * PREDICT_WINDOW_100NS, (9.0, 9.0));
+        assert!(one.velocity().is_none());
     }
 }

@@ -81,6 +81,10 @@ pub struct Lag {
     last_tick: Option<Instant>,
     ticks: Vec<f32>,
     ages: Vec<f32>,
+    /// 撮ってからプールから取り出すまで・取り出してから読み終えるまで・撮ってから訳をずらす指示を出すまで（ms）
+    wgc: Vec<f32>,
+    readback: Vec<f32>,
+    move_ages: Vec<f32>,
     uia: Vec<f32>,
     ocr: Vec<f32>,
     last_ocr: Option<Instant>,
@@ -107,6 +111,9 @@ impl Lag {
             last_tick: None,
             ticks: Vec::new(),
             ages: Vec::new(),
+            wgc: Vec::new(),
+            readback: Vec::new(),
+            move_ages: Vec::new(),
             uia: Vec::new(),
             ocr: Vec::new(),
             last_ocr: None,
@@ -127,12 +134,19 @@ impl Lag {
         self.last_tick = Some(now);
     }
 
-    /// 見張りで新しい絵を見た（`time` は撮った時刻、100 ns 単位）。
-    pub fn frame(&mut self, time: i64) {
+    /// 見張りで新しい絵を見た（`time` は撮った時刻、`taken`・`read` はプールから取り出した・読み終えた時刻。
+    /// どれも 100 ns 単位）。
+    pub fn frame(&mut self, time: i64, taken: i64, read: i64) {
         if time > 0 {
-            let age = (now_100ns() - time) as f32 / 10_000.0;
-            if (0.0..10_000.0).contains(&age) {
+            let ms = |a: i64, b: i64| (b - a) as f32 / 10_000.0;
+            let ok = |v: f32| (0.0..10_000.0).contains(&v);
+            let age = ms(time, now_100ns());
+            if ok(age) {
                 self.ages.push(age);
+            }
+            if taken > 0 && ok(ms(time, taken)) && ok(ms(taken, read)) {
+                self.wgc.push(ms(time, taken));
+                self.readback.push(ms(taken, read));
             }
         }
     }
@@ -151,8 +165,13 @@ impl Lag {
         self.ocr.push(ms(d));
     }
 
-    pub fn moved(&mut self) {
+    /// 訳をずらす指示を出した（`time` はその元の絵を撮った時刻）。
+    pub fn moved(&mut self, time: i64) {
         self.moves += 1;
+        let age = (now_100ns() - time) as f32 / 10_000.0;
+        if time > 0 && (0.0..10_000.0).contains(&age) {
+            self.move_ages.push(age);
+        }
     }
 
     pub fn hidden(&mut self) {
@@ -191,12 +210,15 @@ impl Lag {
         // 見張りが 100 ms を超えて止まった時間の合計（訳が字に付いていかなかった時間）
         let stalled: f32 = self.ticks.iter().filter(|&&t| t > 100.0).sum();
         format!(
-            "mode={} ticks={} tick_ms={} stalled_ms={stalled:.0} age_ms={} uia={} uia_ms={} ocr={} ocr_ms={} \
-             ocr_gap_ms={} moves={} hides={} shows={} show_ms={}",
+            "mode={} ticks={} tick_ms={} stalled_ms={stalled:.0} age_ms={} wgc_ms={} readback_ms={} move_age_ms={} \
+             uia={} uia_ms={} ocr={} ocr_ms={} ocr_gap_ms={} moves={} hides={} shows={} show_ms={}",
             if all_out() { "all_out" } else { "normal" },
             self.ticks.len() + 1,
             q(&mut self.ticks),
             q(&mut self.ages),
+            q(&mut self.wgc),
+            q(&mut self.readback),
+            q(&mut self.move_ages),
             self.uia.len(),
             q(&mut self.uia),
             self.ocr.len(),
@@ -225,5 +247,40 @@ mod tests {
         assert!(s.contains("stalled_ms=600"), "{s}");
         assert!(s.contains("show_ms=900/2000/2000"), "{s}");
         assert!(s.contains("age_ms=-"), "{s}");
+    }
+}
+
+/// 開発用（環境変数 `KASANE_TICK_DEBUG=ms`）: 1 回の処理の段ごとの時間を測り、全体が `ms` を超えたら出す。
+pub struct Prof {
+    start: Instant,
+    last: Instant,
+    marks: Vec<(&'static str, f32)>,
+    min_ms: Option<f32>,
+}
+
+impl Prof {
+    pub fn new() -> Self {
+        static MIN: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let min_ms = *MIN.get_or_init(|| std::env::var("KASANE_TICK_DEBUG").ok().and_then(|v| v.parse().ok()));
+        let now = Instant::now();
+        Self { start: now, last: now, marks: Vec::new(), min_ms }
+    }
+
+    pub fn mark(&mut self, name: &'static str) {
+        if self.min_ms.is_some() {
+            let now = Instant::now();
+            self.marks.push((name, (now - self.last).as_secs_f32() * 1000.0));
+            self.last = now;
+        }
+    }
+
+    pub fn report(&self, what: &str) {
+        let Some(min) = self.min_ms else { return };
+        let total = self.start.elapsed().as_secs_f32() * 1000.0;
+        if total >= min {
+            let parts: Vec<String> =
+                self.marks.iter().filter(|m| m.1 >= 1.0).map(|(n, ms)| format!("{n}={ms:.0}")).collect();
+            eprintln!("[prof] {what} {total:.0} ms: {}", parts.join(" "));
+        }
     }
 }

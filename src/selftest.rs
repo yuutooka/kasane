@@ -103,8 +103,12 @@ struct Scroll {
     speed: f64,
     start: Instant,
     log: std::fs::File,
-    /// 動きの種類（`triangle`・`wheel`・`jerky`・`wobble`）
+    /// 動きの種類（`triangle`・`wheel`・`jerky`・`wobble`・`appear`）
     profile: String,
+    /// 窓の隅で四角が明滅し続ける（ゲームのように、窓全体が落ち着かない）
+    busy: bool,
+    /// 字を 1/4 px 単位の位置に置く（ゲームの字は端数の位置に描かれ、動くたびに縁の濃さが変わる）
+    subpixel: bool,
     /// 人間らしい動き（`wheel`・`jerky`）: 1 ms ごとの位置（決まった種から作る。無ければ行き来）
     path: Option<Vec<f32>>,
 }
@@ -112,20 +116,102 @@ struct Scroll {
 /// 動く英文の行の数（GDI_TEXT の空でない行）
 pub const SCROLL_LINES: usize = 4;
 
+/// `appear` で現れる文（回ごと・行ごとに違う文。24 回で 1 巡）
+const APPEAR_TEXTS: [&str; 24] = [
+    "Open the northern gate",
+    "Collect three blue crystals",
+    "The merchant has new wares",
+    "Return to the village elder",
+    "Your inventory is almost full",
+    "A storm is coming from the east",
+    "Defeat the guardian to proceed",
+    "New skill unlocked: Quick Step",
+    "Talk to the blacksmith",
+    "The bridge has collapsed",
+    "Find the hidden key",
+    "Rest at the campfire to recover",
+    "The door is locked from inside",
+    "Bring the letter to the captain",
+    "A new quest is available",
+    "Your weapon needs repairs",
+    "The tavern opens at night",
+    "Follow the river to the mill",
+    "Someone left a note for you",
+    "The guards are changing shifts",
+    "Gold earned this week",
+    "Press any key to continue",
+    "The ship leaves at dawn",
+    "Check the board for new jobs",
+];
+
+/// `type` で 1 秒に打つ字の数
+const TYPE_CPS: f64 = 50.0;
+/// `fade` で字が地から濃くなるまでの秒
+const FADE_S: f64 = 0.25;
+
+/// 行が現れる場面（`appear`・`type`・`fade`）か
+fn is_scene(profile: &str) -> bool {
+    matches!(profile, "appear" | "type" | "fade")
+}
+
 impl Scroll {
+    /// 始めてから `t` 秒に出きっている行（ビット）と、何回り目か、行ごとの出かた（0 = まだ無い、1 = 出きった）。
+    /// 1 回り 3 秒で、2.8 秒で全部消える:
+    /// - `appear`: 0.5 秒から 0.6 秒おきに 1 行ずつ、一度に現れる
+    /// - `type`: 0.2 秒から 0.5 秒おきに 1 行ずつ、1 秒に `TYPE_CPS` 字ずつ打たれる（ゲームの会話の字送り）
+    /// - `fade`: 0.5 秒から 0.6 秒おきに 1 行ずつ、`FADE_S` 秒で地から濃くなる（メニュー・通知のふわっと出る動き）
+    ///
+    /// ほかの動きは、いつも全部の行が出きっている
+    fn shown(&self, t: f64) -> (u8, u32, [f32; SCROLL_LINES]) {
+        if self.profile == "exit2" {
+            // 上の 2 行だけ（訳が 2 つのとき）
+            return (0b11, 0, [1.0, 1.0, 0.0, 0.0]);
+        }
+        if !is_scene(&self.profile) {
+            return ((1 << SCROLL_LINES) - 1, 0, [1.0; SCROLL_LINES]);
+        }
+        if t < 0.0 {
+            return (0, 0, [0.0; SCROLL_LINES]);
+        }
+        let (cycle, p) = ((t / SCROLL_PERIOD_S) as u32, t.rem_euclid(SCROLL_PERIOD_S));
+        let mut prog = [0.0f32; SCROLL_LINES];
+        for (j, v) in prog.iter_mut().enumerate() {
+            if p >= 2.8 {
+                break;
+            }
+            let len = APPEAR_TEXTS[(cycle as usize * SCROLL_LINES + j) % APPEAR_TEXTS.len()].chars().count();
+            *v = match self.profile.as_str() {
+                "type" => {
+                    let typed = ((p - 0.2 - 0.5 * j as f64) * TYPE_CPS).floor().max(0.0) as usize;
+                    typed.min(len) as f32 / len as f32
+                }
+                "fade" => ((p - 0.5 - 0.6 * j as f64) / FADE_S).clamp(0.0, 1.0) as f32,
+                _ => f32::from(u8::from(p >= 0.5 + 0.6 * j as f64)),
+            };
+        }
+        let mask = (0..SCROLL_LINES).filter(|&j| prog[j] >= 1.0).fold(0u8, |m, j| m | (1 << j));
+        (mask, cycle, prog)
+    }
+
     /// 始めてから `t` 秒の、行ごとのずれ（横, 縦 px）。`wobble` は行ごとに別の向き・速さで揺れる（ゲームのメニューの
     /// 各項目が別々に揺れる場面の代わり。速さ 160 なら振れ幅 24 px、いちばん速い所で 120〜160 px/s）。ほかの動きは
     /// 全部の行が同じだけ縦に動く
-    fn offsets(&self, t: f64) -> [(i32, i32); SCROLL_LINES] {
-        if t < 0.0 {
-            return [(0, 0); SCROLL_LINES];
+    fn offsets(&self, t: f64) -> [(f64, f64); SCROLL_LINES] {
+        if t < 0.0 || is_scene(&self.profile) {
+            return [(0.0, 0.0); SCROLL_LINES];
+        }
+        if self.profile.starts_with("exit") {
+            // 上へ `EXIT_MAX` まで動いて戻る: いちばん上の行は窓の中身の上端から出て隠れ、ほかの行は見えたまま
+            let p = t.rem_euclid(SCROLL_PERIOD_S);
+            let y = if p < 1.5 { (self.speed * p).min(EXIT_MAX) } else { (EXIT_MAX - self.speed * (p - 1.5)).max(0.0) };
+            return [(0.0, -y); SCROLL_LINES];
         }
         if self.profile == "wobble" {
             let a = self.speed * 0.15;
             // (横の振れ幅, 縦の振れ幅, 周波数 Hz, 位相)。始めは 0 から動き出すよう、位相の分を引く
             let w = |ax: f64, ay: f64, f: f64, p: f64| {
                 let s = (std::f64::consts::TAU * f * t + p).sin() - p.sin();
-                ((ax * s).round() as i32, (ay * s).round() as i32)
+                (ax * s, ay * s)
             };
             return [
                 w(a, 0.0, 0.8, 0.0),
@@ -135,10 +221,10 @@ impl Scroll {
             ];
         }
         let y = match &self.path {
-            Some(p) => p.get((t * 1000.0) as usize).or(p.last()).map_or(0, |y| y.round() as i32),
-            None => scroll_y(t, self.speed),
+            Some(p) => p.get((t * 1000.0) as usize).or(p.last()).map_or(0.0, |y| *y as f64),
+            None => scroll_y(t, self.speed) as f64,
         };
-        [(0, y); SCROLL_LINES]
+        [(0.0, y); SCROLL_LINES]
     }
 }
 
@@ -184,6 +270,26 @@ fn scroll_path(profile: &str, speed: f64, seed: u64, secs: f64) -> Option<Vec<f3
                 out.push(y as f32);
             }
         }
+        "steps" => {
+            // ゲームのチャットの履歴のように、ホイール 1 段ごとに一度に跳ぶ（1 段 42.3 px、1〜3 段）。0.3〜0.9 秒おき。
+            // `--subpixel` と使うと、跳んだ先が 1/4 px 単位の端数の位置になる
+            let (mut y, mut next, mut dir) = (0.0f64, 0.3f64, 1.0f64);
+            for ms in 0..n {
+                let t = ms as f64 / 1000.0;
+                if t >= next {
+                    if rand() < 0.25 {
+                        dir = -dir;
+                    }
+                    y += dir * 42.3 * (1.0 + (rand() * 3.0).floor());
+                    if !(0.0..=SCROLL_MAX).contains(&y) {
+                        y = y.clamp(0.0, SCROLL_MAX);
+                        dir = -dir;
+                    }
+                    next = t + 0.3 + 0.6 * rand();
+                }
+                out.push(y as f32);
+            }
+        }
         "jerky" => {
             let (mut y, mut v, mut next) = (0.0f64, 0.0f64, 0.0f64);
             for ms in 0..n {
@@ -209,8 +315,14 @@ fn scroll_path(profile: &str, speed: f64, seed: u64, secs: f64) -> Option<Vec<f3
 
 /// 人間らしい動きの下へのずれの上限（px。下のボタンにかからない）
 const SCROLL_MAX: f64 = 160.0;
+/// `exit` で上へずらす量（px）: いちばん上の行（窓の中身の上端から 24 px）だけが上端から出きる
+const EXIT_MAX: f64 = 60.0;
 static SCROLL: Mutex<Option<Scroll>> = Mutex::new(None);
+/// 行ごとのずれ（1/4 px 単位）
 static SCROLL_OFFS: Mutex<[(i32, i32); SCROLL_LINES]> = Mutex::new([(0, 0); SCROLL_LINES]);
+/// 見えている行（ビット）と、何回り目か（`appear`）
+static SCROLL_SHOWN: Mutex<(u8, u32, [f32; SCROLL_LINES])> =
+    Mutex::new(((1 << SCROLL_LINES) - 1, 0, [1.0; SCROLL_LINES]));
 /// スクロールの 1 回り（秒）
 pub const SCROLL_PERIOD_S: f64 = 3.0;
 
@@ -219,17 +331,62 @@ pub fn scroll_y(t: f64, speed: f64) -> i32 {
     if t < 0.0 {
         return 0;
     }
+    // 1 回り 3 秒: 1.5 秒のうちに下へ `SCROLL_MAX` まで動いて止まり、次の 1.5 秒で戻って止まる。振れ幅は速さに
+    // よらない（速さ × 1 秒にすると、速いときに英文が窓の下のボタンの所まで行き、絵が壊れて追えなくなった）
     let p = t.rem_euclid(SCROLL_PERIOD_S);
-    let y = if p < 1.0 {
-        speed * p
-    } else if p < 1.5 {
-        speed
-    } else if p < 2.5 {
-        speed * (2.5 - p)
-    } else {
-        0.0
-    };
+    let y = if p < 1.5 { (speed * p).min(SCROLL_MAX) } else { (SCROLL_MAX - speed * (p - 1.5)).max(0.0) };
     y.round() as i32
+}
+
+/// 1 行を 4 倍の大きさで描いて、なめらかに縮めて `at` に写す（字を 1/4 px 単位の位置に置く。`phase` は 1/4 px 単位の
+/// 端数）。ゲームの字は端数の位置に描かれ、動くたびに縁の濃さが変わる（7 Days のチャットの履歴）。
+unsafe fn draw_quarter(
+    back: windows::Win32::Graphics::Gdi::HDC,
+    text: &mut [u16],
+    at: (i32, i32),
+    phase: (i32, i32),
+    pitch: i32,
+    h: HWND,
+    color: COLORREF,
+) {
+    use windows::Win32::Graphics::Gdi::{SetStretchBltMode, SetTextColor, StretchBlt, ANTIALIASED_QUALITY, HALFTONE};
+    let font = CreateFontW(
+        -(14.0 * 4.0 * geom::scale(h)).round() as i32,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY,
+        0,
+        w!("Segoe UI"),
+    );
+    let big = CreateCompatibleDC(Some(back));
+    let old_font = SelectObject(big, font.into());
+    let mut m = RECT::default();
+    DrawTextW(big, text, &mut m, DT_LEFT | DT_SINGLELINE | DT_CALCRECT);
+    let (w4, h4) = ((m.right / 4 + 2) * 4, (pitch + 1) * 4);
+    let bmp = CreateCompatibleBitmap(back, w4, h4);
+    let old_bmp = SelectObject(big, bmp.into());
+    let bg = CreateSolidBrush(COLORREF(TARGET_BG));
+    FillRect(big, &RECT { left: 0, top: 0, right: w4, bottom: h4 }, bg);
+    let _ = DeleteObject(bg.into());
+    SetBkMode(big, TRANSPARENT);
+    SetTextColor(big, color);
+    let mut r = RECT { left: phase.0, top: phase.1, right: w4, bottom: h4 };
+    DrawTextW(big, text, &mut r, DT_LEFT | DT_SINGLELINE);
+    SetStretchBltMode(back, HALFTONE);
+    let _ = StretchBlt(back, at.0, at.1, w4 / 4, h4 / 4, Some(big), 0, 0, w4, h4, SRCCOPY);
+    SelectObject(big, old_bmp);
+    let _ = DeleteObject(bmp.into());
+    SelectObject(big, old_font);
+    let _ = DeleteObject(font.into());
+    let _ = DeleteDC(big);
 }
 
 /// GDI で描く英文のずれ（px）。試験から EV_SHIFT で、ずらす・戻すを切り替える（窓の中身だけが動く）
@@ -262,7 +419,9 @@ pub fn target() -> i32 {
             let start_100ns = crate::lag::now_100ns() + after.as_nanos() as i64 / 100;
             let _ = writeln!(f, "start {start_100ns} {speed}");
             if let Ok(mut s) = SCROLL.lock() {
-                *s = Some(Scroll { speed, start: Instant::now() + after, log: f, profile, path });
+                let busy = args.iter().any(|a| a == "--busy");
+                let subpixel = args.iter().any(|a| a == "--subpixel");
+                *s = Some(Scroll { speed, start: Instant::now() + after, log: f, profile, busy, subpixel, path });
             }
             unsafe {
                 windows::Win32::Media::timeBeginPeriod(1);
@@ -495,6 +654,24 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             };
             let scrolling = SCROLL.lock().is_ok_and(|s| s.is_some());
             let offs = SCROLL_OFFS.lock().map(|o| *o).unwrap_or_default();
+            let (mask, cycle, prog) = SCROLL_SHOWN.lock().map(|s| *s).unwrap_or_default();
+            let (profile, busy, since_start, subpixel) = SCROLL
+                .lock()
+                .ok()
+                .and_then(|s| {
+                    s.as_ref().map(|s| (s.profile.clone(), s.busy, s.start.elapsed().as_millis() as u64, s.subpixel))
+                })
+                .unwrap_or_default();
+            if busy {
+                // 字から離れた隅で、60 ms ごとに白黒が入れ替わる四角（窓全体が落ち着かない）
+                let br = CreateSolidBrush(COLORREF(if (since_start / BAND_EVERY_MS) % 2 == 0 {
+                    0x00202020
+                } else {
+                    0x00f8f8f8
+                }));
+                FillRect(back, &busy_rect(h), br);
+                let _ = DeleteObject(br.into());
+            }
             r.left += 24 + dx;
             r.top += 24 + dy;
             if scrolling {
@@ -508,12 +685,42 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                     if line.is_empty() {
                         continue;
                     }
-                    let (ox, oy) = offs[slot.min(SCROLL_LINES - 1)];
+                    let j = slot.min(SCROLL_LINES - 1);
+                    let (qx, qy) = offs[j];
+                    let (ox, oy) = (qx.div_euclid(4), qy.div_euclid(4));
                     slot += 1;
+                    if prog[j] <= 0.0 {
+                        continue;
+                    }
+                    let line = if is_scene(&profile) {
+                        APPEAR_TEXTS[(cycle as usize * SCROLL_LINES + j) % APPEAR_TEXTS.len()]
+                    } else {
+                        line
+                    };
+                    // 打たれている途中は頭の字だけ、ふわっと出る途中は地との間の色で
+                    let n = line.chars().count();
+                    let line: String = if profile == "type" {
+                        line.chars().take((n as f32 * prog[j]).round() as usize).collect()
+                    } else {
+                        line.to_string()
+                    };
+                    let a = if profile == "fade" { prog[j] } else { 1.0 };
+                    let mix = |shift: u32| (((TARGET_BG >> shift) & 0xff) as f32 * (1.0 - a)).round() as u32;
+                    windows::Win32::Graphics::Gdi::SetTextColor(
+                        back,
+                        COLORREF(mix(0) | (mix(8) << 8) | (mix(16) << 16)),
+                    );
                     let mut one: Vec<u16> = line.encode_utf16().collect();
                     let top = r.top + k as i32 * pitch + oy;
-                    let mut lr = RECT { left: r.left + ox, top, right: r.right + ox, bottom: top + pitch };
-                    DrawTextW(back, &mut one, &mut lr, DT_LEFT | DT_SINGLELINE);
+                    if subpixel {
+                        let color = COLORREF(mix(0) | (mix(8) << 8) | (mix(16) << 16));
+                        let phase = (qx.rem_euclid(4), qy.rem_euclid(4));
+                        draw_quarter(back, &mut one, (r.left + ox, top), phase, pitch, h, color);
+                    } else {
+                        let mut lr = RECT { left: r.left + ox, top, right: r.right + ox, bottom: top + pitch };
+                        DrawTextW(back, &mut one, &mut lr, DT_LEFT | DT_SINGLELINE);
+                    }
+                    windows::Win32::Graphics::Gdi::SetTextColor(back, COLORREF(0));
                 }
             } else {
                 DrawTextW(back, &mut text, &mut r, DT_LEFT | DT_WORDBREAK);
@@ -528,8 +735,9 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             if let Ok(mut s) = SCROLL.lock() {
                 if let Some(s) = s.as_mut() {
                     use std::io::Write;
-                    let xy: Vec<String> = offs.iter().map(|(x, y)| format!("{x} {y}")).collect();
-                    let _ = writeln!(s.log, "{} {}", crate::lag::now_100ns(), xy.join(" "));
+                    let xy: Vec<String> =
+                        offs.iter().map(|(x, y)| format!("{} {}", *x as f32 / 4.0, *y as f32 / 4.0)).collect();
+                    let _ = writeln!(s.log, "{} {} {mask} {cycle}", crate::lag::now_100ns(), xy.join(" "));
                 }
             }
             LRESULT(0)
@@ -538,11 +746,19 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             let scrolled = SCROLL.lock().ok().and_then(|s| {
                 s.as_ref().map(|s| {
                     let t = Instant::now().checked_duration_since(s.start).map_or(-1.0, |d| d.as_secs_f64());
-                    s.offsets(t)
+                    // 1/4 px 単位にする（端数の位置に置かないときは px にそろえる）
+                    let q = |v: f64| if s.subpixel { (v * 4.0).round() as i32 } else { v.round() as i32 * 4 };
+                    let offs = s.offsets(t).map(|(x, y)| (q(x), q(y)));
+                    (offs, s.shown(t), s.busy)
                 })
             });
-            if let Some(offs) = scrolled {
-                let changed = SCROLL_OFFS.lock().is_ok_and(|mut o| std::mem::replace(&mut *o, offs) != offs);
+            if let Some((offs, shown, busy)) = scrolled {
+                if busy {
+                    let b = busy_rect(h);
+                    let _ = InvalidateRect(Some(h), Some(&b), false);
+                }
+                let changed = SCROLL_OFFS.lock().is_ok_and(|mut o| std::mem::replace(&mut *o, offs) != offs)
+                    | SCROLL_SHOWN.lock().is_ok_and(|mut s| std::mem::replace(&mut *s, shown) != shown);
                 if changed {
                     // 英文の所だけを、地を消さずに描き直す（窓全体を消して描くと、取り込みに描きかけの絵が写り、
                     // 動かないボタンの訳まで隠れた）
@@ -903,6 +1119,27 @@ fn overlay_coverage(ovs: &Overlays, t: HWND, ov: HWND, r: Rect) -> f32 {
     drawn as f32 / n as f32
 }
 
+/// `r` の中のオーバーレイの不透明度の平均（0〜1。撮れなければ −1）。
+fn overlay_alpha(ovs: &Overlays, t: HWND, ov: HWND, r: Rect) -> f32 {
+    ovs.set_excluded_from_capture(t, false);
+    pump(220);
+    let ovh = ov.0 as isize;
+    let px = std::thread::spawn(move || {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
+        };
+        let mut cap = crate::wgc::WindowCapture::new(HWND(ovh as *mut _)).ok()?;
+        cap.latest()?.crop(r)
+    })
+    .join()
+    .ok()
+    .flatten();
+    ovs.set_excluded_from_capture(t, !crate::panel::options().capture);
+    let Some(px) = px else { return -1.0 };
+    let n = (px.len() / 4).max(1);
+    px.as_chunks::<4>().0.iter().map(|p| p[3] as f32 / 255.0).sum::<f32>() / n as f32
+}
+
 /// 動きの段が、そのずれ（`want` = "dx=.. dy=.. "）で訳をずらしたと記録したか（訳ごと・入れ物ごとのどちらでも）。
 fn slid_by(want: &str) -> bool {
     crate::trace::recent(400)
@@ -1212,6 +1449,29 @@ pub fn run() -> i32 {
             "マウスで原文が見える",
             (0.0..0.01).contains(&on) && off > 0.05,
             format!("乗せると訳の絵 {:.1}%、外すと {:.0}%", on * 100.0, off * 100.0),
+        );
+
+        // 「常に重ねる」で設定 `peek` なら、乗せてすぐは訳のまま、待つと地が薄くなって原文がうっすら見え、外すと戻る
+        let before_peek = crate::panel::options();
+        crate::panel::set_options(crate::panel::Options {
+            mode: crate::panel::Mode::Always,
+            peek: true,
+            peek_after_ms: 900,
+            ..before_peek.clone()
+        });
+        ovs.set_fake_cursor(t, Some((label.x + label.w / 2, label.y + label.h / 2)));
+        pump(60);
+        let early = overlay_alpha(&ovs, t, ov, label);
+        pump(1100);
+        let peeking = overlay_alpha(&ovs, t, ov, label);
+        ovs.set_fake_cursor(t, Some((-30000, -30000)));
+        pump(450);
+        let back = overlay_alpha(&ovs, t, ov, label);
+        crate::panel::set_options(before_peek);
+        rep.check(
+            "乗せて待つと原文がうっすら",
+            early > 0.05 && peeking < early * 0.75 && peeking > early * 0.2 && back > early * 0.9,
+            format!("乗せてすぐ {:.2}、待つと {:.2}、外すと {:.2}（訳の不透明度の平均）", early, peeking, back),
         );
 
         // 枠に入らない訳は、マウスを乗せると吹き出しで見える
@@ -1620,11 +1880,8 @@ pub fn run() -> i32 {
 pub fn motion_bench(args: &[String]) -> i32 {
     use crate::overlay::MotionEvent;
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let motion = match arg("--motion").as_deref() {
-        Some("jump") => crate::panel::Motion::Jump,
-        Some("predict") => crate::panel::Motion::Predict,
-        _ => crate::panel::Motion::Smooth,
-    };
+    let motion =
+        arg("--motion").as_deref().and_then(crate::panel::Motion::from_name).unwrap_or(crate::panel::Motion::Smooth);
     let all_out = args.iter().any(|a| a == "--all-out");
     let speed: f64 = arg("--speed").and_then(|v| v.parse().ok()).unwrap_or(160.0);
     let cycles: f64 = arg("--cycles").and_then(|v| v.parse().ok()).unwrap_or(4.0);
@@ -1632,7 +1889,17 @@ pub fn motion_bench(args: &[String]) -> i32 {
     let seed = arg("--seed").unwrap_or_else(|| "1".into());
     let wait_ms = 6000u64;
     let log = std::env::temp_dir().join(format!("kasane_motion_{}.txt", std::process::id()));
-    crate::panel::set_options(crate::panel::Options { motion, all_out, ..crate::panel::options() });
+    // `--capture`: 訳を画面の取り込みに写す（試しの間の画面を録って、訳の見た目を確かめる）
+    let capture = args.iter().any(|a| a == "--capture") || crate::panel::options().capture;
+    // `--fine`: 小さな動きも追う（設定 `fine_motion`）
+    let fine_motion = args.iter().any(|a| a == "--fine") || crate::panel::options().fine_motion;
+    crate::panel::set_options(crate::panel::Options {
+        motion,
+        all_out,
+        capture,
+        fine_motion,
+        ..crate::panel::options()
+    });
     crate::lag::apply_all_out(all_out);
     if let Ok(mut g) = crate::overlay::MOTION_LOG.lock() {
         *g = Some(Vec::new());
@@ -1640,6 +1907,7 @@ pub fn motion_bench(args: &[String]) -> i32 {
     let child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
         .args(["selftest-target", "--scroll", &speed.to_string(), "--start-after", &wait_ms.to_string()])
         .args(["--profile", &profile, "--seed", &seed])
+        .args(args.iter().filter(|a| *a == "--busy" || *a == "--subpixel"))
         .arg("--log")
         .arg(&log)
         .spawn();
@@ -1692,7 +1960,8 @@ pub fn motion_bench(args: &[String]) -> i32 {
     };
     // 窓が描いた記録: 時刻と、行ごとの (横, 縦) のずれ
     type Offs = [(f32, f32); SCROLL_LINES];
-    let samples: Vec<(i64, Offs)> = lines
+    // 1 行: 時刻・行ごとの (横, 縦)・見えている行（ビット）・何回り目か
+    let rows: Vec<(i64, Offs, u8)> = lines
         .filter_map(|l| {
             let v: Vec<f64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
             if v.len() < 1 + 2 * SCROLL_LINES {
@@ -1702,9 +1971,13 @@ pub fn motion_bench(args: &[String]) -> i32 {
             for (j, slot) in o.iter_mut().enumerate() {
                 *slot = (v[1 + 2 * j] as f32, v[2 + 2 * j] as f32);
             }
-            Some((v[0] as i64, o))
+            Some((v[0] as i64, o, v.get(1 + 2 * SCROLL_LINES).map_or(0xff, |m| *m as u8)))
         })
         .collect();
+    let samples: Vec<(i64, Offs)> = rows.iter().map(|r| (r.0, r.1)).collect();
+    if is_scene(&profile) {
+        return appear_report(&profile, &rows, &events, start, text_bottom, all_out);
+    }
     let offset = |j: usize, t: i64| samples.iter().take_while(|s| s.0 <= t).last().map_or((0.0, 0.0), |s| s.1[j]);
     let key_of = |e: &MotionEvent| match *e {
         MotionEvent::Show { key, .. }
@@ -1742,19 +2015,15 @@ pub fn motion_bench(args: &[String]) -> i32 {
         eprintln!("動き始める前に訳が出ませんでした（{} 件の記録）", events.len());
         return 1;
     }
-    type G = (i64, (f32, f32), (f32, f32), (f32, f32), f64, f64);
+    type G = (i64, crate::overlay::Curve, crate::overlay::Curve);
     // 時刻 `at` に見えていた訳の位置（隠している・片付けたなら None）= 入れ物の位置 + 入れ物の中の位置
     let pos = |key: u64, container: u32, rel: (f32, f32), origin: (f32, f32), at: i64| -> Option<(f32, f32)> {
         let (mut glide, mut cglide, mut hidden): (Option<G>, Option<G>, bool) = (None, None, false);
         for e in events.iter().filter(|e| time_of(e) <= at) {
             match *e {
-                MotionEvent::Container { t, id, from, ahead, to, dur, hold } if id == container => {
-                    cglide = Some((t, from, ahead, to, dur, hold))
-                }
+                MotionEvent::Container { t, id, x, y } if id == container => cglide = Some((t, x, y)),
                 _ if key_of(e) != Some(key) => {}
-                MotionEvent::Glide { t, from, ahead, to, dur, hold, .. } => {
-                    glide = Some((t, from, ahead, to, dur, hold))
-                }
+                MotionEvent::Glide { t, x, y, .. } => glide = Some((t, x, y)),
                 MotionEvent::Pause { paused, .. } => hidden = paused,
                 MotionEvent::Remove { .. } => return None,
                 _ => {}
@@ -1763,18 +2032,17 @@ pub fn motion_bench(args: &[String]) -> i32 {
         if hidden {
             return None;
         }
-        let at_glide = |(t0, from, ahead, to, dur, hold): G| {
+        let at_glide = |(t0, x, y): G| {
             let s = (at - t0) as f64 / 1e7;
-            (
-                crate::overlay::glide_pos(from.0, ahead.0, to.0, dur, hold, s),
-                crate::overlay::glide_pos(from.1, ahead.1, to.1, dur, hold, s),
-            )
+            (x.at(s), y.at(s))
         };
         let (bx, by) = glide.map_or(rel, at_glide);
         let (cx, cy) = cglide.map_or(origin, at_glide);
         Some((cx + bx, cy + by))
     };
     let (mut moving, mut stopped, mut overshoot, mut seen, mut all) = (Vec::new(), Vec::new(), 0f32, 0usize, 0usize);
+    // 訳ごとの、見えていた回数と見た回数（上から順）
+    let mut per = vec![(0usize, 0usize); originals.len()];
     // 止まっている間の、動いていた向きに対する差（負 = 字より手前に残っている）
     let mut behind: Vec<f32> = Vec::new();
     // (時刻, 行, 訳の位置, 訳の基準 = 出した位置 − 出したときの行のずれ)
@@ -1789,8 +2057,10 @@ pub fn motion_bench(args: &[String]) -> i32 {
             let shown = (rel.0 + origin.0, rel.1 + origin.1);
             let base = sub(shown, offset(j, show_t));
             all += 1;
+            per[rank].1 += 1;
             let Some(p) = pos(key, container, rel, origin, at) else { continue };
             seen += 1;
+            per[rank].0 += 1;
             let o = offset(j, at);
             let err = sub(p, (base.0 + o.0, base.1 + o.1));
             // 動いている: 50 ms 前から字の位置が変わった。止まっている間は、その前に動いていた向きに字より先にいる量
@@ -1845,18 +2115,77 @@ pub fn motion_bench(args: &[String]) -> i32 {
     let hides = events.iter().filter(|e| matches!(e, MotionEvent::Pause { paused: true, .. })).count();
     println!(
         "motion={} all_out={} {profile} speed={speed:.0}px/s: 見えていた {:.0}% | 動いている間の差 {} px | 止まった後の差 {} px | \
-         行き過ぎ {overshoot:.0} px・止まった後の向きつきの差の平均 {:+.1} px | 遅れ {lag_ms} ms | 動かした {glides} 回・隠した {hides} 回・出し直し {reshows} 回（訳 {} 個）",
-        match motion {
-            crate::panel::Motion::Smooth => "smooth",
-            crate::panel::Motion::Predict => "predict",
-            crate::panel::Motion::Jump => "jump",
-        },
+         行き過ぎ {overshoot:.0} px・止まった後の向きつきの差の平均 {:+.1} px | 遅れ {lag_ms} ms | 動かした {glides} 回・隠した {hides} 回・出し直し {reshows} 回（訳 {} 個、上から見えていた {}%）",
+        motion.name(),
         u8::from(all_out),
         seen as f32 / all.max(1) as f32 * 100.0,
         q(&mut moving),
         q(&mut stopped),
         behind.iter().sum::<f32>() / behind.len().max(1) as f32,
-        originals.len()
+        originals.len(),
+        per.iter().map(|(s, a)| format!("{:.0}", *s as f32 / (*a).max(1) as f32 * 100.0)).collect::<Vec<_>>().join("/")
+    );
+    0
+}
+
+/// 行が現れる場面（`appear`・`type`・`fade`）の結果: 行が出きってから、訳が描かれるまで。英文の所に訳を描くたびに、
+/// それまでに出きってまだ訳の無い行（同じ回り）を、その訳で描けたとする（続く行は段落にまとまり、1 回の描き直しで
+/// 2 行ぶん描くことがある）。消えるまでに描かれなければ「描けなかった」。どの行も描けなかった訳（出きる前の途中の文を
+/// 訳した・同じ所を描き直した）は「余分」に数える。
+fn appear_report(
+    profile: &str,
+    rows: &[(i64, [(f32, f32); SCROLL_LINES], u8)],
+    events: &[crate::overlay::MotionEvent],
+    start: i64,
+    text_bottom: f32,
+    all_out: bool,
+) -> i32 {
+    use crate::overlay::MotionEvent;
+    // 行が出きった時刻と、その回りの行が消えた時刻
+    let mut appeared: Vec<(i64, i64)> = Vec::new();
+    let (mut prev, mut open) = (0u8, 0usize);
+    for &(t, _, mask) in rows.iter().filter(|r| r.0 >= start) {
+        if mask == 0 && prev != 0 {
+            for a in &mut appeared[open..] {
+                a.1 = t;
+            }
+            open = appeared.len();
+        }
+        appeared.extend((0..SCROLL_LINES).filter(|&j| mask & !prev & (1 << j) != 0).map(|_| (t, i64::MAX)));
+        prev = mask;
+    }
+    let mut shows: Vec<i64> = events
+        .iter()
+        .filter_map(|e| match *e {
+            MotionEvent::Show { t, rel, origin, .. } if t >= start && rel.1 + origin.1 < text_bottom => Some(t),
+            _ => None,
+        })
+        .collect();
+    shows.sort_unstable();
+    let mut used = vec![false; shows.len()];
+    let mut lat = Vec::new();
+    let mut covered = vec![false; appeared.len()];
+    for (i, &ts) in shows.iter().enumerate() {
+        for (k, &(ta, tv)) in appeared.iter().enumerate() {
+            if !covered[k] && ta <= ts && ts < tv {
+                covered[k] = true;
+                used[i] = true;
+                lat.push((ts - ta) as f32 / 10_000.0);
+            }
+        }
+    }
+    let missed = covered.iter().filter(|c| !**c).count();
+    lat.sort_by(f32::total_cmp);
+    let at = |p: f32| lat.get(((lat.len().max(1) - 1) as f32 * p).round() as usize).copied().unwrap_or(0.0);
+    println!(
+        "{profile} all_out={}: 出きった行 {}・描いた {}・描けなかった {missed}・余分 {} | 出きってから描くまで {:.0}/{:.0}/{:.0} ms（中央値/9 割/最大）",
+        u8::from(all_out),
+        appeared.len(),
+        lat.len(),
+        used.iter().filter(|u| !**u).count(),
+        at(0.5),
+        at(0.9),
+        lat.last().copied().unwrap_or(0.0)
     );
     0
 }

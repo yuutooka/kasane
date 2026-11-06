@@ -13,14 +13,30 @@ public sealed partial class HomePage : UserControl
     {
         InitializeComponent();
         Bind.Choice(Mode, "mode", Engines.Modes.Select(m => m.Id).ToArray(), "replace");
-        foreach (var (_, label) in Look.Choices) LookChoice.Items.Add(label);
-        LookChoice.SelectedIndex = Array.FindIndex(Look.Choices, c => c.Kind == Look.Chosen);
-        LookChoice.SelectionChanged += (_, _) =>
+        // このウィンドウのスタイルとモード（選んだものは panel-winui.json に残る）
+        foreach (var (_, label) in Look.Styles) StyleChoice.Items.Add(label);
+        foreach (var (_, label) in Look.Modes) ModeChoice.Items.Add(label);
+        void ShowLook()
         {
-            if (LookChoice.SelectedIndex >= 0) Look.Set(Look.Choices[LookChoice.SelectedIndex].Kind);
+            StyleChoice.SelectedIndex = Array.FindIndex(Look.Styles, c => c.Style == Look.Style);
+            ModeChoice.SelectedIndex = Array.FindIndex(Look.Modes, c => c.Mode == Look.Mode);
+        }
+        ShowLook();
+        Look.Applied += ShowLook;
+        StyleChoice.SelectionChanged += (_, _) =>
+        {
+            var i = StyleChoice.SelectedIndex;
+            if (i >= 0 && Look.Styles[i].Style != Look.Style) Look.Set(Look.Styles[i].Style);
+        };
+        ModeChoice.SelectionChanged += (_, _) =>
+        {
+            var i = ModeChoice.SelectedIndex;
+            if (i >= 0 && Look.Modes[i].Mode != Look.Mode) Look.Set(Look.Modes[i].Mode);
         };
         Live.Changed += Show;
     }
+
+    string? _windowsKey;
 
     void Show()
     {
@@ -37,10 +53,18 @@ public sealed partial class HomePage : UserControl
                 : $"翻訳エンジン：{Engines.Label(engine)}")
             : "kasane は動いていません。");
         StartStop.Content = running ? "停止" : "起動";
+        // 止まっているときの主な操作は起動なので、差し色のボタンにする
+        StartStop.Style = (Style)Application.Current.Resources[running ? "DefaultButtonStyle" : "AccentButtonStyle"];
 
         var windows = (status?["windows"] as System.Text.Json.Nodes.JsonArray)?
             .Select(w => w?.GetValue<string>() ?? "").Where(w => w.Length > 0).ToList() ?? [];
-        WindowList.ItemsSource = windows;
+        // 一覧は変わったときだけ入れ替える（毎回入れ替えると、設定を変えるたびに一覧を作り直す）
+        var windowsKey = string.Join("\n", windows);
+        if (windowsKey != _windowsKey)
+        {
+            _windowsKey = windowsKey;
+            WindowList.ItemsSource = windows;
+        }
         WindowEmpty.Visibility = windows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         WindowEmpty.Text = running
             ? "翻訳したいウィンドウにカーソルを置いて、Ctrl+Alt+T を押してください。"
@@ -60,18 +84,18 @@ public sealed partial class HomePage : UserControl
     {
         if (Live.Running)
         {
-            KasaneFiles.Send("quit");
+            Live.Send("quit");
             return;
         }
         _launchNote = Launcher.Start() ?? "起動しています…";
         Show();
     }
 
-    void OnRefresh(object sender, RoutedEventArgs e) => KasaneFiles.Send("refresh");
+    void OnRefresh(object sender, RoutedEventArgs e) => Live.Send("refresh");
 
     void OnClearMemory(object sender, RoutedEventArgs e)
     {
-        KasaneFiles.Send("clear_tm");
+        Live.Send("clear_tm");
         ClearFlyout.Hide();
     }
 

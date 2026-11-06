@@ -13,12 +13,7 @@ namespace Kasane.Panel.Services;
 public static class Launcher
 {
     /// <summary>起動する本体の場所。</summary>
-    public static string ExePath()
-    {
-        var exe = Live.Str(Live.LastStatus, "exe", "");
-        if (!string.IsNullOrEmpty(exe) && File.Exists(exe)) return exe;
-        return KasaneFiles.PathOf("kasane.exe");
-    }
+    public static string ExePath() => Live.Exe;
 
     /// <summary>本体を起動する。失敗したら理由を返す。</summary>
     public static string? Start(string args = "", string log = "kasane.log")

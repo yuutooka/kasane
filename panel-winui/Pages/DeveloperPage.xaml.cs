@@ -31,6 +31,16 @@ public sealed partial class DeveloperPage : UserControl
             if (Judge.IsOn != on) Judge.IsOn = on;
         };
         Bind.Toggle(Tilted, "tilted_text", TiltedDefault);
+        SampleHover.SelectedIndex = Prefs.SampleHover == "zebra" ? 1 : 0;
+        SampleHover.SelectionChanged += (_, _) =>
+        {
+            if (SampleHover.SelectedIndex >= 0) Prefs.SampleHover = SampleHover.SelectedIndex == 1 ? "zebra" : "highlight";
+        };
+        SampleColor.SelectedIndex = Prefs.SampleColor == "blue" ? 1 : 0;
+        SampleColor.SelectionChanged += (_, _) =>
+        {
+            if (SampleColor.SelectedIndex >= 0) Prefs.SampleColor = SampleColor.SelectedIndex == 1 ? "blue" : "light";
+        };
         Live.Changed += ShowInfo;
         Live.Changed += ShowItems;
 
@@ -61,9 +71,39 @@ public sealed partial class DeveloperPage : UserControl
         var state = Live.Str(s, "state", "");
         var loading = Live.Str(s, "loading", "");
         var message = Live.Str(s, "message", "");
-        State.Text = s is null ? "stopped"
-            : string.Join("  ", new[] { state, loading.Length > 0 ? $"loading {loading}" : "", message }.Where(x => x.Length > 0));
-        Exe.Text = Launcher.ExePath();
+        var stateLabel = state switch
+        {
+            "ready" => "準備完了",
+            "loading" => "読み込み中",
+            "error" => "エラー",
+            _ => state,
+        };
+        State.Text = s is null ? "停止中"
+            : string.Join("　", new[]
+            {
+                stateLabel,
+                loading.Length > 0 ? $"{Engines.Label(loading)} を読み込み中" : "",
+                message,
+            }.Where(x => x.Length > 0));
+        ToolTipService.SetToolTip(State, State.Text);
+        var exe = Launcher.ExePath();
+        Exe.Text = ShortPath(exe, 48);
+        ToolTipService.SetToolTip(Exe, exe);
+    }
+
+    /// <summary>長いパスは左側を省く（ファイル名と、その上のフォルダーを見せる）。</summary>
+    static string ShortPath(string path, int max)
+    {
+        if (path.Length <= max) return path;
+        var parts = path.Split('\\');
+        var tail = parts[^1];
+        for (var i = parts.Length - 2; i >= 0; i--)
+        {
+            var next = parts[i] + "\\" + tail;
+            if (next.Length + 2 > max) break;
+            tail = next;
+        }
+        return "…\\" + tail;
     }
 
     // ---- settings.json の表 ----
@@ -90,7 +130,7 @@ public sealed partial class DeveloperPage : UserControl
     {
         var item = Schema.Find(key);
         var present = Live.Settings.ContainsKey(key);
-        var grid = new Grid { Height = 48, Padding = new Thickness(16, 0, 12, 0), ColumnSpacing = 16 };
+        var grid = new Grid { Height = 48, Padding = new Thickness(16, 0, 16, 0), ColumnSpacing = 16 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(210) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -105,16 +145,25 @@ public sealed partial class DeveloperPage : UserControl
         };
         var where = new TextBlock
         {
-            Text = item is null ? "このパネルが知らない項目" : item.Where + (present ? "" : "　・既定"),
+            Text = item is null ? "このパネルが知らない項目" : item.Where,
             FontSize = 12,
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = Look.Brush("Text2Brush"),
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
+        ToolTipService.SetToolTip(where, where.Text);
         Grid.SetColumn(where, 1);
         var (editor, show) = Editor(key, item);
+        // 編集の部品は、どの型でも行の上下中央に（ComboBox などは、標準では上に寄る）
+        editor.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(editor, 2);
-        var reset = new Button { Content = "既定", IsEnabled = present, VerticalAlignment = VerticalAlignment.Center };
+        var reset = new Button
+        {
+            Content = "既定",
+            IsEnabled = present,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
         reset.Click += (_, _) => Live.Set(key, null);
         Grid.SetColumn(reset, 3);
         grid.Children.Add(name);
@@ -154,7 +203,12 @@ public sealed partial class DeveloperPage : UserControl
             }
             case Kind.Number or Kind.Integer:
             {
-                var box = new NumberBox { Width = 140, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
+                var box = new NumberBox
+                {
+                    Width = 140,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+                };
                 if (kind == Kind.Number) box.SmallChange = 0.05;
                 box.ValueChanged += (_, e) =>
                 {
@@ -185,7 +239,7 @@ public sealed partial class DeveloperPage : UserControl
             }
             case Kind.List:
             {
-                var box = new TextBox { Width = 260, PlaceholderText = "カンマで区切る" };
+                var box = new TextBox { Width = 260, VerticalAlignment = VerticalAlignment.Center, PlaceholderText = "カンマで区切る" };
                 void Commit()
                 {
                     if (Live.Syncing || _showing) return;
@@ -204,7 +258,7 @@ public sealed partial class DeveloperPage : UserControl
             }
             case Kind.Text:
             {
-                var box = new TextBox { Width = 260 };
+                var box = new TextBox { Width = 260, VerticalAlignment = VerticalAlignment.Center };
                 void Commit()
                 {
                     if (!Live.Syncing && !_showing) Live.Set(key, box.Text);
@@ -219,7 +273,12 @@ public sealed partial class DeveloperPage : UserControl
             default:
             {
                 // 形の分からない値は JSON のまま編集する（読めない JSON なら書かない）
-                var box = new TextBox { Width = 260, FontFamily = (Microsoft.UI.Xaml.Media.FontFamily)Application.Current.Resources["CodeFont"] };
+                var box = new TextBox
+                {
+                    Width = 260,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    FontFamily = (Microsoft.UI.Xaml.Media.FontFamily)Application.Current.Resources["CodeFont"],
+                };
                 void Commit()
                 {
                     if (Live.Syncing || _showing) return;
@@ -270,6 +329,7 @@ public sealed partial class DeveloperPage : UserControl
             using var reader = new StreamReader(stream);
             var lines = reader.ReadToEnd().Split('\n').TakeLast(80);
             var text = string.Join("\n", lines).TrimEnd();
+            OpenLog.IsEnabled = true;
             if (text != Log.Text)
             {
                 Log.Text = text;
@@ -280,6 +340,7 @@ public sealed partial class DeveloperPage : UserControl
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             Log.Text = "kasane.log がまだありません。";
+            OpenLog.IsEnabled = false;
         }
     }
 

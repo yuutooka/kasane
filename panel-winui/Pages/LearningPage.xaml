@@ -5,14 +5,23 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:c="using:Kasane.Panel.Controls">
     <ScrollViewer>
+      <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ。窓が広いときや左の列を畳んだとき、中身は左へ寄る） -->
+      <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" MaxWidth="1000" />
+        </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="学習データ" Style="{StaticResource PageTitle}" />
-            <TextBlock Text="文字認識のモデルを育てるため、翻訳中のウィンドウの画像と読み取り結果を、この PC の中だけに保存します。文章そのものは保存せず、入力欄とパスワード欄は塗りつぶしてから保存します。" Style="{StaticResource PageLead}" />
+            <TextBlock Style="{StaticResource PageLead}">
+                <Run Text="文字認識のモデルを育てるため、翻訳中のウィンドウの画像と読み取り結果を、この PC の中だけに保存します。" />
+                <LineBreak />
+                <Run Text="文章そのものは保存せず、入力欄とパスワード欄は塗りつぶしてから保存します。" />
+            </TextBlock>
             <c:SettingGroup>
                 <c:SettingRow Header="学習データを保存する" Description="保存先は %USERPROFILE%\.kasane\learn です。">
                     <ToggleSwitch x:Name="Learn" />
                 </c:SettingRow>
-                <c:SettingRow Header="保存する量の上限" Description="上限を超えると、古いものから削除します。">
+                <c:SettingRow x:Name="CapRow" Header="保存する量の上限" Description="上限を超えると、古いものから削除します。">
                     <StackPanel Orientation="Horizontal" Spacing="12">
                         <TextBlock x:Name="Usage" Width="150" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text2Brush}" />
                         <NumberBox x:Name="Cap" Width="150" Minimum="64" Maximum="1000000" SmallChange="256" LargeChange="1024"
@@ -20,7 +29,7 @@
                         <TextBlock Text="MB" VerticalAlignment="Center" Foreground="{ThemeResource Text2Brush}" />
                     </StackPanel>
                 </c:SettingRow>
-                <c:SettingRow Header="チャットアプリも保存する" Description="Discord などのチャットアプリは、標準では保存しません。">
+                <c:SettingRow x:Name="ChatRow" Header="チャットアプリも保存する" Description="Discord などのチャットアプリは、標準では保存しません。">
                     <ToggleSwitch x:Name="Chat" />
                 </c:SettingRow>
                 <c:SettingRow Header="保存先" Description="保存された学習データのフォルダーを開きます。">
@@ -37,7 +46,7 @@
                     </StackPanel>
                 </c:SettingRow>
                 <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">
-                    <Grid Height="168">
+                    <Grid Height="168" Tag="area">
                         <ScrollViewer Padding="0,4,0,4">
                             <StackPanel x:Name="Excluded" />
                         </ScrollViewer>
@@ -46,6 +55,18 @@
                     </Grid>
                 </ContentControl>
             </c:SettingGroup>
+
+            <TextBlock Text="動きの判定" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="動きの判定を学ぶ材料を貯める"
+                              Description="訳が字に付いていく判定を良くするため、縮めた画面と判定を、この PC の中だけに貯めます（上限 2 GB）。文章とチャットのアプリは貯めません。">
+                    <ToggleSwitch x:Name="W1Collect" />
+                </c:SettingRow>
+                <c:SettingRow Header="置き場所" Description="貯めた材料のフォルダー（%USERPROFILE%\.kasane\w1data）を開きます。">
+                    <Button Content="フォルダーを開く" Click="OnOpenW1Folder" />
+                </c:SettingRow>
+            </c:SettingGroup>
         </StackPanel>
+      </Grid>
     </ScrollViewer>
 </UserControl>

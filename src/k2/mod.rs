@@ -99,6 +99,25 @@ pub fn detect(bgra: &[u8], w: usize, h: usize) -> Option<Result<(Vec<Line>, Timi
     }
 }
 
+/// `detect` と同じだが、ほかが使っている間は待つ（OCR を読む係のスレッド用。見張りのスレッドの W1 が使っていても
+/// あきらめない。見張りのスレッドからは呼ばない）。
+pub fn detect_wait(bgra: &[u8], w: usize, h: usize) -> Option<Result<(Vec<Line>, Timing), String>> {
+    let mut s = SHARED.lock().ok()?;
+    match &mut *s {
+        Shared::Ready(d) => Some(d.detect(bgra, w, h)),
+        Shared::Off | Shared::Loading => None,
+    }
+}
+
+/// `read` と同じだが、ほかが使っている間は待つ（OCR を読む係のスレッド用）。
+pub fn read_wait(bgra: &[u8], w: usize, h: usize, lines: &[ReadLine]) -> Option<Result<Vec<Reading>, String>> {
+    let mut s = SHARED.lock().ok()?;
+    match &mut *s {
+        Shared::Ready(d) if d.can_read() => Some(d.read(bgra, w, h, lines)),
+        _ => None,
+    }
+}
+
 /// 検出器が開いていて空いていれば、R1 で行を読む（`Detector::read`）。開いている途中・R1 が無い・ほかの窓が使っている
 /// 途中なら None。
 pub fn read(bgra: &[u8], w: usize, h: usize, lines: &[ReadLine]) -> Option<Result<Vec<Reading>, String>> {

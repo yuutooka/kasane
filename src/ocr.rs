@@ -78,6 +78,19 @@ impl Ocr {
     }
 }
 
+/// 数と単位だけの行か（訳さずに残す: ゲームの数値の欄「45/min」「x2」「12.5 s」「+15 HP」）。数字があり、字は単位らしい
+/// 短い語（4 字以下）が 1 つだけ。「45/min」を訳して「451分」と描いていた。
+pub fn looks_like_value(text: &str) -> bool {
+    let t = text.trim();
+    if !t.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let words: Vec<&str> = t.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).collect();
+    words.len() <= 1
+        && words.iter().all(|w| w.len() <= 4)
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || " .,:/%+-*()~".contains(c) || c == '×')
+}
+
 /// コマンド・パス・コードだけの行か（訳さずに残す。ターミナルでよく出る）。
 pub fn looks_like_code(text: &str) -> bool {
     let t = text.trim();
@@ -276,6 +289,16 @@ pub fn join(group: &[Line]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numbers_with_a_unit_are_not_translated() {
+        for t in ["45/min", "x2", "12.5 s", "+15 HP", "100%", "3 / 10", "1,200 G"] {
+            assert!(looks_like_value(t), "{t}");
+        }
+        for t in ["Level 5 boss", "Max Energy", "Save 2 files", "Wave 3 of 10"] {
+            assert!(!looks_like_value(t), "{t}");
+        }
+    }
+
     use super::*;
 
     fn line(text: &str, x: i32, y: i32) -> Line {

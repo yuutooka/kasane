@@ -204,11 +204,14 @@ impl Painter {
             return Ok(None);
         }
         let full = Rgb::from_bgra(src.w, src.h, src.pixels);
+        // 推し量る範囲の縁が、文字と同じ面（ボタンの面・ゲージの帯）の上にあるようにする
+        let analysis = fit_analysis(&full, src.analysis, src.inner);
+        let debug_fit = std::env::var_os("KASANE_FIT_DEBUG").is_some();
         // 背景と書式は、文字の箱 + 余白（analysis）だけで推し量る。地はその範囲の縁の画素から当てはめるので
         // （erase.rs）、右・下へ伸ばしてよい所まで取り込んだ広い絵で推し量ると、縁が文字から遠くなって別の物の
         // 色を拾い、ばらつきが大きくなって文字の薄い縁がマスクから漏れる（字がうっすら残る）
-        let (ax, ay) = (src.analysis.0, src.analysis.1);
-        let img = crop(&full, src.analysis);
+        let (ax, ay) = (analysis.0, analysis.1);
+        let img = crop(&full, analysis);
         let inner_a = (
             src.inner.0.saturating_sub(ax).min(img.w),
             src.inner.1.saturating_sub(ay).min(img.h),
@@ -231,7 +234,7 @@ impl Painter {
         hs.sort_unstable();
         let near = (hs[hs.len() / 2] as f32 * 0.1).round().max(2.0) as usize;
         let er = erase::erase_with(&img, inner_a, 1, erase::Hint::Lines(&boxes, near));
-        let (ink, plane, _, _) = erase::residual_mask(&img, inner_a);
+        let (ink, plane, sigma, _) = erase::residual_mask(&img, inner_a);
         // 地の面は広い絵の座標でも使う（伸ばした先の空き具合を見るとき。面をそのまま延ばす）
         let plane_at = |x: usize, y: usize| {
             let (fx, fy) = (x as f32 - ax as f32, y as f32 - ay as f32);
@@ -265,6 +268,17 @@ impl Painter {
             [255.0; 3]
         };
 
+        if debug_fit {
+            eprintln!(
+                "fit inner={:?} analysis={:?}->{:?} sigma={sigma:.1} bg={:?} fg={:?} ink_px={}",
+                src.inner,
+                src.analysis,
+                analysis,
+                bg.map(|v| v as i32),
+                fg.map(|v| v as i32),
+                ink.iter().filter(|&&m| m != 0).count()
+            );
+        }
         // 和文を置く箱。右・下へ伸ばしてよい分（src.spill_right / src.spill）は、画素で地だけが続くと確かめられた
         // 所までに詰める（隣の文字・線・アイコンにかけない）。1 行の文は、もともと右の空いている所まで広げてよい
         let mut layout = src.layout;
@@ -481,16 +495,8 @@ impl Painter {
         });
         let mut painted = self.draw(src.w as u32, src.h as u32, &b)?;
         painted.ground = ground::compose(&erased, &shape);
-        painted.recipe = Some(Recipe {
-            oriented: None,
-            w: src.w,
-            h: src.h,
-            shape,
-            mask,
-            inner: src.inner,
-            analysis: src.analysis,
-            em,
-        });
+        painted.recipe =
+            Some(Recipe { oriented: None, w: src.w, h: src.h, shape, mask, inner: src.inner, analysis, em });
         painted.spilled = spilled;
         painted.ink = ink;
         painted.fit = format!(
@@ -751,6 +757,102 @@ pub fn ink_box(pixels: &[u8], w: usize, h: usize, margin: usize, pad: usize) -> 
         return None;
     }
     Some((x0, y0, x1, y1))
+}
+
+/// 背景を推し量る範囲 `a`（地の面は、その縁 3 px の画素から当てはめる: erase.rs）を、文字と同じ面（ボタンの面・
+/// ゲージの帯）の上に収める。面の明るさは、文字の行の左右すぐ外（1〜4 px、行の高さの中だけ: 字は無い）の帯の明るさの
+/// 中央値。左右それぞれ、帯の明るさがそろっている（四分位の幅が `FACE_DIFF` 以内）側だけを面とみなす（行の箱が
+/// ボタンの端の飾りまで伸びている・ゲージの端に飾りがある側は使わない。両側が違う明るさなら、行のすぐ上の帯に近い方）。
+/// そこから上下へ、行ごとの明るさの中央値が面と `FACE_DIFF` 以内で続く所まで、面とみなした側は左右へも列ごとに同じく
+/// 続く所までを面とし、範囲をその内側に縮める。ゲームのメニューで、明るいボタン・ゲージの上の暗い字を、範囲の縁に
+/// かかった暗い枠・縁取りを地と取り違えて暗い地に白い字で描き直したり、ばらつきが大きくなって字を 1 画素も拾えず
+/// 英文を消せなかったりしていた。
+fn fit_analysis(full: &Rgb, a: Bx, inner: Bx) -> Bx {
+    const FACE_DIFF: f32 = 30.0;
+    const SIDE: usize = 4;
+    let stats = |mut v: Vec<f32>| -> Option<(f32, f32)> {
+        if v.len() < 4 {
+            return None;
+        }
+        v.sort_by(f32::total_cmp);
+        let n = v.len();
+        Some((v[n / 2], v[n * 3 / 4] - v[n / 4]))
+    };
+    let (x0, y0, x1, y1) = inner;
+    if x0 >= x1 || y0 >= y1 || x1 > full.w || y1 > full.h {
+        return a;
+    }
+    let left_xs: Vec<usize> = (1..=SIDE).filter_map(|d| x0.checked_sub(d).filter(|&x| x >= a.0)).collect();
+    let right_xs: Vec<usize> = (0..SIDE).map(|d| x1 + d).filter(|&x| x < a.2).collect();
+    let band = |xs: &[usize]| stats((y0..y1).flat_map(|y| xs.iter().map(move |&x| luma(full.at(x, y)))).collect());
+    let even = |s: Option<(f32, f32)>| s.filter(|&(_, spread)| spread <= FACE_DIFF).map(|(m, _)| m);
+    let (l, r) = (even(band(&left_xs)), even(band(&right_xs)));
+    // 行のすぐ上の帯（真ん中の半分の列）: 両側が違う明るさのとき、どちらが面かを決める
+    let above = || {
+        let ys = y0.saturating_sub(3).max(a.1)..y0.max(a.1 + 1).min(y1);
+        stats(ys.flat_map(|y| (x0 + (x1 - x0) / 4..x1 - (x1 - x0) / 4).map(move |x| luma(full.at(x, y)))).collect())
+            .map(|(m, _)| m)
+    };
+    let (face, use_l, use_r) = match (l, r) {
+        (Some(l), Some(r)) if (l - r).abs() <= FACE_DIFF => ((l + r) / 2.0, true, true),
+        (Some(l), Some(r)) => match above() {
+            Some(t) if (l - t).abs() <= (r - t).abs() => (l, true, false),
+            Some(_) => (r, false, true),
+            None => return a,
+        },
+        (Some(l), None) => (l, true, false),
+        (None, Some(r)) => (r, false, true),
+        (None, None) => return a,
+    };
+    let is_face = |v: Option<(f32, f32)>| v.is_some_and(|(m, _)| (m - face).abs() <= FACE_DIFF);
+    // 上下: 面とみなした側の帯の列で、行ごとの明るさの中央値が面と同じ間
+    let xs: Vec<usize> = if use_l { left_xs.clone() } else { Vec::new() }
+        .into_iter()
+        .chain(if use_r { right_xs.clone() } else { Vec::new() })
+        .collect();
+    let row = |y: usize| {
+        stats(xs.iter().map(|&x| luma(full.at(x, y))).chain(xs.iter().map(|&x| luma(full.at(x, y)))).collect())
+    };
+    let mid = (y0 + y1) / 2;
+    let mut top = mid;
+    while top > a.1 && is_face(row(top - 1)) {
+        top -= 1;
+    }
+    let mut bottom = mid + 1;
+    while bottom < a.3 && is_face(row(bottom)) {
+        bottom += 1;
+    }
+    if bottom <= top + 4 {
+        return a;
+    }
+    // 左右: 面とみなした側だけ、面の高さの中で列ごとの明るさの中央値が面と同じ間（もう一方の側は元のまま）
+    let col = |x: usize| stats((top..bottom).map(|y| luma(full.at(x, y))).collect());
+    let mut left = a.0;
+    if use_l {
+        left = x0;
+        while left > a.0 && is_face(col(left - 1)) {
+            left -= 1;
+        }
+    }
+    let mut right = a.2;
+    if use_r {
+        right = x1;
+        while right < a.2 && is_face(col(right)) {
+            right += 1;
+        }
+    }
+    // 見つけた面の端は、枠へ移る途中の画素（ぼけた縁）なので、2 px 内側にする（文字の箱は越えない）
+    const INSET: usize = 2;
+    let fitted = (
+        if use_l && left > a.0 { (left + INSET).min(x0.saturating_sub(1)).max(left) } else { left },
+        if top > a.1 { (top + INSET).min(y0.saturating_sub(1)).max(top) } else { top },
+        if use_r && right < a.2 { right.saturating_sub(INSET).max(x1 + 1).min(right) } else { right },
+        if bottom < a.3 { bottom.saturating_sub(INSET).max(y1 + 1).min(bottom) } else { bottom },
+    );
+    if fitted.0 >= fitted.2 || fitted.1 >= fitted.3 || fitted == a {
+        return a;
+    }
+    fitted
 }
 
 fn luma(p: [f32; 3]) -> f32 {
@@ -1158,9 +1260,10 @@ mod tests {
                 .filter(|&(x, y)| x % 3 == 1 && alpha(p, y * W + x) == 0)
                 .count()
         };
-        // 伸ばしてよい所まで含めた広い範囲で推し量ると、縁が模様になって、薄い灰色が消し残る（前の誤り）
+        // 伸ばしてよい所まで含めた広い範囲で推し量っても、範囲を文字と同じ面（白い地）に収める（fit_analysis）ので、
+        // 縁が模様にかからず、薄い灰色まで消える（前は縁が模様になって消し残った）
         let wide = paint_with(&px, "設定", Some(0.7), 300, 40, (0, 0, W, H)).unwrap();
-        assert!(left_over(&wide) > 0, "広い範囲でも消えている（この試験が誤りを捉えていない）");
+        assert_eq!(left_over(&wide), 0);
         // 文字の箱 + 余白だけで推し量れば、薄い灰色まで消える
         let p = paint(&px, "設定", Some(0.7), 300, 40).unwrap();
         assert_eq!(left_over(&p), 0);

@@ -1,8 +1,10 @@
 //! ローカルの翻訳（ネットに文を送らない）。GPU では llama.cpp の llama-server（Vulkan）、NPU では FastFlowLM を
-//! 裏で動かし、どちらにも OpenAI 互換の HTTP で頼む。
+//! 裏で動かし、どちらにも OpenAI 互換の HTTP で頼む。`local-light` だけは裏のサーバーを使わず、小さな機械翻訳の
+//! モデルを kasane の中で ONNX Runtime の CPU で動かす（marian.rs）。
 //!
 //! | 名前 | 中身 | 質（評価セット 200 項目） | 速さ（この PC） |
 //! |---|---|---|---|
+//! | `local-light`（軽い・いちばん速い） | CPU だけ。短い札 → opus-mt-tc-base-en-ja、ほか → FuguMT（どちらも Marian、int8）。札のモデルが無ければ全部 FuguMT | 61.5、使える率 85.5%（FuguMT だけなら 53.8、80%） | 札 0.035 秒、段落 0.38 秒、1 画面 0.15 秒（CPU が埋まった裏負荷で）。読み込み 2 秒、メモリ 380 MB |
 //! | `local`（速い） | 札・コード混じり → NPU の Hy-MT2-1.8B、文章 → GPU の LFM2-350M。NPU が無ければ札も GPU の Hy-MT2-1.8B | 64〜67、使える率 87〜89% | 札 0.2 秒、段落 0.55 秒 |
 //! | `local-npu`（GPU を使わない） | 全部 NPU の Hy-MT2-1.8B | 67.5、88.5% | 札 0.2 秒、段落 1.5〜3 秒 |
 //! | `local-quality`（質） | GPU の Hy-MT2-7B（画面の全文を背景に）。NPU があれば下訳を先に出し、7B の訳で差し替える | 86.2、96% | 下訳 0.25 秒、確定は 1 画面 8 秒前後 |
@@ -14,6 +16,9 @@
 //! - 7B には画面の最初の 1 件だけ先に送り（背景の読み込みを 1 回で済ませる）、残りを並列で送る
 //!   （最初の訳 7.1 → 2.4 秒、合計 −12%）
 //! - 小さいモデルは画面まるごとの JSON を壊すので、1 ブロックずつ頼む（調査 B）
+//!
+//! - `local-light` の候補の比較（2026-11-07、docs/handoff/translate/light/README.md）: LFM2-350M だけ（GPU・CPU）は
+//!   37 点、ElanMT は 32〜39 点、quickmt は 51 点で、FuguMT（54〜56 点）より下。短い札は opus-mt-tc-base が強い（ボタン 95）
 //!
 //! サーバーはジョブオブジェクトに入れ、kasane が落ちても一緒に終わるようにする。
 
@@ -41,6 +46,14 @@ const SLOTS: usize = 4;
 /// サーバーの起動を待つ上限。
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// `local-light` のモデルのフォルダ（`models\` の下）。文章と札（札のほうは無くてもよい）。
+const LIGHT_TEXT: &str = "fugumt-en-ja";
+const LIGHT_LABELS: &str = "opus-mt-tc-base-en-ja";
+/// `local-light` で同時に訳すブロックの数と、1 つの計算に使うスレッドの数。小さなモデルは 1 つの計算を分けるより
+/// ブロックを並べるほうが速い（評価セット 27 画面: 4 本×1 スレッド 4.5 秒、2×2 6.5 秒、1×4 10.6 秒。札 1 件は 35・30・27 ms）。
+const LIGHT_WORKERS: usize = 4;
+const LIGHT_THREADS: usize = 1;
+
 const HY_SMALL: &str = "Hy-MT2-1.8B-Q4_K_M.gguf";
 const HY_LARGE: &str = "Hy-MT2-7B-Q4_K_M.gguf";
 const LFM: &str = "lfm2-enjp-q8.gguf";
@@ -56,7 +69,7 @@ const NPU_MAX_CHARS: usize = 1800;
 
 /// ローカルのエンジンの名前か。
 pub fn is_local(name: &str) -> bool {
-    matches!(name, "local" | "local-npu" | "local-quality")
+    matches!(name, "local" | "local-npu" | "local-quality" | "local-light")
 }
 
 pub struct Local {
@@ -67,10 +80,78 @@ pub struct Local {
     lfm: Option<Server>,
     /// NPU の Hy-MT2-1.8B（local の札・local-npu の全部・local-quality の下訳）
     npu: Option<Npu>,
+    /// CPU の小さな機械翻訳（local-light）
+    light: Option<Light>,
+}
+
+/// `local-light`: 文章のモデルと、短い札のモデル（無ければ札も文章のモデル）。
+struct Light {
+    text: crate::marian::Marian,
+    labels: Option<crate::marian::Marian>,
+}
+
+impl Light {
+    fn open() -> Result<Self, String> {
+        let dir = models_dir();
+        let text_dir = dir.join(LIGHT_TEXT);
+        if let Some(m) = crate::marian::missing(&text_dir) {
+            return Err(format!(
+                "軽い翻訳のモデルがありません: {}（作り方は docs/handoff/translate/light/README.md）",
+                m.display()
+            ));
+        }
+        let label_dir = dir.join(LIGHT_LABELS);
+        let use_labels = crate::marian::missing(&label_dir).is_none();
+        println!(
+            "ローカルの軽い翻訳モデル（CPU: {LIGHT_TEXT}{}）を読み込んでいます…",
+            if use_labels { format!("、札は {LIGHT_LABELS}") } else { String::new() }
+        );
+        let started = Instant::now();
+        let (text, labels) = std::thread::scope(|s| {
+            let labels = use_labels.then(|| s.spawn(|| crate::marian::Marian::open(&label_dir, LIGHT_THREADS)));
+            let text = crate::marian::Marian::open(&text_dir, LIGHT_THREADS);
+            (text, labels.map(|h| h.join().unwrap_or_else(|_| Err("読み込みの途中で落ちました".into()))))
+        });
+        let text = text?;
+        let labels = match labels {
+            Some(Ok(m)) => Some(m),
+            Some(Err(e)) => {
+                println!("  札のモデルを使えません（札も {LIGHT_TEXT} で訳します）: {e}");
+                None
+            }
+            None => None,
+        };
+        let light = Self { text, labels };
+        // 1 回訳させて温めておく
+        let _ = light.text.translate("Hello");
+        if let Some(l) = &light.labels {
+            let _ = l.translate("Save");
+        }
+        println!("  準備できました（{:.1} 秒、{}）", started.elapsed().as_secs_f64(), light.text.about);
+        Ok(light)
+    }
+
+    fn translate(&self, b: &ReqBlock) -> Result<String, String> {
+        match &self.labels {
+            Some(labels) if is_ui_label(b) => labels.translate(&b.text),
+            _ => self.text.translate(&b.text),
+        }
+    }
+}
+
+/// 札のモデル（opus-mt-tc-base）に任せる短い札か: ボタン・メニュー・タブ・リンクなどで 3 語まで。
+/// 評価セットで札だけを比べると opus-mt 62.5 点、FuguMT 56.2 点（文章は FuguMT 51.1、opus-mt 32.4）。
+fn is_ui_label(b: &ReqBlock) -> bool {
+    matches!(b.role, "button" | "menuitem" | "menubar" | "tab" | "link" | "checkbox" | "radio" | "header")
+        && b.text.split_whitespace().count() <= 3
 }
 
 impl Local {
     pub fn new(name: &str) -> Result<Self, String> {
+        if name == "local-light" {
+            // 裏のサーバーは使わない（GPU も NPU も使わない）
+            return Ok(Self { name: "local-light", hy: None, lfm: None, npu: None, light: Some(Light::open()?) });
+        }
         let npu_ok = Npu::available();
         let (name, gpu_files, use_npu): (&'static str, Vec<&str>, bool) = match name {
             "local" if npu_ok => ("local", vec![LFM], true),
@@ -130,7 +211,7 @@ impl Local {
             return Err("NPU が起動しませんでした。ローカル・速いを使うには GPU の Hy-MT2-1.8B が要ります".into());
         }
         println!("  準備できました（{:.1} 秒）", started.elapsed().as_secs_f64());
-        Ok(Self { name, hy, lfm, npu })
+        Ok(Self { name, hy, lfm, npu, light: None })
     }
 
     /// GPU の Hy-MT2-1.8B（NPU が無いときの札）: 背景なしで、札の役割だけ書き添える。
@@ -251,6 +332,13 @@ impl Engine for Local {
                         (None, None) => {}
                     });
                 }
+                // 軽い: CPU の小さな機械翻訳を 4 本並べて
+                "local-light" => {
+                    if let Some(light) = &this.light {
+                        let (todo, tx) = (todo.clone(), tx.clone());
+                        s.spawn(move || pool(todo, LIGHT_WORKERS, false, &tx, &|b| light.translate(b)));
+                    }
+                }
                 // GPU を使わない: 全部 NPU で 1 本ずつ
                 "local-npu" => {
                     if let Some(npu) = &this.npu {
@@ -281,10 +369,18 @@ impl Engine for Local {
                         s.spawn(move || {
                             let mut rest = todo;
                             let first = rest.remove(0);
-                            if tx.send((first.id, this.hy_quality(hy, req, first), false)).is_err() {
+                            // 文脈を添えない（設定 `context`）なら、背景なしで 1 つずつ訳す
+                            let one = |b: &ReqBlock| {
+                                if req.context {
+                                    this.hy_quality(hy, req, b)
+                                } else {
+                                    this.hy_label(hy, b)
+                                }
+                            };
+                            if tx.send((first.id, one(first), false)).is_err() {
                                 return;
                             }
-                            pool(rest, SLOTS, false, &tx, &|b| this.hy_quality(hy, req, b));
+                            pool(rest, SLOTS, false, &tx, &one);
                         });
                     }
                 }
@@ -573,9 +669,72 @@ mod tests {
         assert!(too_long(&"あ".repeat(200), "Save"));
         assert!(too_long("[Source Text] 保存", "Save"));
         assert!(is_local("local") && is_local("local-npu") && is_local("local-quality") && !is_local("deepl"));
+        assert!(is_local("local-light"));
         let b = |role, text: &str| ReqBlock { id: 1, role, text: text.into(), max: None, ctx: false, ja: None };
         assert!(is_prose(&b("text", "The first sync can take a while if you have many files.")));
         assert!(!is_prose(&b("button", "Save changes to the current document before closing it now")));
         assert!(!is_prose(&b("line", "Your branch is ahead of 'origin/main' by 2 commits today.")));
+        assert!(is_ui_label(&b("button", "Don't Save")) && is_ui_label(&b("menuitem", "Select All")));
+        assert!(!is_ui_label(&b("text", "Save")) && !is_ui_label(&b("button", "Save changes before closing")));
+    }
+
+    /// `local-light` で評価セットを訳し、訳と時間を JSON に書く（測る用。ふだんは走らない）:
+    /// `KASANE_LIGHT_EVAL=<evalset.json か paraset.json> KASANE_LIGHT_OUT=<出力> cargo test --release light_eval -- --ignored`
+    /// 1 ブロックずつ訳した時間（`dt`）と、画面ごとにエンジンとして訳した時間（`total`）を書く。
+    #[test]
+    #[ignore]
+    fn light_eval() {
+        let (Ok(input), Ok(out)) = (std::env::var("KASANE_LIGHT_EVAL"), std::env::var("KASANE_LIGHT_OUT")) else {
+            panic!("KASANE_LIGHT_EVAL と KASANE_LIGHT_OUT を指定してください");
+        };
+        let screens: Value = serde_json::from_str(&std::fs::read_to_string(input).unwrap()).unwrap();
+        let started = Instant::now();
+        let mut engine = Local::new("local-light").unwrap();
+        let load_s = started.elapsed().as_secs_f64();
+        let mut result = serde_json::Map::new();
+        for s in screens.as_array().unwrap() {
+            let blocks: Vec<ReqBlock> = s["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| !b["ctx"].as_bool().unwrap_or(false))
+                .map(|b| ReqBlock {
+                    id: b["id"].as_u64().unwrap() as u32,
+                    role: Box::leak(b["role"].as_str().unwrap().to_string().into_boxed_str()),
+                    text: b["text"].as_str().unwrap().to_string(),
+                    max: None,
+                    ctx: false,
+                    ja: None,
+                })
+                .collect();
+            let mut rows = Vec::new();
+            for b in &blocks {
+                let t = Instant::now();
+                let ja = engine.light.as_ref().unwrap().translate(b).unwrap();
+                rows.push(json!({ "ids": [b.id], "ja": ja, "dt": t.elapsed().as_secs_f64(),
+                                  "words": b.text.split_whitespace().count(), "label": is_ui_label(b) }));
+            }
+            let req = Request {
+                process: s["app"].as_str().unwrap_or("").into(),
+                title: s["title"].as_str().unwrap_or("").into(),
+                kind: "desktop",
+                blocks,
+                context: false,
+            };
+            let t = Instant::now();
+            let mut first = None;
+            engine
+                .translate(&req, &mut |_, _, _| {
+                    first.get_or_insert(t.elapsed().as_secs_f64());
+                })
+                .unwrap();
+            let total = t.elapsed().as_secs_f64();
+            result.insert(
+                s["sid"].as_str().unwrap().into(),
+                json!({ "out": rows, "total": total, "first": first, "entry_times": [total] }),
+            );
+        }
+        result.insert("_meta".into(), json!({ "load_s": load_s, "workers": LIGHT_WORKERS, "threads": LIGHT_THREADS }));
+        std::fs::write(out, Value::Object(result).to_string()).unwrap();
     }
 }
