@@ -36,9 +36,10 @@ const LARGE: [&str; 3] =
     ["k2_v6_1280x704_int8_u8_text.onnx", "k2_v6_1280x704_int8_u8.onnx", "k2_v2_1280x704_int8_u8.onnx"];
 /// R1（行を読むモデル。metadata の `kasane.model` が `reader`）
 const READER: [&str; 1] = ["r1v3_npu_int8.onnx"];
-/// W1（見る係。`kasane.model` が `watcher`。uint8 の入力の版）。v2 が先（相関の層で大きい動きも測る。NPU 2.6 ms、
-/// v1 は 1.4 ms。モデル側の推し、2026-10-31）
-const WATCHER: [&str; 2] = ["w1v2_int8_u8.onnx", "w1_int8_u8.onnx"];
+/// W1（見る係。`kasane.model` が `watcher`。uint8 の入力の版）。v3 が先（本物の画面で学び直した: 背景だけ変わった字を
+/// 落ち着いたと見る率が 7 Days で 30% → 46%。入出力は v2 と同じ。2026-11-07）、なければ v2（相関の層で大きい動きも
+/// 測る。NPU 2.6 ms）、v1
+const WATCHER: [&str; 3] = ["w1v3_int8_u8.onnx", "w1v2_int8_u8.onnx", "w1_int8_u8.onnx"];
 
 /// 原寸のタイルの左上の並び（1 つの向き）。窓がタイルより小さければ 0 だけ。
 fn starts(n: usize, size: usize) -> Vec<usize> {
@@ -59,6 +60,20 @@ enum Shared {
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared::Off);
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// 検出器が開いていて、W1（見る係）を読み込んでいる
+static WATCHER_READY: AtomicBool = AtomicBool::new(false);
+
+/// W1 を使えるか（検出器が開いていて、W1 がある）。鍵を取らないので、見張りが毎フレーム聞いてよい。使えない間は、
+/// W1 の入力（窓全体の縮小）を作らない（NPU の無い PC で、毎フレーム窓全体を縮めていた）。
+pub fn can_watch() -> bool {
+    WATCHER_READY.load(Ordering::Acquire)
+}
+
+/// 検出器を開いている途中か（開き始めて、まだ開けた・開けなかったが決まっていない）。ほかが使っている間は false
+/// （開けている）。
+pub fn loading() -> bool {
+    SHARED.try_lock().is_ok_and(|s| matches!(*s, Shared::Loading))
+}
 
 /// 裏のスレッドで検出器を開く（1 回だけ。EPContext があれば 2 秒ほど、初回は NPU 向けのコンパイルで 20 秒ほど）。
 /// 開けなければ理由を 1 回だけ出して、以後は使わない（NPU の無い PC・DLL やモデルが無いなど）。
@@ -76,6 +91,7 @@ pub fn start() {
         let next = match Detector::open() {
             Ok(d) => {
                 eprintln!("K2（NPU）を使います: {}（{:.1} 秒）", d.about(), started.elapsed().as_secs_f32());
+                WATCHER_READY.store(d.can_watch(), Ordering::Release);
                 Shared::Ready(Box::new(d))
             }
             Err(e) => {
@@ -109,13 +125,39 @@ pub fn detect_wait(bgra: &[u8], w: usize, h: usize) -> Option<Result<(Vec<Line>,
     }
 }
 
-/// `read` と同じだが、ほかが使っている間は待つ（OCR を読む係のスレッド用）。
+/// R1 を使えるか（検出器が開いていて R1 がある: Some(true)。ほかが使っている間は待つ。読む係のスレッド用）。
+/// 開いていない・R1 が無ければ None
+pub fn can_read_now() -> Option<bool> {
+    let s = SHARED.lock().ok()?;
+    matches!(&*s, Shared::Ready(d) if d.can_read()).then_some(true)
+}
+
+/// 1 回で鍵を持ったまま R1 に流す行の数（設計 wave3 §3 の R-b と同じ 8 本）。間で鍵を放すので、行の多い画面を
+/// 読んでいる間も、見張りのスレッドの W1（`watch`。待たない）が割り込める
+const READ_CHUNK: usize = 8;
+
+/// `read` と同じだが、ほかが使っている間は待つ（OCR を読む係のスレッド用）。行を正面に直すのは鍵の外で（CPU。
+/// 1 行 1 ms ほど）、R1 に流すのは `READ_CHUNK` 本ずつ鍵を取って。途中で検出器が使えなくなれば None。
 pub fn read_wait(bgra: &[u8], w: usize, h: usize, lines: &[ReadLine]) -> Option<Result<Vec<Reading>, String>> {
-    let mut s = SHARED.lock().ok()?;
-    match &mut *s {
-        Shared::Ready(d) if d.can_read() => Some(d.read(bgra, w, h, lines)),
-        _ => None,
+    {
+        let s = SHARED.lock().ok()?;
+        if !matches!(&*s, Shared::Ready(d) if d.can_read()) {
+            return None;
+        }
     }
+    let mut out = Vec::with_capacity(lines.len());
+    for chunk in lines.chunks(READ_CHUNK) {
+        let cut: Vec<_> = chunk.iter().map(|l| Detector::cut(bgra, w, h, l)).collect();
+        let mut s = SHARED.lock().ok()?;
+        let Shared::Ready(d) = &mut *s else { return None };
+        for (l, c) in chunk.iter().zip(cut) {
+            match d.read_cut(l, c) {
+                Ok(r) => out.push(r),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+    Some(Ok(out))
 }
 
 /// 検出器が開いていて空いていれば、R1 で行を読む（`Detector::read`）。開いている途中・R1 が無い・ほかの窓が使っている
@@ -149,7 +191,13 @@ pub fn model_paths() -> Vec<PathBuf> {
         return vec![PathBuf::from(p)];
     }
     let dir = crate::panel::dir().join("k2");
-    [&SMALL[..], &LARGE[..], &READER[..], &WATCHER[..]]
+    // KASANE_R1: 読む R1 のファイルの名前（k2 のフォルダの中）。版を比べるとき（kasane eval score）に使う
+    let env_reader = std::env::var("KASANE_R1").ok();
+    let reader: Vec<&str> = match &env_reader {
+        Some(n) => vec![n.as_str()],
+        None => READER.to_vec(),
+    };
+    [&SMALL[..], &LARGE[..], &reader[..], &WATCHER[..]]
         .iter()
         .filter_map(|names| names.iter().map(|n| dir.join(n)).find(|p| p.exists()))
         .collect()
@@ -188,12 +236,14 @@ impl ReadLine {
 const SURE_MEAN: f32 = 0.9;
 const SURE_MIN: f32 = 0.4;
 
-/// R1 で読んだ 1 行: 文と、字ごとの確からしさ、R1 を流した回数。
+/// R1 で読んだ 1 行: 文と、字ごとの確からしさ、R1 を流した回数、字ごとの位置。
 #[derive(Clone, Debug, Default)]
 pub struct Reading {
     pub text: String,
     pub conf: Vec<f32>,
     pub runs: usize,
+    /// 字ごとの位置: 窓の絵の座標の、行のベースラインの上の x（CTC の字が出た列から。`reader::decode`）。字と同じ数
+    pub xs: Vec<f32>,
 }
 
 impl Reading {
@@ -255,24 +305,30 @@ impl Detector {
 
     /// 窓の絵（BGRA、幅 `w`・高さ `h`）の行を R1 で読む（行ごとに、正面に直して 512 px の窓ごとに流す）。
     pub fn read(&mut self, bgra: &[u8], w: usize, h: usize, lines: &[ReadLine]) -> Result<Vec<Reading>, String> {
+        lines.iter().map(|l| self.read_cut(l, Self::cut(bgra, w, h, l))).collect()
+    }
+
+    /// 行を正面に直して、R1 の入力（512 px の窓の並びと、窓の左端）にする（NPU を使わない。鍵の外でしてよい）。
+    fn cut(bgra: &[u8], w: usize, h: usize, l: &ReadLine) -> (Vec<Vec<f32>>, Vec<usize>) {
+        let (crop, cw) = reader::rectify(bgra, w, h, l.baseline, l.x_height);
+        reader::inputs(&crop, cw)
+    }
+
+    /// `cut` した行を R1 に流して読む。
+    fn read_cut(&mut self, l: &ReadLine, (tiles, starts): (Vec<Vec<f32>>, Vec<usize>)) -> Result<Reading, String> {
         let i = self.reader.ok_or("R1 がありません")?;
         let classes = self.charset.len() + 1;
-        let mut out = Vec::with_capacity(lines.len());
-        for l in lines {
-            let (crop, cw) = reader::rectify(bgra, w, h, l.baseline, l.x_height);
-            let (tiles, starts) = reader::inputs(&crop, cw);
-            let mut logits = Vec::with_capacity(tiles.len());
-            for mut t in tiles {
-                let o = self.npu.run(i, Input::F32(&mut t), &["logits"])?.remove(0);
-                if o.c != classes || o.w != reader::LINE_W / 4 {
-                    return Err(format!("R1 の出力の形が [{}, {}, {}]（字 {classes}）", o.c, o.h, o.w));
-                }
-                logits.push(o.data);
+        let mut logits = Vec::with_capacity(tiles.len());
+        for mut t in tiles {
+            let o = self.npu.run(i, Input::F32(&mut t), &["logits"])?.remove(0);
+            if o.c != classes || o.w != reader::LINE_W / 4 {
+                return Err(format!("R1 の出力の形が [{}, {}, {}]（字 {classes}）", o.c, o.h, o.w));
             }
-            let (text, conf) = reader::decode(&logits, &starts, classes, &self.charset);
-            out.push(Reading { text, conf, runs: starts.len() });
+            logits.push(o.data);
         }
-        Ok(out)
+        let (text, conf, cols) = reader::decode(&logits, &starts, classes, &self.charset);
+        let xs = cols.into_iter().map(|c| reader::window_x(l.baseline, l.x_height, c)).collect();
+        Ok(Reading { text, conf, runs: starts.len(), xs })
     }
 
     /// W1 を読み込んだか。
@@ -375,7 +431,7 @@ mod tests {
 
     #[test]
     fn r1_readings_count_as_english_only_when_sure() {
-        let r = |text: &str, conf: &[f32]| Reading { text: text.into(), conf: conf.to_vec(), runs: 1 };
+        let r = |text: &str, conf: &[f32]| Reading { text: text.into(), conf: conf.to_vec(), runs: 1, ..Default::default() };
         // 本物の窓で正しく読めた行（平均 0.98、最小 0.67）
         assert!(r("Has a 50% chance", &[1.0, 0.67, 1.0, 0.99, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]).sure_english());
         // 訳の切れ端を読んだ物（平均 0.89）・日本語（〓）の混じる物・ゲージを読んだ物（最小 0.11・英字 1 字）・空

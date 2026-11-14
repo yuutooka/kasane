@@ -387,9 +387,12 @@ impl Default for MotionMap {
 /// 取り決め §3 E）と、向きが合うか。
 pub struct W1Feed {
     fit: Option<crate::k2::watcher::Fit>,
-    /// 縮めたフレーム（古い順、2 つまで）と、最後に足した時刻
+    /// 縮めたフレーム（古い順、3 つまで）と、最後に足した時刻・絵の番号
     frames: Vec<Vec<u8>>,
     last: Option<Instant>,
+    last_id: u64,
+    /// いちばん新しい絵の W1 の見立て（絵の番号と）。頼まれたときに 1 回だけ流す
+    latest: Option<(u64, crate::k2::watcher::Watch)>,
     runs: u32,
     /// 検出器がほかで使われていて流せなかった回
     busy: u32,
@@ -421,6 +424,8 @@ impl W1Feed {
             fit: None,
             frames: Vec::new(),
             last: None,
+            last_id: 0,
+            latest: None,
             runs: 0,
             busy: 0,
             ms: Vec::new(),
@@ -438,34 +443,92 @@ impl W1Feed {
         }
     }
 
-    /// 新しいフレーム（BGRA、幅 `w`・高さ `h`）を足し、3 つそろえば W1 に流して数える。`motions` は同じフレームの
-    /// 動きの地図の見立て（升は 16 px、横に `cols` 個）。
-    pub fn feed(&mut self, bgra: &[u8], w: usize, h: usize, motions: &[(usize, Motion)], cols: usize) {
+    /// 新しいフレーム（絵の番号 `id`、BGRA、幅 `w`・高さ `h`）を縮めて足す（3 つまで）。試験と道具用: 見張りは、
+    /// 1 フレームに 1 回だけ縮めた絵を `push_small` で渡す（W1 の材料を貯める係と分け合う）。
+    #[cfg(test)]
+    pub fn push(&mut self, id: u64, bgra: &[u8], w: usize, h: usize) {
         use crate::k2::watcher::{self, Fit};
-        let started = Instant::now();
         let fit = Fit::of(w, h);
+        self.push_small(id, fit, watcher::shrink(bgra, w, h, fit));
+    }
+
+    /// 縮めたフレーム（絵の番号 `id`、`watcher::Shrinker` の物）を足す（3 つまで）。
+    pub fn push_small(&mut self, id: u64, fit: crate::k2::watcher::Fit, small: Vec<u8>) {
         if self.fit != Some(fit) || self.last.is_none_or(|t| t.elapsed() > W1_GAP) {
             self.frames.clear();
         }
-        (self.fit, self.last) = (Some(fit), Some(started));
-        let now = watcher::shrink(bgra, w, h, fit);
-        if self.frames.len() < 2 {
-            self.frames.push(now);
-            return;
+        (self.fit, self.last, self.last_id) = (Some(fit), Some(Instant::now()), id);
+        self.frames.push(small);
+        if self.frames.len() > 3 {
+            self.frames.remove(0);
         }
-        let mut input = watcher::input([&self.frames[0], &self.frames[1], &now]);
-        self.frames.remove(0);
-        self.frames.push(now);
+    }
+
+    /// 絵の番号 `id`（いちばん新しく足した絵）の W1 の見立て。続いた 3 フレームがそろっていなければ・検出器が
+    /// ほかで使われていれば None。同じ絵では 1 回だけ流す。
+    pub fn watch(&mut self, id: u64) -> Option<&crate::k2::watcher::Watch> {
+        use crate::k2::watcher;
+        if self.latest.as_ref().is_some_and(|l| l.0 == id) {
+            return self.latest.as_ref().map(|l| &l.1);
+        }
+        let fit = self.fit?;
+        if self.last_id != id || self.frames.len() < 3 {
+            return None;
+        }
+        let started = Instant::now();
+        let mut input = watcher::input([&self.frames[0], &self.frames[1], &self.frames[2]]);
         let cells = match crate::k2::watch(&mut input) {
             Some(Ok(t)) => t.data,
             Some(Err(_)) | None => {
                 self.busy += 1;
-                return;
+                return None;
             }
         };
-        let seen = watcher::decode(&cells, (fit.cw, fit.ch), fit.scale);
-        self.count(&seen, motions, cols);
+        self.latest = Some((id, watcher::decode(&cells, (fit.cw, fit.ch), fit.scale)));
         self.ms.push(started.elapsed().as_secs_f32() * 1000.0);
+        self.latest.as_ref().map(|l| &l.1)
+    }
+
+    /// W1 の見立てで、絵の番号 `id` の `r`（窓の絵の px）の字が落ち着いている（変わっていない・背景だけ）か。
+    /// `all` なら箱の升が全部、そうでなければ面積の半分以上。見立てが無ければ None。
+    pub fn calm(&mut self, id: u64, r: crate::geom::Rect, all: bool) -> Option<bool> {
+        use crate::k2::watcher::{Kind, CELL};
+        let seen = self.watch(id)?;
+        let step = (CELL as f32 * seen.scale / 2.0).max(1.0);
+        let (mut n, mut calm) = (0u32, 0u32);
+        let mut y = r.y as f32 + step / 2.0;
+        while y < (r.y + r.h) as f32 {
+            let mut x = r.x as f32 + step / 2.0;
+            while x < (r.x + r.w) as f32 {
+                if let Some(c) = seen.cell_at(x, y) {
+                    n += 1;
+                    calm += u32::from(matches!(seen.kind[c], Kind::None | Kind::Background));
+                }
+                x += step;
+            }
+            y += step;
+        }
+        (n > 0).then_some(if all { calm == n } else { calm * 2 >= n })
+    }
+
+    /// 新しいフレームを足して W1 に流し、数える（開発用の記録）。`motions` は同じフレームの動きの地図の見立て
+    /// （升は 16 px、横に `cols` 個）。
+    #[cfg(test)]
+    pub fn feed(&mut self, id: u64, bgra: &[u8], w: usize, h: usize, motions: &[(usize, Motion)], cols: usize) {
+        self.push(id, bgra, w, h);
+        self.tally(id, motions, cols);
+    }
+
+    /// いちばん新しく足した絵（番号 `id`）を W1 に流して、数える（開発用の記録）。
+    pub fn tally(&mut self, id: u64, motions: &[(usize, Motion)], cols: usize) {
+        if self.watch(id).is_none() {
+            return;
+        }
+        let latest = self.latest.take();
+        if let Some((_, seen)) = &latest {
+            self.count(seen, motions, cols);
+        }
+        self.latest = latest;
     }
 
     /// W1 の 1 回の見立てを数え、動きの地図の見立て（`motions`、升は 16 px で横に `cols` 個）と突き合わせる。
@@ -518,9 +581,9 @@ impl W1Feed {
             return None;
         }
         let out = (self.runs >= MIN_FRAMES).then(|| self.summary());
-        let keep = (self.fit, std::mem::take(&mut self.frames), self.last);
+        let keep = (self.fit, std::mem::take(&mut self.frames), self.last, self.last_id, self.latest.take());
         *self = Self::new();
-        (self.fit, self.frames, self.last) = keep;
+        (self.fit, self.frames, self.last, self.last_id, self.latest) = keep;
         out
     }
 
@@ -717,15 +780,17 @@ mod tests {
     fn w1_waits_for_three_frames_in_a_row() {
         let mut f = W1Feed::new();
         let px = vec![0u8; 64 * 32 * 4];
-        f.feed(&px, 64, 32, &[], 4);
-        f.feed(&px, 64, 32, &[], 4);
+        f.feed(1, &px, 64, 32, &[], 4);
+        f.feed(2, &px, 64, 32, &[], 4);
         assert_eq!((f.runs, f.busy), (0, 0));
         // 3 つ目で流す（試験では検出器が開いていないので、流せなかった回）
-        f.feed(&px, 64, 32, &[], 4);
+        f.feed(3, &px, 64, 32, &[], 4);
         assert_eq!((f.runs, f.busy), (0, 1));
         // 大きさが変わったら、3 つそろえ直す
-        f.feed(&vec![0u8; 32 * 32 * 4], 32, 32, &[], 2);
+        f.feed(4, &vec![0u8; 32 * 32 * 4], 32, 32, &[], 2);
         assert_eq!(f.busy, 1);
+        // 前の絵の見立ては聞けない（いちばん新しく足した絵だけ）
+        assert_eq!(f.calm(3, crate::geom::Rect { x: 0, y: 0, w: 8, h: 8 }, true), None);
     }
 
     #[test]

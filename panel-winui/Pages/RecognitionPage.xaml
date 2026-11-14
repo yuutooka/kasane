@@ -30,6 +30,19 @@
                     <ToggleSwitch x:Name="AllOut" />
                 </c:SettingRow>
             </c:SettingGroup>
+
+            <TextBlock Text="背景の動き" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="背景だけの変化では訳文を隠さない"
+                              Description="見張りのモデル（W1）が背景だけの変化と見たら、訳文を隠さずに読み直して確かめます。吹き出しの下で背景が動くゲームで、ちらつきが減ります。">
+                    <ComboBox x:Name="W1Veto" Width="300"
+                              ToolTipService.ToolTip="「半分以上」は、ちらつきがさらに減る代わりに、変わった文字を見落としやすくなります。">
+                        <x:String>すべて背景だけのとき（標準）</x:String>
+                        <x:String>半分以上が背景だけのとき</x:String>
+                        <x:String>使わない</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+            </c:SettingGroup>
         </StackPanel>
       </Grid>
     </ScrollViewer>

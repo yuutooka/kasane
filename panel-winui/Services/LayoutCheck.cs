@@ -189,7 +189,9 @@ public static class LayoutCheck
             {
                 var t = Find<ToggleSwitch>("recognition", name);
                 t.IsOn = !t.IsOn;
-            }))).ToArray());
+            })))
+            .Append(new Step("背景の動き", Do(() => Find<ComboBox>("recognition", "W1Veto").SelectedIndex = 1)))
+            .ToArray());
         yield return ("learning",
         [
             new("保存オン", Do(() => Find<ToggleSwitch>("learning", "Learn").IsOn = true)),

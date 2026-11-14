@@ -83,6 +83,8 @@ pub struct Source<'a> {
     pub seed: u64,
     /// どの手でも入らないとき、いちばん小さく詰めて、はみ出してでもその場に描く（パネルの「その場に描く」）
     pub force: bool,
+    /// 仲間の見た目（設計 review §8.3）: 同じ一覧の訳の、字の大きさ（元の字の em、px）と太さ。UIA の大きさが無い訳だけに使う
+    pub family: Option<(f32, i32)>,
 }
 
 /// 描き上がった画素（premultiplied BGRA、上から下）。訳のブロックは 2 つの層: 和文（`pixels`、透明な地に字だけ）と
@@ -99,6 +101,8 @@ pub struct Painted {
     pub spilled: bool,
     /// どう割り付けたか（判定の記録に残す: 倍率・行数・右へ伸ばした em・下へはみ出したか）
     pub fit: String,
+    /// 画素から見立てた元の字の大きさ（em、px）と太さ（仲間に使う。UIA の大きさが分かる訳・ブロック以外の絵では None）
+    pub look: Option<(f32, i32)>,
     /// 元の字の画素（w x h、1 = 字。消したマスクのうち、字の色に近い所。縁の混ざった画素は入れない）。
     /// あとで「字が変わったか」をここだけで比べる（間の地の揺れでは隠さない）。ブロック以外の絵では空
     pub ink: Vec<u8>,
@@ -234,13 +238,39 @@ impl Painter {
         hs.sort_unstable();
         let near = (hs[hs.len() / 2] as f32 * 0.1).round().max(2.0) as usize;
         let er = erase::erase_with(&img, inner_a, 1, erase::Hint::Lines(&boxes, near));
-        let (ink, plane, sigma, _) = erase::residual_mask(&img, inner_a);
+        let (ink, plane, sigma, _) = erase::residual_mask_lines(&img, inner_a, &boxes);
+        // 地が平らでない（絵・半透明の帯の上）: 面からの外れでは字を拾えないので、字の色から拾う
+        let in_boxes = |m: &[u8]| -> (usize, usize) {
+            let mut n = (0, 0);
+            for b in &boxes {
+                for y in b.1.min(img.h)..b.3.min(img.h) {
+                    for x in b.0.min(img.w)..b.2.min(img.w) {
+                        n = (n.0 + (m[y * img.w + x] != 0) as usize, n.1 + 1);
+                    }
+                }
+            }
+            n
+        };
+        let (found, area) = in_boxes(&ink);
+        let ink = if sigma > 25.0 || found * 200 < area * 3 {
+            erase::text_colour_mask(&img, &boxes).unwrap_or(ink)
+        } else {
+            ink
+        };
         // 地の面は広い絵の座標でも使う（伸ばした先の空き具合を見るとき。面をそのまま延ばす）
         let plane_at = |x: usize, y: usize| {
             let (fx, fy) = (x as f32 - ax as f32, y as f32 - ay as f32);
             [0, 1, 2].map(|k| plane[k][0] + plane[k][1] * fx + plane[k][2] * fy)
         };
-        let st = style::estimate(&img, &ink, inner_a, |x, y| plane_at(x + ax, y + ay));
+        // 行の高さを測る箱: 読んだ行の箱（消すために下へ広げてある）を、元の行の高さの 1.25 倍までに戻す
+        // （広げた分に下の行の頭が入り、字の高さを大きく見ていた）
+        let line_boxes: Vec<Bx> = if src.boxes.is_empty() {
+            Vec::new()
+        } else {
+            let lh = (1.25 * src.source_height as f32 / boxes.len() as f32).round().max(4.0) as usize;
+            boxes.iter().map(|b| (b.0, b.1, b.2, b.3.min(b.1 + lh))).collect()
+        };
+        let st = style::estimate_lines(&img, &ink, inner_a, &line_boxes, |x, y| plane_at(x + ax, y + ay));
         // 消した絵と文字のマスクを、広い絵に戻す（推し量る範囲の外は元の絵のまま）
         let mut erased = full.clone();
         let mut mask = vec![0u8; src.w * src.h];
@@ -278,6 +308,40 @@ impl Painter {
                 fg.map(|v| v as i32),
                 ink.iter().filter(|&&m| m != 0).count()
             );
+            // 開発用（`KASANE_MASK_DUMP=フォルダ`）: 推し量る範囲の絵と、字と数えた画素を並べた PNG を残す
+            if let Some(dir) = std::env::var_os("KASANE_MASK_DUMP") {
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // 左: 推し量る範囲の絵、右: 字と数えた画素（白）と字の箱（灰の枠）
+                let (w, h) = (img.w, img.h);
+                let mut rgb = vec![0u8; w * 2 * h * 3];
+                for y in 0..h {
+                    for x in 0..w {
+                        let p = img.at(x, y);
+                        let o = (y * w * 2 + x) * 3;
+                        rgb[o..o + 3].copy_from_slice(&[p[2] as u8, p[1] as u8, p[0] as u8]);
+                        let edge = (x == inner_a.0 || x + 1 == inner_a.2 || y == inner_a.1 || y + 1 == inner_a.3)
+                            && x >= inner_a.0 && x < inner_a.2 && y >= inner_a.1 && y < inner_a.3;
+                        let v = if ink[y * w + x] != 0 { 255 } else if edge { 110 } else if er.mask[y * w + x] != 0 { 60 } else { 0 };
+                        let o = (y * w * 2 + w + x) * 3;
+                        rgb[o..o + 3].copy_from_slice(&[v, v, v]);
+                    }
+                }
+                let path = std::path::PathBuf::from(dir).join(format!("mask_{k:02}.png"));
+                if let Ok(f) = std::fs::File::create(path) {
+                    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), (w * 2) as u32, h as u32);
+                    enc.set_color(png::ColorType::Rgb);
+                    enc.set_depth(png::BitDepth::Eight);
+                    if let Ok(mut wr) = enc.write_header() {
+                        let _ = wr.write_image_data(&rgb);
+                    }
+                }
+            }
+            eprintln!(
+                "style em={:.1} cap={:.0} xh={:.0} sxh={:.2} w={} outline={} lines={:?} img={}x{} inner_a={:?}",
+                st.em, st.cap_h, st.x_h, st.stroke_over_xh, st.weight_class, st.outline.is_some(),
+                st.lines.iter().map(|l| (l.top, l.asc, l.xtop, l.base, l.bottom)).collect::<Vec<_>>(), img.w, img.h, inner_a
+            );
         }
         // 和文を置く箱。右・下へ伸ばしてよい分（src.spill_right / src.spill）は、画素で地だけが続くと確かめられた
         // 所までに詰める（隣の文字・線・アイコンにかけない）。1 行の文は、もともと右の空いている所まで広げてよい
@@ -306,11 +370,29 @@ impl Painter {
             _ if st.em > 4.0 => st.em.clamp(0.5 * line_h, 1.6 * line_h.max(4.0)),
             _ => inner_h / src.lines.max(1) as f32 * 0.7,
         };
+        // 仲間（設計 review §8.3）: 同じ一覧の訳は、仲間の大きさ（見立ての中央値）と太さ（多数決）で描く。1 つずつ見立てると、
+        // 同じ書体の項目でも大きさが 2 割ばらつき、隣と比べて目立つ。見立てが仲間から 2 割を超えて離れた訳（見出し・別の
+        // 大きさの字）は自分の見立てのまま。
+        // 太さ: UIA で分かればそれ。分からなければ、画素の見立てが太字（線の太さが x の高さの 0.26 倍以上）で、字が 10 px
+        // 以上あるときだけ中太（600）。細かい段は当たらない（22 例中 8 例が外れ: 調査 A）ので 2 段だけ
+        let uia_size = src.font.is_some_and(|f| f.size_pt > 0.0);
+        let own_weight =
+            src.font.map(|f| f.weight).unwrap_or(if st.weight_class >= 600 && st.cap_h >= 10.0 { 600 } else { 400 });
+        let look = (!uia_size).then_some((em, own_weight));
+        let weight = match src.family {
+            Some((fe, fw)) if !uia_size && fe > 0.0 && (0.8..=1.25).contains(&(em / fe)) => {
+                em = fe;
+                if src.font.is_none() { fw } else { own_weight }
+            }
+            _ => own_weight,
+        };
         if src.lines >= 3 {
             em *= 0.92; // 3 行以上の段落は少し小さく（ユーザーの判定）
         }
         let latin = src.font.map(|f| f.family.clone()).unwrap_or_else(|| "Segoe UI".into());
-        let ja_family = typeset::map_family(&latin, src.web).to_string();
+        // 設定で書体を決めてあればそれ（`font`）。無ければ元の字から選ぶ
+        let fixed = crate::panel::options().font;
+        let ja_family = if fixed.is_empty() { typeset::map_family(&latin, src.web).to_string() } else { fixed };
         let align = if src.lines > 1 {
             match st.align {
                 Some('C') => Align::Center,
@@ -324,8 +406,9 @@ impl Painter {
         let style = Style {
             latin,
             ja: ja_family,
-            // 太さは画素からだと当たらない（22 例中 8 例が外れ: 調査 A）。UIA で分からなければ普通の太さ
-            weight: src.font.map(|f| f.weight).unwrap_or(400),
+            // 太さは上で決めた（UIA・画素の見立て・仲間）。太い見出し・項目の名前の訳が細い字になると、元の画面と重みが
+            // 変わって見える
+            weight,
             italic: src.font.map(|f| f.italic).unwrap_or(st.italic),
             // 和文の字面は同じ em の欧文 cap 高より大きく見える。見た目を元の英字に寄せる選択では
             // その差だけを縮め、操作パネルの倍率はその上に掛ける。
@@ -498,6 +581,7 @@ impl Painter {
         painted.recipe =
             Some(Recipe { oriented: None, w: src.w, h: src.h, shape, mask, inner: src.inner, analysis, em });
         painted.spilled = spilled;
+        painted.look = look;
         painted.ink = ink;
         painted.fit = format!(
             "s={:.2} k={} source_em={em:.2} em={em_ja:.2} source_h={} uia_font={} placed={} right={:.1}em down={}",
@@ -702,6 +786,7 @@ impl Painter {
                 ground: Vec::new(),
                 recipe: None,
                 spilled: false,
+                look: None,
                 fit: String::new(),
                 ink: Vec::new(),
             })
@@ -1090,6 +1175,7 @@ mod tests {
             shape: Shape::Soft,
             seed: 1,
             force: false,
+            family: None,
         };
         let painter = Painter::new().unwrap();
         let before = painter.paint(&src, "設定").unwrap().unwrap();
@@ -1171,6 +1257,7 @@ mod tests {
             shape: Shape::Rect,
             seed: 1,
             force: false,
+            family: None,
         };
         Painter::new().unwrap().paint(&src, ja).unwrap()
     }
@@ -1216,6 +1303,7 @@ mod tests {
             shape: Shape::Rect,
             seed: 1,
             force: false,
+            family: None,
         };
         let p = Painter::new().unwrap().paint(&src, "スキップ").unwrap().expect("描ける");
         assert!(p.fit.contains("k=1"), "{}", p.fit);
@@ -1332,6 +1420,7 @@ mod tests {
                 shape,
                 seed: 3,
                 force: false,
+                family: None,
             };
             let painted = p.paint(&src, "足を速めて彼を避けようとする。体力 -20").unwrap().unwrap();
             // 地を重ね、その上に和文を重ねる（どちらも premultiplied）

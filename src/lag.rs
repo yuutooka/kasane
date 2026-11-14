@@ -92,6 +92,9 @@ pub struct Lag {
     moves: u32,
     hides: u32,
     shows: Vec<f32>,
+    /// 新しい絵を見た見張り 1 回にかかった時間（ms）と、見張りに使った時間の合計（ms。絵が無かった回も含む）
+    work: Vec<f32>,
+    busy_ms: f32,
     since: Instant,
 }
 
@@ -121,7 +124,18 @@ impl Lag {
             moves: 0,
             hides: 0,
             shows: Vec::new(),
+            work: Vec::new(),
+            busy_ms: 0.0,
             since: Instant::now(),
+        }
+    }
+
+    /// 見張りを 1 回終えた（かかった時間 `d`、新しい絵を見た回か）。読み取りのスレッドが、訳を字に付けていく仕事に
+    /// どれだけ使っているかを数える（1 フレームあたりと、時間に対する割合）。
+    pub fn worked(&mut self, d: Duration, new_frame: bool) {
+        self.busy_ms += ms(d);
+        if new_frame {
+            self.work.push(ms(d));
         }
     }
 
@@ -190,6 +204,15 @@ impl Lag {
         if self.since.elapsed() < EVERY {
             return None;
         }
+        self.take()
+    }
+
+    /// 集計の時間を待たずに、いまある分を返して数え直す（読み取りを終えるとき。短い試しでも記録が残るように）。
+    pub fn take_final(&mut self) -> Option<String> {
+        self.take()
+    }
+
+    fn take(&mut self) -> Option<String> {
         let out = (self.ticks.len() >= 20).then(|| self.summary());
         let (tick, ocr) = (self.last_tick, self.last_ocr);
         *self = Self::new();
@@ -209,9 +232,13 @@ impl Lag {
         };
         // 見張りが 100 ms を超えて止まった時間の合計（訳が字に付いていかなかった時間）
         let stalled: f32 = self.ticks.iter().filter(|&&t| t > 100.0).sum();
+        // 見張りに使った時間の割合（読み取りのスレッド 1 本のうち）
+        let busy = self.busy_ms / (self.since.elapsed().as_secs_f32() * 1000.0).max(1.0) * 100.0;
+        let frames = self.work.len();
         format!(
             "mode={} ticks={} tick_ms={} stalled_ms={stalled:.0} age_ms={} wgc_ms={} readback_ms={} move_age_ms={} \
-             uia={} uia_ms={} ocr={} ocr_ms={} ocr_gap_ms={} moves={} hides={} shows={} show_ms={}",
+             uia={} uia_ms={} ocr={} ocr_ms={} ocr_gap_ms={} moves={} hides={} shows={} show_ms={} frames={frames} \
+             work_ms={} busy={busy:.1}%",
             if all_out() { "all_out" } else { "normal" },
             self.ticks.len() + 1,
             q(&mut self.ticks),
@@ -227,7 +254,8 @@ impl Lag {
             self.moves,
             self.hides,
             self.shows.len(),
-            q(&mut self.shows)
+            q(&mut self.shows),
+            q(&mut self.work)
         )
     }
 }

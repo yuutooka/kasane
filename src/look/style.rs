@@ -49,6 +49,20 @@ fn pct(v: &mut [f32], q: f32) -> f32 {
 
 /// `ink` = undilated text mask (residual mask) of the region; `bg_at` = background model.
 pub fn estimate(img: &Rgb, ink: &[u8], inner: Bx, bg_at: impl Fn(usize, usize) -> [f32; 3]) -> TextStyle {
+    estimate_lines(img, ink, inner, &[], bg_at)
+}
+
+/// `estimate` に、読んだ行の箱 `boxes`（1 行に 1 つ。空なら使わない）を渡す形。行の間が詰まっていて、上の行の g・p・y と
+/// 下の行の背の高い字が同じ高さに並ぶと、字の画素のある高さが途切れず、前は 2 行を 1 行とみなして字の大きさを 2 倍に
+/// 見ていた。行の箱が分かっていれば、箱ごとに、その中の字の画素のある高さを 1 行とする。箱が上下に重なっている所
+/// （消すために下へ広げた箱）は、重なりの中で字の画素がいちばん少ない高さで切る。
+pub fn estimate_lines(
+    img: &Rgb,
+    ink: &[u8],
+    inner: Bx,
+    boxes: &[Bx],
+    bg_at: impl Fn(usize, usize) -> [f32; 3],
+) -> TextStyle {
     let (w, h) = (img.w, img.h);
     // 取り込み範囲の端では、analysis の右端・下端だけが画面外へ丸められることがある。その場合でも
     // inner は元の座標系のままなので、ここで必ず実画素の範囲に収める。候補領域を広げた Normal 配置でも
@@ -119,6 +133,30 @@ pub fn estimate(img: &Rgb, ink: &[u8], inner: Bx, bg_at: impl Fn(usize, usize) -
             bands.push((s, y));
         } else {
             y += 1;
+        }
+    }
+    if !boxes.is_empty() {
+        let mut spans: Vec<(usize, usize)> = boxes.iter().map(|b| (b.1.min(h), b.3.min(h))).collect();
+        spans.sort_unstable();
+        for i in 1..spans.len() {
+            let (a, z) = (spans[i].0, spans[i - 1].1);
+            if a < z {
+                // いちばん字の画素の少ない高さ（同じなら真ん中に近い方）
+                let mid = (a + z) / 2;
+                let cut = (a..z).min_by_key(|&y| (rows[y], y.abs_diff(mid))).unwrap_or(mid);
+                (spans[i - 1].1, spans[i].0) = (cut, cut);
+            }
+        }
+        let by_box: Vec<(usize, usize)> = spans
+            .into_iter()
+            .filter_map(|(a, z)| {
+                let first = (a..z).find(|&y| rows[y] > 0)?;
+                let last = (a..z).rev().find(|&y| rows[y] > 0)?;
+                Some((first, last + 1))
+            })
+            .collect();
+        if !by_box.is_empty() {
+            bands = by_box;
         }
     }
     let tallest = bands.iter().map(|(a, b)| b - a).max().unwrap_or(1);

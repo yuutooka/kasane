@@ -50,6 +50,19 @@ pub struct UiaBlock {
     pub clip: Option<Rect>,
     /// OCR の行ごとに、検出器（K2）が同じ所に見つけた英語の行（`lines` と同じ数。K2 を使わなかったときは空）
     pub hints: Vec<Option<LineHint>>,
+    /// 消さない・訳を置かない箱（`lines` と同じ座標）。OCR の読みと R1 の読みで数が合わなかった語（設計 wave3 §2）:
+    /// 数の画素は元のまま見せる。描く側は、ほかの文字の箱と同じに扱う（消す範囲を広げない・訳を重ねない）
+    pub guard: Vec<Rect>,
+    /// OCR の語の箱（`lines` と同じ座標）と、2 人の読み（OCR と R1）が位置で合ったか（設計 wave3 §1）。OCR で読んだ
+    /// 物だけ（ほかは空）。出している訳を、あとの読みで差し替えてよいかを決めるのに使う（§1.1: 確かな語が増えたとき）
+    pub words: Vec<(Rect, bool)>,
+}
+
+impl UiaBlock {
+    /// 2 人の読みが合った語の数（設計 wave3 §1）
+    pub fn sure_words(&self) -> usize {
+        self.words.iter().filter(|(_, s)| *s).count()
+    }
 }
 
 /// 検出器（K2）が OCR の行と同じ所に見つけた英語の行の手がかり（M8）。座標は `UiaBlock::lines` と同じ。
@@ -71,11 +84,48 @@ impl UiaBlock {
         self.clip = next.clip;
     }
 
+    /// 描いた絵の材料のうち、測り方のゆれでは変わらない物（書体・色・読み方・行の数）が変わったか。
+    /// 守る箱（`guard`）は、有る・無いが変わったときだけ（付いたら、前に消していた数の画素を戻すために描き直す。箱の
+    /// 数 px のゆれでは描き直さない）。
+    pub fn raster_kind_changed(&self, next: &Self) -> bool {
+        self.font != next.font
+            || self.fg != next.fg
+            || self.ocr != next.ocr
+            || self.lines.len() != next.lines.len()
+            || self.guard.is_empty() != next.guard.is_empty()
+    }
+
+    /// 描いた絵の材料が、どう違うか（判定の記録用の短い説明: 何が・いちばん大きくどれだけ）。
+    pub fn raster_delta(&self, next: &Self) -> String {
+        if self.raster_kind_changed(next) {
+            return format!("kind lines={}>{} guard={}>{}", self.lines.len(), next.lines.len(), self.guard.len(), next.guard.len());
+        }
+        let (a, b) = (self.bounds(), next.bounds());
+        let big = |v: Vec<i32>| v.into_iter().max_by_key(|d| d.abs()).unwrap_or(0);
+        let pairs = || self.lines.iter().zip(&next.lines);
+        let xh = self
+            .hints
+            .iter()
+            .zip(&next.hints)
+            .filter_map(|(o, n)| Some(n.as_ref()?.x_height - o.as_ref()?.x_height))
+            .fold(0.0f32, |m, d| if d.abs() > m.abs() { d } else { m });
+        let hints = |b: &Self| b.hints.iter().flatten().count();
+        format!(
+            "dw={} dh={} dx={} dy={} line_h={} xh={xh:+.1} hints={}>{}",
+            big(pairs().map(|(x, y)| y.w - x.w).collect()),
+            big(pairs().map(|(x, y)| y.h - x.h).collect()),
+            big(pairs().map(|(x, y)| (y.x - b.x) - (x.x - a.x)).collect()),
+            big(pairs().map(|(x, y)| (y.y - b.y) - (x.y - a.y)).collect()),
+            a.h / self.lines.len().max(1) as i32,
+            hints(self),
+            hints(next)
+        )
+    }
+
     /// Compare the material used for the displayed raster, ignoring a common translation.
     /// Compare against the last *drawn* block so repeated subpixel changes cannot accumulate unnoticed.
     pub fn raster_changed(&self, next: &Self) -> bool {
-        if self.font != next.font || self.fg != next.fg || self.ocr != next.ocr || self.lines.len() != next.lines.len()
-        {
+        if self.raster_kind_changed(next) {
             return true;
         }
         let (a, b) = (self.bounds(), next.bounds());
@@ -89,10 +139,16 @@ impl UiaBlock {
         }) {
             return true;
         }
+        let tilted = crate::panel::options().tilted_text;
         self.hints.iter().zip(&next.hints).any(|(old, new)| {
             let (Some(old), Some(new)) = (old, new) else { return false };
             if (old.x_height - new.x_height).abs() > 0.5f32.max(old.x_height * 0.04) {
                 return true;
+            }
+            // 四隅の向きと大きさは、傾けて描くとき（開発用の `tilted_text`）だけ絵に効く。ふだんは見ない: 小さな字
+            // （行の高さ 11 px）では K2 の四隅が読むたびに 1〜2 px ゆれ、同じ札を 1 秒に 1 回ほど組み直していた
+            if !tilted {
+                return false;
             }
             let (Some(x), Some(y)) = (old.geometry, new.geometry) else { return false };
             let (Some(xs), Some(ys)) = (x.size(), y.size()) else { return false };
@@ -103,7 +159,13 @@ impl UiaBlock {
 
     /// 行（と K2 の手がかり）を (dx, dy) ずらす。
     pub fn move_lines(&mut self, dx: i32, dy: i32) {
-        for r in self.lines.iter_mut().chain(self.hints.iter_mut().flatten().map(|h| &mut h.bounds)) {
+        for r in self
+            .lines
+            .iter_mut()
+            .chain(self.guard.iter_mut())
+            .chain(self.words.iter_mut().map(|(r, _)| r))
+            .chain(self.hints.iter_mut().flatten().map(|h| &mut h.bounds))
+        {
             r.x += dx;
             r.y += dy;
         }
@@ -346,6 +408,8 @@ impl Uia {
                     bg: None,
                     ocr: false,
                     clip: documents.iter().find(|d| contains_center(**d, r)).copied(),
+                    guard: Vec::new(),
+                    words: Vec::new(),
                     hints: Vec::new(),
                 });
             }
@@ -433,6 +497,8 @@ impl Uia {
                         bg,
                         ocr: false,
                         clip: Some(view),
+                        guard: Vec::new(),
+                        words: Vec::new(),
                         hints: Vec::new(),
                     });
                 }
@@ -457,6 +523,8 @@ impl Uia {
                                 bg,
                                 ocr: false,
                                 clip: None,
+                                guard: Vec::new(),
+                                words: Vec::new(),
                                 hints: Vec::new(),
                             });
                         }
@@ -524,6 +592,8 @@ impl Uia {
                 bg: None,
                 ocr: false,
                 clip: Some(view),
+                guard: Vec::new(),
+                words: Vec::new(),
                 hints: Vec::new(),
             });
         }
@@ -872,6 +942,8 @@ mod hint_tests {
             bg: None,
             ocr: true,
             clip: None,
+            guard: Vec::new(),
+            words: Vec::new(),
             hints: vec![Some(LineHint {
                 bounds: r,
                 x_height: 10.0,
@@ -936,6 +1008,8 @@ mod hint_tests {
             bg: None,
             ocr: true,
             clip: None,
+            guard: Vec::new(),
+            words: Vec::new(),
             hints: vec![Some(LineHint { bounds: r, geometry: None, x_height: 5.0 }), None],
         };
         b.move_lines(3, -4);
@@ -982,6 +1056,8 @@ mod tests {
                 bg: None,
                 ocr: false,
                 clip: None,
+                guard: Vec::new(),
+                words: Vec::new(),
                 hints: Vec::new(),
             },
             UiaBlock {
@@ -993,6 +1069,8 @@ mod tests {
                 bg: None,
                 ocr: false,
                 clip: None,
+                guard: Vec::new(),
+                words: Vec::new(),
                 hints: Vec::new(),
             },
         ];

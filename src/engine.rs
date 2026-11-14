@@ -130,16 +130,60 @@ impl Engine for Mock {
         if let Some(ms) = std::env::var("KASANE_MOCK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_millis(ms));
         }
+        // 再生の試し（replay.rs）用: 知らない文は、決まった和文もどきにする（`KASANE_MOCK=pseudo`）
+        let pseudo = std::env::var("KASANE_MOCK").is_ok_and(|v| v == "pseudo");
         for b in req.blocks.iter().filter(|b| !b.ctx) {
-            let ja = MOCK_DICTIONARY
-                .iter()
-                .find(|(en, _)| *en == b.text)
-                .map(|(_, ja)| ja.to_string())
-                .unwrap_or_else(|| format!("〔訳〕{}", b.text));
+            let ja = MOCK_DICTIONARY.iter().find(|(en, _)| *en == b.text).map(|(_, ja)| ja.to_string()).unwrap_or_else(
+                || {
+                    if pseudo {
+                        pseudo_ja(&b.text)
+                    } else {
+                        format!("〔訳〕{}", b.text)
+                    }
+                },
+            );
             on(&[b.id], &ja, false);
         }
         Ok(())
     }
+}
+
+/// 試し用の、決まった「和文もどき」: 英字の並びごとに、その並びの指紋で決めたかなを（字数の半分ほど）並べる。数字と
+/// 記号はそのまま、空白は詰める。本物の訳と同じくらいの長さになるので、割り付けが本番に近い。同じ文なら同じ訳。
+pub fn pseudo_ja(text: &str) -> String {
+    const KANA: &[char] = &[
+        'あ', 'い', 'う', 'え', 'お', 'か', 'き', 'く', 'け', 'こ', 'さ', 'し', 'す', 'せ', 'そ', 'た', 'ち', 'つ', 'て',
+        'と', 'な', 'に', 'ぬ', 'ね', 'の', 'は', 'ひ', 'ふ', 'へ', 'ほ', 'ま', 'み', 'む', 'め', 'も', 'や', 'ゆ', 'よ',
+        '設', '定', '表', '示', '保', '存', '開', '始', '終', '了', '選', '択',
+    ];
+    let mut out = String::new();
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.is_empty() {
+            return;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in run.to_lowercase().bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        for _ in 0..run.chars().count().div_ceil(2).clamp(1, 5) {
+            out.push(KANA[(h % KANA.len() as u64) as usize]);
+            h = h.rotate_left(13).wrapping_mul(0x0100_0000_01b3);
+        }
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_alphabetic() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            if !c.is_whitespace() {
+                out.push(c);
+            }
+        }
+    }
+    flush(&mut run, &mut out);
+    out
 }
 
 // ---- DeepL ----

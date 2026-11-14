@@ -228,6 +228,8 @@ mod tests {
             bg: None,
             ocr,
             clip,
+            guard: Vec::new(),
+            words: Vec::new(),
             hints: Vec::new(),
         }
     }

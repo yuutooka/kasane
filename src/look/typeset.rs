@@ -375,6 +375,10 @@ fn fit_impl(
                     if k > n0 {
                         cost += 1.5 * (k - n0) as f32;
                     }
+                    if !st.fill {
+                        // 見出し・項目の名前は、少し縮めれば 1 行に収まるなら 1 行にする（0.95 倍の 1 行 > 等倍の 2 行）
+                        cost += 0.5 * (k - 1) as f32;
+                    }
                     // fewer lines than the original is fine (the caller centres the block vertically)
                     if best.as_ref().is_none_or(|b| cost < b.0) {
                         best = Some((cost, s, palt, k, br));

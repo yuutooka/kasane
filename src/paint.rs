@@ -74,6 +74,8 @@ pub struct Input<'a> {
     pub occupied: &'a [Rect],
     /// 同じ訳を差し替える前の位置。Normal の候補を急に飛ばしすぎないために使う。
     pub previous: Option<Rect>,
+    /// 仲間の見た目（字の大きさ em px・太さ。設計 review §8.3）。読み取りの係が、同じ一覧のほかの訳から決める
+    pub family: Option<(f32, i32)>,
     pub options: &'a Options,
     /// これまでに、部品の中に文字の箱が見つからなかった回数
     pub tries: u8,
@@ -444,8 +446,10 @@ impl Paint {
                 "button" | "tab" => Align::Center,
                 _ => align_of(b, i.obstacles),
             },
-            // 2 行以上の本文は、和文の本文のように行いっぱいに詰める（文の切れ目で改行しない）
-            paragraph: b.lines.len() >= 2 && (b.ocr || (is_doc && b.role == "text")),
+            // 2 行以上の本文は、和文の本文のように行いっぱいに詰める（文の切れ目で改行しない）。OCR で読んだ短い 2 行
+            // （一覧の項目・見出し・ボタンが幅で折れた物）は本文ではない: 文節で折り、1 行に収まれば縦の真ん中に置く
+            // （前は「復元され/たメッセージ」と字の途中で折り、1 行の訳を上の行に寄せていた）
+            paragraph: if b.ocr { running_text(b) } else { b.lines.len() >= 2 && is_doc && b.role == "text" },
             ocr: b.ocr,
             grow_right: single && target.is_none(),
             size: i.options.scale,
@@ -459,6 +463,7 @@ impl Paint {
             seed: crate::trace::fingerprint(&b.text),
             force,
             placed: target.is_some(),
+            family: i.family,
         };
         // 描画の不具合で読み取りのスレッドごと止まらないように、この 1 ブロックだけ諦める
         let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.painter.paint(&src, i.ja)))
@@ -599,6 +604,7 @@ impl Paint {
             ground: Vec::new(),
             recipe: None,
             spilled: false,
+            look: None,
             fit: format!("tilt source_em={em:.2} {}", glyphs.fit),
             ink: a
                 .mask
@@ -802,6 +808,12 @@ pub fn room(b: &UiaBlock, frame: Rect, scale: f32, obstacles: &[Rect], options: 
     (down.max(0), right)
 }
 
+/// OCR で読んだブロックが本文（行いっぱいに詰めて組む文章）か: 3 行以上、または 2 行で 48 字以上。
+/// 2 行で短い物は、幅で折れた見出し・項目の名前。
+fn running_text(b: &UiaBlock) -> bool {
+    b.lines.len() >= 3 || b.lines.len() == 2 && b.text.chars().count() >= 48
+}
+
 /// OCR の行の箱 `bx`（取り込んだ範囲 `px` の中。幅 `w`）の右に字の画素が続いていれば、その右端まで広げた箱。
 /// 字の画素 = 行の高さの真ん中 6 割の帯で、帯の右側の明るさの中央値（地）から 40 を超えて離れた画素。字の画素の無い
 /// 列が `gap` を超えて続いたら、そこで止める。`limit` より右へは広げない。
@@ -837,10 +849,36 @@ fn extend_right(
         acc += hist[k];
         acc >= half
     });
-    let Some(ground) = ground.map(|g| g as i32) else { return bx };
+    let Some(mut ground) = ground.map(|g| g as i32) else { return bx };
+    // 行の箱のすぐ右の 3 列（字が終わった所）でいちばん多い明るさが、箱の中でも半分近くを占めていれば（字の乗っている
+    // 面）、それを地にする。字のすぐ右がアイコンだと、右側の中央値はアイコンの色になり、地を取り違えていた
+    let (mut inside, mut after) = ([0u32; 256], [0u32; 256]);
+    for y in top..bottom {
+        (x0..x1).for_each(|x| inside[luma(x, y) as usize] += 1);
+        (x1..limit.min(x1 + 3)).for_each(|x| after[luma(x, y) as usize] += 1);
+    }
+    let around = |h: &[u32; 256], k: i32| (k - 6..=k + 6).filter(|v| (0..256).contains(v)).map(|v| h[v as usize]).sum::<u32>();
+    if let Some(face) = (0..256).max_by_key(|&k| around(&after, k)) {
+        if around(&inside, face) * 100 >= inside.iter().sum::<u32>() * 45 {
+            ground = face;
+        }
+    }
+    // 字の濃さ: 行の箱の中で、地から 40 を超えて離れた画素の明るさの中央値。続きとみなすのは、同じくらいの濃さの画素が
+    // ある列だけ（字のすぐ右のアイコンは、字と濃さが違えば続きに数えない。前は、地と違えば何でも字の続きとみなし、
+    // 一覧の項目の右のアイコンまで消す箱を広げて、アイコンを消していた）
+    let mut inks: Vec<i32> = (top..bottom)
+        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+        .map(|(x, y)| luma(x, y))
+        .filter(|l| (l - ground).abs() > 40)
+        .collect();
+    inks.sort_unstable();
+    let like_ink = |l: i32| match inks.get(inks.len() / 2) {
+        Some(&ink) if inks.len() >= 8 => (l - ink).abs() <= ((ink - ground).abs() * 35 / 100).max(20),
+        _ => true,
+    };
     let (mut end, mut blank) = (x1, 0);
     for x in x1..limit {
-        if (top..bottom).any(|y| (luma(x, y) - ground).abs() > 40) {
+        if (top..bottom).any(|y| (luma(x, y) - ground).abs() > 40 && like_ink(luma(x, y))) {
             end = x + 1;
             blank = 0;
         } else {
@@ -983,6 +1021,8 @@ mod tests {
             bg: None,
             ocr: false,
             clip: None,
+            guard: Vec::new(),
+            words: Vec::new(),
             hints: Vec::new(),
         }
     }
@@ -1047,6 +1087,8 @@ mod tests {
         let b = UiaBlock {
             ocr: true,
             font: None,
+            guard: Vec::new(),
+            words: Vec::new(),
             hints: vec![Some(crate::uia::LineHint { bounds: g.quad.bounds(), geometry: Some(g), x_height: 10.0 })],
             ..line("Save settings", g.quad.bounds())
         };
@@ -1062,6 +1104,7 @@ mod tests {
             obstacles: &obstacles,
             occupied: &[],
             previous: None,
+            family: None,
             options: &options,
             tries: 0,
             grab: &grab,
@@ -1108,6 +1151,69 @@ mod tests {
     }
 
     #[test]
+    fn guarded_numbers_are_neither_erased_nor_covered() {
+        // 「Willpower : 95 / 100」の数を確かめられなかった（設計 wave3 §2）: 「Willpower :」だけを訳し、数の箱（guard）の
+        // 画素は元のまま見せる。数は「:」のすぐ右（語の間 1 つ）にあるので、守らなければ消す箱が右へ伸びて数も消える
+        let paint = Paint::new().unwrap();
+        let at = Rect { x: 100, y: 100, w: 10, h: 20 };
+        let pixels = flat_source(&paint, FRAME, &line("Willpower : 95 / 100", at));
+        let label_px = flat_source(&paint, FRAME, &line("Willpower :", at));
+        let ink = |px: &[u8], x: i32| (95..130).any(|y| px[((y * FRAME.w + x) * 4) as usize] < 128);
+        let rows: Vec<i32> = (95..130).filter(|&y| (100..400).any(|x| pixels[((y * FRAME.w + x) * 4) as usize] < 128)).collect();
+        let (top, bottom) = (rows[0], *rows.last().unwrap());
+        let label_cols: Vec<i32> = (100..400).filter(|&x| ink(&label_px, x)).collect();
+        let (left, label_right) = (label_cols[0], *label_cols.last().unwrap());
+        let number_cols: Vec<i32> = (label_right + 2..400).filter(|&x| ink(&pixels, x)).collect();
+        let (number_left, number_right) = (number_cols[0], *number_cols.last().unwrap());
+        assert!(number_left - label_right < 10, "数は語の間 1 つぶん右: {label_right} → {number_left}");
+        let label = Rect { x: left, y: top, w: label_right - left + 1, h: bottom - top + 1 };
+        let number = Rect { x: number_left, y: top, w: number_right - number_left + 1, h: bottom - top + 1 };
+        let img = crate::wgc::Frame { w: 800, h: 600, bgra: pixels, origin: (0, 0), id: 1, time: 0, dirty: None };
+        let grab = |r| img.crop(r);
+        // 数の箱の中で、訳の絵（字の層と地の層）が不透明な画素の数
+        let covered = |guard: Vec<Rect>| {
+            let b = UiaBlock { role: "line", ocr: true, font: None, guard: guard.clone(), ..line("Willpower :", label) };
+            let obstacles: Vec<Rect> = b.lines.iter().chain(&b.guard).copied().collect();
+            let input = Input {
+                block: &b,
+                ja: "意志力 :",
+                frame: FRAME,
+                scale: 1.0,
+                web: false,
+                obstacles: &obstacles,
+                occupied: &[],
+                previous: None,
+                family: None,
+                options: &Options::default(),
+                tries: 0,
+                grab: &grab,
+                visible: &|_| true,
+            };
+            let r = paint.block(&input).unwrap();
+            let p = &r.painted;
+            let mut n = 0;
+            for y in number.y..number.y + number.h {
+                for x in number.x..number.x + number.w {
+                    let (rx, ry) = (x - r.region.x, y - r.region.y);
+                    if rx < 0 || ry < 0 || rx >= p.w as i32 || ry >= p.h as i32 {
+                        continue;
+                    }
+                    let i = ((ry * p.w as i32 + rx) * 4 + 3) as usize;
+                    if p.pixels[i] > 0 || p.ground.get(i).is_some_and(|a| *a > 0) {
+                        n += 1;
+                    }
+                }
+            }
+            (n, r.footprint)
+        };
+        let (n, footprint) = covered(vec![number]);
+        assert_eq!(n, 0, "守る箱の画素は消さない・訳を重ねない");
+        assert!(!intersects(footprint, number), "訳は数の箱に掛からない: {footprint:?} {number:?}");
+        // 守らなければ（前の作り）、消す箱が数まで伸びる
+        assert!(covered(Vec::new()).0 > 0, "守る箱が無ければ数も消していた");
+    }
+
+    #[test]
     fn normal_renders_a_fitting_label_only_once() {
         let paint = Paint::new().unwrap();
         let b = line("Settings", Rect { x: 100, y: 100, w: 100, h: 20 });
@@ -1127,6 +1233,7 @@ mod tests {
             obstacles: &b.lines,
             occupied: &[],
             previous: None,
+            family: None,
             options: &Options::default(),
             tries: 0,
             grab: &grab,
@@ -1169,6 +1276,7 @@ mod tests {
                 obstacles: &b.lines,
                 occupied: &occupied,
                 previous: None,
+                family: None,
                 options: &Options::default(),
                 tries: 0,
                 grab: &grab,
@@ -1212,6 +1320,7 @@ mod tests {
             obstacles: &b.lines,
             occupied: &occupied,
             previous: None,
+            family: None,
             options: &Options::default(),
             tries: 0,
             grab: &grab,
@@ -1285,6 +1394,8 @@ mod tests {
                 bg: None,
                 ocr: true,
                 clip: Some(img.bounds()),
+                guard: Vec::new(),
+                words: Vec::new(),
                 hints: row["hints"]
                     .as_array()
                     .map(|hints| {
@@ -1338,6 +1449,7 @@ mod tests {
                 obstacles: &obstacles,
                 occupied: &occupied,
                 previous: None,
+                family: None,
                 options: &opts,
                 tries: 0,
                 grab: &grab,
@@ -1457,6 +1569,22 @@ mod tests {
     }
 
     #[test]
+    fn an_ocr_box_does_not_grow_over_an_icon_of_another_darkness() {
+        // 明るい地に黒い「字」（x 10..60）と、すぐ右（間 5 px）に茶色のアイコン（x 65..85）
+        let (w, h) = (120usize, 30usize);
+        let mut px = vec![220u8; w * h * 4];
+        for y in 8..22 {
+            for x in (10..60).filter(|x| x % 5 < 2) {
+                px[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[30, 30, 30]);
+            }
+            for x in 65..85 {
+                px[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[70, 110, 150]);
+            }
+        }
+        assert_eq!(extend_right(&px, w, (10, 6, 60, 24), 9, w), (10, 6, 60, 24));
+    }
+
+    #[test]
     fn an_ocr_box_grows_over_a_last_word_that_the_ocr_missed() {
         // 白地に黒い「字」: 行の箱は x 10..60、読み落とした語が x 66..80（間 6 px）、離れた別の物が x 120..130
         let (w, h) = (160usize, 30usize);
@@ -1522,6 +1650,7 @@ mod tests {
                     occupied: &[source],
                     // 前回の大きな箱も、切り替えたあとの設定を守る。
                     previous: Some(Rect { x: 200, y: 200, w: 200, h: 100 }),
+                    family: None,
                     options: &opts,
                     tries: 0,
                     grab: &grab,
@@ -1569,6 +1698,7 @@ mod tests {
             obstacles: &[source, health_money],
             occupied: &[shown_elsewhere],
             previous: None,
+            family: None,
             options: &opts,
             tries: 0,
             grab: &grab,
@@ -1603,6 +1733,7 @@ mod tests {
             obstacles: &[],
             occupied: &[],
             previous: None,
+            family: None,
             options: &opts,
             tries: 0,
             grab: &grab,
@@ -1640,6 +1771,7 @@ mod tests {
             obstacles: &b.lines,
             occupied: &[],
             previous: None,
+            family: None,
             options: &opts,
             tries: 0,
             grab: &screen,

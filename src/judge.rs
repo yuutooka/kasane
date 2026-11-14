@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         let lines = [crate::k2::ReadLine { baseline: [[0.0, 0.0], [1.0, 0.0]], x_height: 8.0 }; 2];
         let read =
-            |text: &str| crate::k2::Reading { text: text.into(), conf: vec![1.0; text.chars().count()], runs: 1 };
+            |text: &str| crate::k2::Reading { text: text.into(), conf: vec![1.0; text.chars().count()], runs: 1, ..Default::default() };
         // R1 が使えなければ、そのまま
         assert_eq!(confirm_english(&mut found, &lines, |_| None), 0);
         assert_eq!(found.len(), 2);

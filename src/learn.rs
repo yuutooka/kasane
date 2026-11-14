@@ -342,6 +342,8 @@ mod tests {
             bg: None,
             ocr,
             clip: None,
+            guard: Vec::new(),
+            words: Vec::new(),
             hints: Vec::new(),
         }
     }

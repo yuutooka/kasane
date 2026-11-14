@@ -152,6 +152,17 @@ pub enum Style {
     Note,
 }
 
+/// W1 の見立てで訳を隠すのをやめる決め方（settings.json の `w1_veto`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum W1Veto {
+    /// 使わない（字が変わって見えたら、今までどおり隠す）
+    Off,
+    /// 箱の升の面積の半分以上が「変わっていない・背景だけ」なら隠さない
+    Major,
+    /// 箱の升が全部「変わっていない・背景だけ」のときだけ隠さない
+    All,
+}
+
 /// 字が動いたときの付いていき方（settings.json の `motion`。architecture-next §17.3）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -165,13 +176,16 @@ pub enum Motion {
     PredictSoft,
     /// 先読み（前の作り）: 届いた間隔で速さを測り、つなぐ時間の 8 割ぶん先まで進んで、届かなければ戻る
     PredictOld,
+    /// 先読み・流れるように: 先読みと同じ見立てで、位置だけでなく速さもつないで乗り換える（新しい位置が届くたびに
+    /// 向きを急に変えない。止まるときも、速さを落としながら実際の位置へ寄る）。がくつきがいちばん少ない
+    Flow,
     /// すぐ次の位置へ跳ぶ（前の作り）
     Jump,
 }
 
 impl Motion {
-    pub const ALL: [Motion; 5] =
-        [Motion::Smooth, Motion::Predict, Motion::PredictSoft, Motion::PredictOld, Motion::Jump];
+    pub const ALL: [Motion; 6] =
+        [Motion::Smooth, Motion::Predict, Motion::PredictSoft, Motion::PredictOld, Motion::Flow, Motion::Jump];
 
     /// settings.json の名前。
     pub fn name(self) -> &'static str {
@@ -180,6 +194,7 @@ impl Motion {
             Motion::Predict => "predict",
             Motion::PredictSoft => "predict_soft",
             Motion::PredictOld => "predict_old",
+            Motion::Flow => "flow",
             Motion::Jump => "jump",
         }
     }
@@ -190,7 +205,7 @@ impl Motion {
 
     /// 撮った時刻で先読みする（止まったと分かったら戻す）か。
     pub fn by_capture_time(self) -> bool {
-        matches!(self, Motion::Predict | Motion::PredictSoft)
+        matches!(self, Motion::Predict | Motion::PredictSoft | Motion::Flow)
     }
 }
 
@@ -268,6 +283,16 @@ pub struct Options {
     /// （標準は切）
     pub peek: bool,
     pub peek_after_ms: u64,
+    /// W1（見る係）の見立てで、訳を隠すのをやめるか（`w1_veto`: off / major / all。標準は all）。字が変わって見えた訳でも、
+    /// W1 が箱の升を「変わっていない・背景だけ」と見たら、隠さずに待ち（`HOLD_FOR`）、読み直しで確かめる。
+    /// all = 箱の升が全部そう見えたときだけ（見落としが少ない）、major = 面積の半分以上
+    pub w1_veto: W1Veto,
+    /// ホットキーで窓を選ぶとき、カーソルの下にあっても飛ばして、その下の窓を選ぶプロセス（`pick_skip`、小文字）。
+    /// kasane 自身・クリックが透ける窓・最前面の重ね窓（ほかのアプリのオーバーレイ）は、書かなくても飛ばす
+    pub pick_skip: Vec<String>,
+    /// 和文の書体（`font`）: 空か "auto" なら元の字から選ぶ（look/typeset.rs の `map_family`）。書体の名前
+    /// （"Yu Mincho"・"BIZ UDPGothic" など、この PC に入っている物）なら、どの訳もその書体で描く
+    pub font: String,
     /// 開発用: K2 の形状を使って単行の傾斜描画を試す。
     pub tilted_text: bool,
     /// 開発用の審判（judge.rs）: 訳を重ねた画面を K2 で見て、おかしそうな画面を残す（標準は切ってある。`capture` も要る）
@@ -355,6 +380,9 @@ impl Default for Options {
             context: true,
             peek: false,
             peek_after_ms: 600,
+            w1_veto: W1Veto::All,
+            pick_skip: Vec::new(),
+            font: String::new(),
             tilted_text: false,
             judge: false,
             all_out: false,
@@ -420,6 +448,20 @@ pub fn load_options() -> Options {
         context: v["context"].as_bool().unwrap_or(d.context),
         peek: v["peek"].as_bool().unwrap_or(d.peek),
         peek_after_ms: v["peek_after_ms"].as_u64().unwrap_or(d.peek_after_ms).clamp(100, 5000),
+        pick_skip: v["pick_skip"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_lowercase)).collect())
+            .unwrap_or(d.pick_skip),
+        w1_veto: match v["w1_veto"].as_str() {
+            Some("off") => W1Veto::Off,
+            Some("major") => W1Veto::Major,
+            Some("all") => W1Veto::All,
+            _ => d.w1_veto,
+        },
+        font: match v["font"].as_str().map(str::trim) {
+            Some(f) if !f.eq_ignore_ascii_case("auto") => f.to_string(),
+            _ => d.font,
+        },
         tilted_text: v["tilted_text"].as_bool().unwrap_or(d.tilted_text),
         judge: v["judge"].as_bool().unwrap_or(d.judge) || std::env::var_os("KASANE_JUDGE").is_some(),
         all_out: v["all_out"].as_bool().unwrap_or(d.all_out),

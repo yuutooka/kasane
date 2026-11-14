@@ -120,6 +120,16 @@ public sealed partial class DisplayPage : UserControl
         Bind.Toggle(MatchSize, "match_original_size", false);
         MatchSize.Toggled += (_, _) => ShowScale();
 
+        // 和文の書体（本体の `font`）。この PC に入っている日本語の書体だけを、その書体で見せる
+        var fonts = JapaneseFonts.Installed(Live.Str(Live.Settings, "font", "auto"));
+        for (var i = 0; i < fonts.Count; i++)
+        {
+            var item = new ComboBoxItem { Content = fonts[i].Label };
+            if (i > 0) item.FontFamily = new Microsoft.UI.Xaml.Media.FontFamily(fonts[i].Id); // 「自動」はパネルの書体のまま
+            FontChoice.Items.Add(item);
+        }
+        Bind.Choice(FontChoice, "font", fonts.Select(f => f.Id).ToArray(), "auto");
+
         Bind.Toggle(Shrink, "shrink", true, fit: true);
         Shrink.Toggled += (_, _) => MinScaleRow.IsEnabled = Shrink.IsOn;
         Bind.Slider(MinScale, "min_scale", 0.7, 0.01, fit: true,
@@ -129,7 +139,7 @@ public sealed partial class DisplayPage : UserControl
         Bind.Choice(Fallback, "fallback", ["normal", "note", "english", "here"], "normal", fit: true);
     }
 
-    static readonly string[] MotionIds = ["smooth", "predict", "predict_soft", "predict_old", "jump"];
+    static readonly string[] MotionIds = ["smooth", "predict", "predict_soft", "predict_old", "flow", "jump"];
 
     static readonly string[] MotionNotes =
     [
@@ -137,6 +147,7 @@ public sealed partial class DisplayPage : UserControl
         "速さを測って先回りします。最も遅れず、急に止まると少し行き過ぎます。",
         "表示の遅れの分だけ先回りし、行き過ぎやがくつきが少ない動きです。",
         "前の作りの先読みです。新しい先読みと比べるためのものです。",
+        "先読みと同じ見立てで、向きや速さを急に変えずに乗り換えます。がくつきがいちばん少ない動きです。",
         "原文が動いたら、すぐその位置へ移します。",
     ];
 

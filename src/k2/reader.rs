@@ -115,11 +115,14 @@ pub fn inputs(crop: &[u8], cw: usize) -> (Vec<Vec<f32>>, Vec<usize>) {
 }
 
 /// 窓ごとの出力（[字の数, 128] の logits。並びは [字][時刻]）を、時刻ごとに「窓の端からいちばん遠い窓」の物でつなぎ、
-/// CTC の貪欲な復号をする。戻り値は文と、字ごとの確からしさ。
-pub fn decode(outs: &[Vec<f32>], starts: &[usize], classes: usize, charset: &[char]) -> (String, Vec<f32>) {
+/// CTC の貪欲な復号をする。戻り値は文と、字ごとの確からしさと、字ごとの位置（正面に直した行の px。字が出た時刻の
+/// 続きの真ん中 × 時刻 1 つの幅 `STEP`。設計 wave3 §1: 出力の列 × 入力の幅 ÷ 列の数）。
+pub fn decode(outs: &[Vec<f32>], starts: &[usize], classes: usize, charset: &[char]) -> (String, Vec<f32>, Vec<f32>) {
     let steps = LINE_W / STEP;
     let total = starts.last().map_or(steps, |s| s / STEP + steps);
     let (mut text, mut conf, mut prev) = (String::new(), Vec::<f32>::new(), 0usize);
+    // 字ごとの、出た時刻の始めと終わり
+    let mut span: Vec<(usize, usize)> = Vec::new();
     for t in 0..total {
         // この時刻を受け持つ窓（窓の端からいちばん遠い物）
         let pick = starts
@@ -140,15 +143,28 @@ pub fn decode(outs: &[Vec<f32>], starts: &[usize], classes: usize, charset: &[ch
             if let Some(ch) = charset.get(best - 1) {
                 text.push(*ch);
                 conf.push(p);
+                span.push((t, t));
             }
         } else if best == prev && best != 0 {
             if let Some(c) = conf.last_mut() {
                 *c = c.max(p);
             }
+            if let Some(s) = span.last_mut() {
+                s.1 = t;
+            }
         }
         prev = best;
     }
-    (text, conf)
+    let cols = span.into_iter().map(|(a, b)| (a + b + 1) as f32 / 2.0 * STEP as f32).collect();
+    (text, conf, cols)
+}
+
+/// 正面に直した行の x（px）を、窓の絵の座標の、ベースラインの上の点の x に戻す（`rectify` の逆）。
+pub fn window_x(base: [[f32; 2]; 2], xh: f32, x: f32) -> f32 {
+    let (dx, dy) = (base[1][0] - base[0][0], base[1][1] - base[0][1]);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+    let s = LINE_H as f32 / (2.15 * xh.max(1e-3));
+    base[0][0] + x / s * dx / len
 }
 
 #[cfg(test)]
@@ -173,10 +189,15 @@ mod tests {
             let c = seq.get(t).copied().unwrap_or(0);
             o[c * steps + t] = 5.0;
         }
-        let (text, conf) = decode(&[o], &[0], 3, &['a', 'b']);
+        let (text, conf, cols) = decode(&[o], &[0], 3, &['a', 'b']);
         assert_eq!(text, "aab");
         assert_eq!(conf.len(), 3);
         assert!(conf.iter().all(|c| *c > 0.9));
+        // 字の位置: 時刻 0〜1・3・4〜5 の真ん中 × 4 px
+        assert_eq!(cols, vec![4.0, 14.0, 20.0]);
+        // 窓の座標へ: x 高さ 10 の水平な行（1 px = 21.5 / 32 窓の px）、左端 100
+        let x = window_x([[100.0, 40.0], [300.0, 40.0]], 10.0, 32.0);
+        assert!((x - 121.5).abs() < 1e-3);
     }
 
     #[test]

@@ -132,6 +132,7 @@ fn check(out: &Path, rep: &mut Report) -> Result<(), String> {
             ground: Vec::new(),
             recipe: None,
             spilled: false,
+            look: None,
             fit: "capture check".into(),
             ink: Vec::new(),
         },

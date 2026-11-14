@@ -77,14 +77,14 @@ impl Collector {
         }
     }
 
-    /// 窓の絵を縮めて足す（貯める設定のときだけ呼ぶ。1920x1080 で 3 ms ほど）。
-    pub fn push(&mut self, bgra: &[u8], w: usize, h: usize) {
-        let fit = Fit::of(w, h);
+    /// 縮めた窓の絵（`watcher::Shrinker` の物）を足す（貯める設定のときだけ呼ぶ。見張りが 1 フレームに 1 回だけ縮めて、
+    /// W1 の見立てと分け合う）。
+    pub fn push_small(&mut self, fit: Fit, small: Vec<u8>) {
         if self.fit != Some(fit) || self.last_frame.is_none_or(|t| t.elapsed() > GAP) {
             self.frames.clear();
         }
         (self.fit, self.last_frame) = (Some(fit), Some(Instant::now()));
-        self.frames.push(watcher::shrink(bgra, w, h, fit));
+        self.frames.push(small);
         if self.frames.len() > 3 {
             self.frames.remove(0);
         }
@@ -183,11 +183,12 @@ impl Collector {
     }
 }
 
-/// 貯めた物が上限を超えていれば、古い物から消す。
+/// 貯めた物が上限を超えていれば、古い物から消す。`_` で始まるフォルダ（学び係が学びに使った組を移す `_kept` など）
+/// は消さず、上限にも数えない。
 fn trim(root: &std::path::Path) {
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     let Ok(apps) = std::fs::read_dir(root) else { return };
-    for app in apps.flatten() {
+    for app in apps.flatten().filter(|a| !a.file_name().to_string_lossy().starts_with('_')) {
         let Ok(entries) = std::fs::read_dir(app.path()) else { continue };
         for e in entries.flatten() {
             if let Ok(m) = e.metadata() {

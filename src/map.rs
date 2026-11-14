@@ -143,14 +143,32 @@ pub struct Placement {
     pub moved_at: Option<Instant>,
     /// 字が少しだけ変わって見えたが、隠さずに待っている（読み直しで同じ文と分かれば、その場で描き直す）
     pub held_at: Option<Instant>,
+    /// 描いたときと形が違って見えた読み（1 回だけでは組み直さない。次の読みも同じ形なら組み直す: `confirm_retypeset`）
+    pub resize_seen: Option<UiaBlock>,
     /// 描いた地（BGRA、premultiplied、`region` の大きさ）。地を作り直したら差し替える（開発用の書き出し:
     /// `kasane probe --ground` の erased.png）
     pub ground: Vec<u8>,
+    /// これまでに動かした量の合計（`move_by`）。描き手が描き直している間に動いた分を、描き上がった絵に足す
+    pub shift: (i32, i32),
 }
 
 impl Placement {
     pub fn needs_retypeset(&self, next: &UiaBlock, scale: f32) -> bool {
         !self.note && ((self.raster_scale - scale).abs() > 0.001 || self.block.raster_changed(next))
+    }
+
+    /// 組み直すと決めてよいか（`needs_retypeset` のとき）。書体・色・行の数・DPI が変わった、UIA で読んだ字の形が
+    /// 変わったなら、すぐ。OCR で読んだ字の箱が変わって見えただけなら、続けて 2 回、同じ形に見えたときだけ
+    /// （OCR の箱は読むたびに数 px ゆれる。1 回の読みで組み直すと、同じ文の字の大きさが跳ねていた: 記録では、同じ文の
+    /// 大きさの見立てが 1.5 倍以上ぶれた文が 3 割。docs/review-speed-quality-model-2026-11-12.md §3）。
+    pub fn confirm_retypeset(&mut self, next: &UiaBlock, scale: f32) -> bool {
+        let hard = (self.raster_scale - scale).abs() > 0.001 || self.block.raster_kind_changed(next) || !next.ocr;
+        if hard || self.resize_seen.as_ref().is_some_and(|seen| !seen.raster_changed(next)) {
+            self.resize_seen = None;
+            return true;
+        }
+        self.resize_seen = Some(next.clone());
+        false
     }
 
     /// 表示・監視・次の配置判定で使う位置を、同じ移動量で更新する。
@@ -163,6 +181,7 @@ impl Placement {
         self.rel.y += dy;
         self.block.move_lines(dx, dy);
         self.moved_at = Some(Instant::now());
+        self.shift = (self.shift.0 + dx, self.shift.1 + dy);
     }
 }
 
@@ -391,6 +410,8 @@ mod tests {
             bg: None,
             ocr: false,
             clip: None,
+            guard: Vec::new(),
+            words: Vec::new(),
             hints: Vec::new(),
         }
     }

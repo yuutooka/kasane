@@ -2045,6 +2045,8 @@ pub fn motion_bench(args: &[String]) -> i32 {
     let mut per = vec![(0usize, 0usize); originals.len()];
     // 止まっている間の、動いていた向きに対する差（負 = 字より手前に残っている）
     let mut behind: Vec<f32> = Vec::new();
+    // 1 回の合成のあいだの動きの、字との差（px）
+    let mut jerks: Vec<f32> = Vec::new();
     // (時刻, 行, 訳の位置, 訳の基準 = 出した位置 − 出したときの行のずれ)
     let mut lagged: Vec<(i64, usize, (f32, f32), (f32, f32))> = Vec::new();
     let sub = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0, a.1 - b.1);
@@ -2077,6 +2079,14 @@ pub fn motion_bench(args: &[String]) -> i32 {
                 }
             }
             lagged.push((at, j, p, base));
+            // がくつき: 1 回の合成（1/60 秒）のあいだの動きが、字の動きとどれだけ違うか（px）。位置の差が同じでも、
+            // 訳が急に向きや速さを変えると大きくなる
+            let before = at - 166_667;
+            if let Some(q0) = pos(key, container, rel, origin, before) {
+                let (o0, o1) = (offset(j, before), offset(j, at));
+                let step_err = sub(sub(p, q0), sub(o1, o0));
+                jerks.push(len(step_err));
+            }
         }
     }
     // 遅れ（ms）: 訳の位置が、何 ms 前の字の位置にいちばん近いか
@@ -2115,13 +2125,14 @@ pub fn motion_bench(args: &[String]) -> i32 {
     let hides = events.iter().filter(|e| matches!(e, MotionEvent::Pause { paused: true, .. })).count();
     println!(
         "motion={} all_out={} {profile} speed={speed:.0}px/s: 見えていた {:.0}% | 動いている間の差 {} px | 止まった後の差 {} px | \
-         行き過ぎ {overshoot:.0} px・止まった後の向きつきの差の平均 {:+.1} px | 遅れ {lag_ms} ms | 動かした {glides} 回・隠した {hides} 回・出し直し {reshows} 回（訳 {} 個、上から見えていた {}%）",
+         行き過ぎ {overshoot:.0} px・止まった後の向きつきの差の平均 {:+.1} px | 遅れ {lag_ms} ms | がくつき {} px/コマ | 動かした {glides} 回・隠した {hides} 回・出し直し {reshows} 回（訳 {} 個、上から見えていた {}%）",
         motion.name(),
         u8::from(all_out),
         seen as f32 / all.max(1) as f32 * 100.0,
         q(&mut moving),
         q(&mut stopped),
         behind.iter().sum::<f32>() / behind.len().max(1) as f32,
+        q(&mut jerks),
         originals.len(),
         per.iter().map(|(s, a)| format!("{:.0}", *s as f32 / (*a).max(1) as f32 * 100.0)).collect::<Vec<_>>().join("/")
     );

@@ -656,12 +656,12 @@ fn log_motion(e: MotionEvent) {
     }
 }
 
-/// 位置の曲線（1 つの向き）。区間 i は `segs[i].0` 秒から始まり、値 = c0 + c1·s + c2·s²（s は区間の始まりからの秒）。
+/// 位置の曲線（1 つの向き）。区間 i は `segs[i].0` 秒から始まり、値 = c0 + c1·s + c2·s² + c3·s³（s は区間の始まりからの秒）。
 /// `end` 秒からは `last` にとどまる。DComp のアニメーションと、動きの試しの記録（見えていた位置の計算）の両方に使う
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Curve {
     n: usize,
-    segs: [(f64, f32, f32, f32); 4],
+    segs: [(f64, f32, f32, f32, f32); 4],
     end: f64,
     last: f32,
 }
@@ -673,10 +673,33 @@ impl Curve {
     }
 
     fn push(&mut self, begin: f64, c0: f32, c1: f32, c2: f32) {
+        self.push3(begin, c0, c1, c2, 0.0);
+    }
+
+    fn push3(&mut self, begin: f64, c0: f32, c1: f32, c2: f32, c3: f32) {
         if self.n < self.segs.len() {
-            self.segs[self.n] = (begin, c0, c1, c2);
+            self.segs[self.n] = (begin, c0, c1, c2, c3);
             self.n += 1;
         }
+    }
+
+    /// 位置 `a`・速さ `u`（px/秒）から、`dur` 秒かけて位置 `b`・速さ `v` へ、位置も速さもつながる 3 次の区間を
+    /// `begin` 秒から足す。
+    fn hermite(&mut self, begin: f64, a: f32, u: f32, b: f32, v: f32, dur: f64) {
+        let (t, d) = (dur as f32, b - a);
+        self.push3(begin, a, u, (3.0 * d - (2.0 * u + v) * t) / (t * t), (-2.0 * d + (u + v) * t) / (t * t * t));
+    }
+
+    /// 始めてから `t` 秒の速さ（px/秒）。区間が終わっていれば 0。
+    fn vel(&self, t: f64) -> f32 {
+        if self.n == 0 || t >= self.end {
+            return 0.0;
+        }
+        let t = t.max(0.0);
+        let i = (0..self.n).rev().find(|&i| self.segs[i].0 <= t).unwrap_or(0);
+        let (b, _, c1, c2, c3) = self.segs[i];
+        let s = (t - b) as f32;
+        c1 + 2.0 * c2 * s + 3.0 * c3 * s * s
     }
 
     /// `a` から `b` へ `dur` 秒でゆっくり止まる（2 次）区間を `begin` 秒から足す。
@@ -692,9 +715,9 @@ impl Curve {
         }
         let t = t.max(0.0);
         let i = (0..self.n).rev().find(|&i| self.segs[i].0 <= t).unwrap_or(0);
-        let (b, c0, c1, c2) = self.segs[i];
+        let (b, c0, c1, c2, c3) = self.segs[i];
         let s = (t - b) as f32;
-        c0 + c1 * s + c2 * s * s
+        c0 + c1 * s + c2 * s * s + c3 * s * s * s
     }
 
     /// visual の位置に当てる（区間が無ければすぐその値に）。
@@ -709,8 +732,8 @@ impl Curve {
         }
         unsafe {
             let anim = dcomp.CreateAnimation()?;
-            for &(b, c0, c1, c2) in &self.segs[..self.n] {
-                anim.AddCubic(b, c0, c1, c2, 0.0)?;
+            for &(b, c0, c1, c2, c3) in &self.segs[..self.n] {
+                anim.AddCubic(b, c0, c1, c2, c3)?;
             }
             anim.End(self.end, self.last)?;
             set(Some(&anim), self.last);
@@ -751,6 +774,14 @@ impl Glide {
         let Some(t0) = self.t0 else { return self.to };
         let t = now.saturating_duration_since(t0).as_secs_f64();
         (self.x.at(t), self.y.at(t))
+    }
+
+    /// 時刻 `now` に見えている速さ（px/秒。止まっていれば 0）。
+    fn vel(&self, now: Instant) -> (f32, f32) {
+        let Some(t0) = self.t0 else { return (0.0, 0.0) };
+        let t = now.saturating_duration_since(t0).as_secs_f64();
+        let cap = |v: f32| v.clamp(-FLOW_MAX_SPEED, FLOW_MAX_SPEED);
+        (cap(self.x.vel(t)), cap(self.y.vel(t)))
     }
 
     /// 撮った時刻 `at` に `to` にあったと覚える（古い物・窓より前の物は捨てる）。
@@ -842,6 +873,47 @@ fn predict_curve_with(from: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32, 
     c
 }
 
+/// 流れるような先読み（`flow`）: 見えている位置から先読みの道へ、位置も速さもつないで移る長さ（2〜3 回の合成）。
+/// 先読み（`predict`）は 1 回の合成のうちに直線で乗り換えるので、新しい位置が届くたびに速さが跳ね、がくんと見える
+const FLOW_CONVERGE_S: f64 = 0.033;
+/// 流れるような先読み: 次の位置が届かないまま進み終えてから、実際の位置へ戻り始めるまでと、戻る長さ
+const FLOW_BACK_AFTER_S: f64 = 0.04;
+const FLOW_BACK_S: f64 = 0.12;
+/// 流れるような先読み: 止まったと分かったとき、実際の位置へ寄る長さ（速さをつないで寄るので、戻りが跳ねない）
+const FLOW_SETTLE_S: f64 = 0.06;
+/// 流れるような先読み: 速さが分からないとき（動き出し）に、行き先へ寄る長さ
+const FLOW_FIRST_S: f64 = 0.07;
+const FLOW_MAX_SPEED: f32 = 6000.0;
+
+/// 流れるような先読みの 1 つの向きの曲線: いま `from` に、速さ `u`（px/秒）で見えている。撮った時刻に `to` にあり、
+/// 速さ `v`、撮ってから画面に出るまで `h` 秒。次の絵が届くはずの頃（`coast` 秒）まで、速さを落としながら進む。
+/// 先読みの量は `cap` px まで。次の位置が届かなければ、少し待って、ゆっくり実際の位置へ戻る。
+fn flow_curve(from: f32, u: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32) -> Curve {
+    let lead = |t: f64| (v * (h + t) as f32).clamp(-cap, cap);
+    let mut c = Curve::default();
+    // 先読みの道へ: 位置も速さもつなぐ（先読みの量が上限なら、そこでは止まる）
+    let (l1, t1) = (lead(FLOW_CONVERGE_S), FLOW_CONVERGE_S);
+    let v1 = if l1.abs() >= cap { 0.0 } else { v };
+    c.hermite(0.0, from, u, to + l1, v1, t1);
+    // その先: 次の絵が届くはずの頃まで、速さを 0 まで落としながら進む（止まったのなら、自然に止まって見える）
+    // 進む量は、速さを保ったときの 3 分の 1（止まりかけで行き過ぎない。速さは 0 へなめらかに落ちる）
+    let d = coast.clamp(0.016, 0.05);
+    let l2 = (l1 + v1 * d as f32 / 3.0).clamp(-cap, cap);
+    c.hermite(t1, to + l1, v1, to + l2, 0.0, d);
+    let t2 = t1 + d;
+    if l2.abs() < 0.01 {
+        c.end = t2;
+        c.last = to;
+        return c;
+    }
+    // 次の位置が届かなければ（止まった・絵が来ない）、少し待って、ゆっくり実際の位置へ戻る
+    c.push(t2, to + l2, 0.0, 0.0);
+    c.hermite(t2 + FLOW_BACK_AFTER_S, to + l2, 0.0, to, 0.0, FLOW_BACK_S);
+    c.end = t2 + FLOW_BACK_AFTER_S + FLOW_BACK_S;
+    c.last = to;
+    c
+}
+
 /// 曲線を `vs` に当てる。
 fn apply_glide(dcomp: &IDCompositionDesktopDevice, vs: &[&IDCompositionVisual2], g: &Glide) -> Result<()> {
     for v in vs {
@@ -882,6 +954,7 @@ fn glide(
         return apply_glide(dcomp, vs, g);
     }
     let from = g.at(now);
+    let speed = g.vel(now);
     let gap = g.last.map(|l| now.duration_since(l).as_secs_f64());
     let going = gap.is_some_and(|s| s < GLIDE_GAP_S);
     let mut next = Glide { t0: Some(now), to, last: Some(now), ..Default::default() };
@@ -894,6 +967,13 @@ fn glide(
             let age = ((crate::lag::now_100ns() - at) as f64 / 1e7).max(0.0);
             let h = (age + until_next).min(PREDICT_MAX_S);
             let s = scale.max(1.0);
+            if motion == Motion::Flow {
+                let (coast, cap) = (gap.clamp(0.008, 0.05), GLIDE_LEAD_PX * s);
+                next.x = flow_curve(from.0, speed.0, to.0, v.0, h, coast, cap);
+                next.y = flow_curve(from.1, speed.1, to.1, v.1, h, coast, cap);
+                *g = next;
+                return apply_glide(dcomp, vs, g);
+            }
             // 先読み: 次の絵が届くはずの頃まで進む（届かなければ、そこで待つ）。やわらか: 画面に出るまでの分だけ先に
             // 置き、それ以上は進まない（先読みは半分まで・2 回の合成でつなぐ）
             let (coast, cap, conv) = if motion == Motion::PredictSoft {
@@ -906,6 +986,16 @@ fn glide(
             *g = next;
             return apply_glide(dcomp, vs, g);
         }
+    }
+    if motion == Motion::Flow {
+        // 速さがまだ分からない（動き出し）: 行き先へ、速さをつないで寄る
+        for (c, a, u, b) in [(&mut next.x, from.0, speed.0, to.0), (&mut next.y, from.1, speed.1, to.1)] {
+            c.hermite(0.0, a, u, b, 0.0, FLOW_FIRST_S);
+            c.end = FLOW_FIRST_S;
+            c.last = b;
+        }
+        *g = next;
+        return apply_glide(dcomp, vs, g);
     }
     let dur = if going { gap.unwrap_or(0.0).clamp(GLIDE_MIN_S, GLIDE_MAX_S) } else { 0.06 };
     if motion == Motion::PredictOld && going {
@@ -948,6 +1038,18 @@ fn settle(dcomp: &IDCompositionDesktopDevice, vs: &[&IDCompositionVisual2], g: &
         return Ok(false);
     }
     let mut next = Glide { t0: Some(now), to, ..Default::default() };
+    if crate::panel::options().motion == Motion::Flow {
+        // 流れるような先読み: いまの速さをつないだまま、実際の位置へ寄る（30 ms で戻すと、戻りが跳ねて見える）
+        let speed = g.vel(now);
+        for (c, a, u, b) in [(&mut next.x, from.0, speed.0, to.0), (&mut next.y, from.1, speed.1, to.1)] {
+            c.hermite(0.0, a, u, b, 0.0, FLOW_SETTLE_S);
+            c.end = FLOW_SETTLE_S;
+            c.last = b;
+        }
+        *g = next;
+        apply_glide(dcomp, vs, g)?;
+        return Ok(true);
+    }
     for (c, a, b) in [(&mut next.x, from.0, to.0), (&mut next.y, from.1, to.1)] {
         c.ease(0.0, a, b, SETTLE_S);
         c.end = SETTLE_S;
@@ -1979,6 +2081,26 @@ fn fade(dcomp: &IDCompositionDesktopDevice, v: &IDCompositionVisual3, from: f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_flowing_prediction_keeps_position_and_speed_continuous() {
+        // 見えている位置 100・速さ −200 px/秒（前の曲線の途中）。字は撮った時刻に 120 にあり、600 px/秒で動いている
+        let c = flow_curve(100.0, -200.0, 120.0, 600.0, 0.02, 0.03, 24.0);
+        assert!((c.at(0.0) - 100.0).abs() < 1e-3 && (c.vel(0.0) + 200.0).abs() < 1e-2);
+        // 区間の境目で、位置も速さも跳ねない
+        for i in 1..c.n {
+            let t = c.segs[i].0;
+            assert!((c.at(t - 1e-5) - c.at(t + 1e-5)).abs() < 0.05, "位置 {i}");
+            assert!((c.vel(t - 1e-5) - c.vel(t + 1e-5)).abs() < 20.0, "速さ {i}: {} {}", c.vel(t - 1e-5), c.vel(t + 1e-5));
+        }
+        // 先読みの量は上限まで、届かなければ実際の位置へ戻って止まる
+        let most = (0..400).map(|k| c.at(k as f64 * 0.001)).fold(f32::MIN, f32::max);
+        assert!(most <= 120.0 + 24.0 + 0.5, "{most}");
+        assert_eq!((c.at(c.end + 0.1), c.vel(c.end + 0.1)), (120.0, 0.0));
+        // 止まっている字（速さ 0）なら、その位置へ寄るだけ
+        let still = flow_curve(118.0, 0.0, 120.0, 0.0, 0.02, 0.03, 24.0);
+        assert!((still.at(0.2) - 120.0).abs() < 1e-3);
+    }
 
     #[test]
     fn a_curve_follows_its_pieces_and_then_stays() {

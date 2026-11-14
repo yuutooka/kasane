@@ -86,7 +86,7 @@ fn to_rgb(bgra: &[u8], w: u32, h: u32, half: bool) -> (Vec<u8>, u32, u32) {
 }
 
 /// RGB を PNG に（速さ優先の縮め方）。
-fn encode(rgb: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+pub(crate) fn encode(rgb: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, w, h);
     enc.set_color(png::ColorType::Rgb);
@@ -98,7 +98,7 @@ fn encode(rgb: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
 }
 
 /// 窓の題名を残さないよう、残す名前はプロセス名だけ（英数字と . _ - 以外は _）。
-fn safe(s: &str) -> String {
+pub(crate) fn safe(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' }).collect()
 }
 

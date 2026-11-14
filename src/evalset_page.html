@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>kasane 物差し: 読みを選ぶ</title>
+<style>
+  body { font-family: "Yu Gothic UI", "Segoe UI", sans-serif; margin: 24px; background: #1e1f22; color: #e8e8e8; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px; }
+  .sub { color: #9aa0a6; font-size: 13px; margin-bottom: 16px; }
+  #img { display: block; height: 160px; width: auto; max-width: 100%; object-fit: contain; object-position: left; image-rendering: pixelated; border: 1px solid #444; background: #000; margin: 12px 0; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+  button { font: inherit; font-size: 16px; padding: 8px 14px; border-radius: 6px; border: 1px solid #555; background: #2b2d31; color: #e8e8e8; cursor: pointer; }
+  button:hover { background: #383a40; }
+  button .who { color: #9aa0a6; font-size: 12px; margin-right: 6px; }
+  button.cand { font-family: Consolas, "Cascadia Mono", monospace; }
+  input { font: 16px Consolas, "Cascadia Mono", monospace; padding: 8px; width: 28em; background: #111; color: #fff; border: 1px solid #555; border-radius: 6px; }
+  .keys { color: #9aa0a6; font-size: 12px; }
+  #done { font-size: 16px; margin-top: 24px; }
+</style>
+</head>
+<body>
+<h1>赤い枠の中の字を選んでください</h1>
+<div class="sub" id="progress">読み込み中…</div>
+<img id="img" alt="">
+<div class="row" id="cands"></div>
+<div class="row">
+  <input id="text" placeholder="どれも違えば、正しい字を打って Enter">
+  <button id="notext">字ではない（0）</button>
+  <button id="skip">あとで（S）</button>
+  <button id="back">ひとつ戻る（B）</button>
+</div>
+<div class="keys">1・2・3 = 候補を選ぶ。大文字小文字・記号も、見えているとおりに。枠が語の途中で切れていたら、枠の中に見えている字だけ。</div>
+<div id="done"></div>
+<script>
+let list = [], i = 0, history = [], done = 0, target = 400;
+const $ = id => document.getElementById(id);
+async function load() {
+  const r = await (await fetch('/api/todo')).json();
+  list = r.todo; done = r.done; target = r.target; i = 0; show();
+}
+function show() {
+  if (i >= list.length) {
+    $('img').style.display = 'none'; $('cands').innerHTML = '';
+    $('progress').textContent = `選んだ升 ${done}`;
+    $('done').textContent = '残りはありません。kasane eval score で数えられます。';
+    return;
+  }
+  const s = list[i];
+  $('img').style.display = 'block';
+  $('img').src = '/crop?key=' + s.key;
+  $('progress').textContent = `選んだ升 ${done} / 目標 ${target}（食い違った升 ${list.length} から、決まった無作為の順で）  ${s.app}`;
+  if (done >= target) $('done').textContent = `目標に届きました。kasane eval score で数えられます（続けても構いません）。`;
+  const seen = new Map();
+  [['A 全体OCR', s.a], ['B R1', s.b], ['C 拡大OCR', s.c]].forEach(([who, t]) => {
+    if (t === '') return;
+    if (seen.has(t)) seen.get(t).push(who); else seen.set(t, [who]);
+  });
+  const c = $('cands'); c.innerHTML = '';
+  let n = 1;
+  for (const [t, whos] of seen) {
+    const b = document.createElement('button');
+    b.className = 'cand';
+    b.innerHTML = `<span class="who">${n}. ${whos.join('・')}</span>`;
+    b.appendChild(document.createTextNode(t));
+    b.onclick = () => send('user', t);
+    b.dataset.n = n++;
+    c.appendChild(b);
+  }
+  $('text').value = '';
+  $('text').focus();
+}
+async function send(how, label) {
+  const s = list[i];
+  const r = await fetch('/api/label', { method: 'POST', body: JSON.stringify({ key: s.key, how, label }) });
+  if (!r.ok) { alert('書けませんでした'); return; }
+  history.push(i); done++; i++; show();
+}
+$('notext').onclick = () => send('not_text', '');
+$('skip').onclick = () => { history.push(i); i++; show(); };
+$('back').onclick = async () => {
+  if (!history.length) return;
+  i = history.pop();
+  await fetch('/api/label', { method: 'POST', body: JSON.stringify({ key: list[i].key, how: 'todo' }) });
+  show();
+};
+$('text').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && $('text').value.trim() !== '') { e.preventDefault(); send('user', $('text').value); }
+});
+document.addEventListener('keydown', e => {
+  if (document.activeElement === $('text') && $('text').value !== '') return;
+  const b = [...document.querySelectorAll('button.cand')].find(b => b.dataset.n === e.key);
+  if (b) { e.preventDefault(); b.click(); }
+  else if (e.key === '0') { e.preventDefault(); $('notext').click(); }
+  else if (e.key === 's' || e.key === 'S') { e.preventDefault(); $('skip').click(); }
+  else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); $('back').click(); }
+});
+load();
+</script>
+</body>
+</html>

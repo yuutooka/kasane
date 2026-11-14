@@ -133,6 +133,15 @@ fn median(v: &mut [f32]) -> f32 {
 pub type Bx = (usize, usize, usize, usize);
 
 pub fn residual_mask(img: &Rgb, inner: Bx) -> (Vec<u8>, [[f32; 3]; 3], f32, Vec<f32>) {
+    residual_mask_lines(img, inner, &[inner])
+}
+
+/// `residual_mask` に、行の箱 `lines`（範囲の座標）を渡す形。地は、行の真ん中の帯で字のすぐ左右に見えている色
+/// （`text_face`）の画素から当てはめる。分からなければ、範囲の縁から当てはめる（前の作り）。縁が別の面に乗っていても
+/// （一覧の帯の外の紙・選んだ行の外・ボタンの外）、字の乗っている面が地になる。縁にかかる別の面は字に数えない。
+/// 前は、帯より背の高い字の箱（2 行の項目・下に広げた箱）で、帯そのものや帯の外の紙を「字」に数え、字の大きさ・太さ・
+/// 縁取りの見立てと、消したあとの色が狂っていた（docs/review-speed-quality-model-2026-11-12.md §8）。
+pub fn residual_mask_lines(img: &Rgb, inner: Bx, lines: &[Bx]) -> (Vec<u8>, [[f32; 3]; 3], f32, Vec<f32>) {
     let (w, h) = (img.w, img.h);
     let k = 3usize;
     let ring: Vec<f32> = (0..w * h)
@@ -148,14 +157,30 @@ pub fn residual_mask(img: &Rgb, inner: Bx) -> (Vec<u8>, [[f32; 3]; 3], f32, Vec<
     let mut pl = fit_plane(img, &ring);
     let mut res: Vec<f32> = (0..w * h).map(|i| dist(img.px[i], plane_at(&pl, i % w, i / w))).collect();
     let mut rr: Vec<f32> = (0..w * h).filter(|&i| ring[i] > 0.0).map(|i| res[i]).collect();
-    let sigma = (1.4826 * median(&mut rr)).max(1.0);
-    let thr_bg = (3.0 * sigma).max(12.0);
+    let mut sigma = (1.4826 * median(&mut rr)).max(1.0);
+    let mut thr_bg = (3.0 * sigma).max(12.0);
+    // 字のすぐ左右に見えている色が分かれば、それを地にする（縁が別の面に乗っていても、2 つの面にまたがっていても、
+    // 字の乗っている面で当てはまる）。分からなければ（模様・写真の上）、縁から当てはめた面のまま
+    if let Some(face) = text_face(img, lines) {
+        let near: Vec<f32> = img.px.iter().map(|p| if dist(*p, face) < FACE_NEAR { 1.0 } else { 0.0 }).collect();
+        pl = fit_plane(img, &near);
+        res = (0..w * h).map(|i| dist(img.px[i], plane_at(&pl, i % w, i / w))).collect();
+        let mut rr: Vec<f32> = (0..w * h).filter(|&i| near[i] > 0.0).map(|i| res[i]).collect();
+        sigma = (1.4826 * median(&mut rr)).max(1.0);
+        thr_bg = (3.0 * sigma).max(12.0);
+    }
     let wbg: Vec<f32> = res.iter().map(|&r| if r < thr_bg { 1.0 } else { 0.0 }).collect();
     pl = fit_plane(img, &wbg);
     for i in 0..w * h {
         res[i] = dist(img.px[i], plane_at(&pl, i % w, i / w));
     }
     let thr = (3.0 * sigma).max(10.0);
+    // 範囲の縁にかかっている、地ではない平らな面（帯の外の紙が字の箱の上下に入っている・隣の面）は字ではない:
+    // 縁の画素から、同じ色（`FACE_NEAR` 以内）でつながっている所の残差を 0 にする（あとで縁の近くのしきい値を
+    // 下げるときにも拾わない）。字は箱の中にあって縁には届かず、届いても、つながるのは同じ色の所だけ
+    for i in flat_from_border(img, &res, thr) {
+        res[i] = 0.0;
+    }
     let (x0, y0, x1, y1) = inner;
     let (gx0, gy0, gx1, gy1) = (x0.saturating_sub(2), y0.saturating_sub(2), (x1 + 2).min(w), (y1 + 2).min(h));
     let m: Vec<u8> = (0..w * h)
@@ -165,6 +190,170 @@ pub fn residual_mask(img: &Rgb, inner: Bx) -> (Vec<u8>, [[f32; 3]; 3], f32, Vec<
         })
         .collect();
     (m, pl, sigma, res)
+}
+
+/// 地とみなす色の近さ（`text_face` で選んだ色からの距離）
+const FACE_NEAR: f32 = 16.0;
+
+/// 色の並びの中で、いちばん多い色（その近く `FACE_NEAR` の平均）と、その色の近くにある割合。
+fn dominant(px: &[[f32; 3]]) -> Option<([f32; 3], f32)> {
+    const B: usize = 16;
+    if px.len() < 8 {
+        return None;
+    }
+    let bin = |p: [f32; 3]| {
+        let q = |v: f32| ((v.max(0.0) / 256.0 * B as f32) as usize).min(B - 1);
+        (q(p[0]) * B + q(p[1])) * B + q(p[2])
+    };
+    let mut hist = vec![0u32; B * B * B];
+    px.iter().for_each(|p| hist[bin(*p)] += 1);
+    let top = (0..hist.len()).max_by_key(|&i| hist[i])?;
+    let mean = |pick: &dyn Fn(&[f32; 3]) -> bool| {
+        let (mut s, mut n) = ([0f32; 3], 0f32);
+        for p in px.iter().filter(|p| pick(p)) {
+            (0..3).for_each(|i| s[i] += p[i]);
+            n += 1.0;
+        }
+        (n > 0.0).then(|| (s.map(|v| v / n), n))
+    };
+    // いちばん多い升の平均から始めて、近くの画素の平均に 2 回寄せる（升の境目で色が割れていても拾う）
+    let (mut c, _) = mean(&|p| bin(*p) == top)?;
+    let mut share = 0.0;
+    for _ in 0..2 {
+        let (m, n) = mean(&|p| dist(*p, c) < FACE_NEAR)?;
+        (c, share) = (m, n / px.len() as f32);
+    }
+    Some((c, share))
+}
+
+/// 字の乗っている面の色: 行の箱ごとに、行の高さの真ん中の半分の帯で、箱のすぐ左右（4 px）に見えている色のうち、
+/// いちばん多い色。その色が、帯の中（字の間）にも 2 割以上見えているときだけ（左右が別の物のときは決めない）。
+/// 左右が取れなければ、帯の中でいちばん多い色（6 割以上のとき）。
+pub fn text_face(img: &Rgb, lines: &[Bx]) -> Option<[f32; 3]> {
+    const SIDE: usize = 4;
+    let (mut side, mut core) = (Vec::new(), Vec::new());
+    for &(x0, y0, x1, y1) in lines {
+        let (x0, x1, y0, y1) = (x0.min(img.w), x1.min(img.w), y0.min(img.h), y1.min(img.h));
+        if x1 <= x0 + 2 || y1 <= y0 + 2 {
+            continue;
+        }
+        let q = (y1 - y0) / 4;
+        for y in y0 + q..(y1 - q).max(y0 + q + 1) {
+            side.extend((x0.saturating_sub(SIDE)..x0).chain(x1..(x1 + SIDE).min(img.w)).map(|x| img.at(x, y)));
+            core.extend((x0..x1).map(|x| img.at(x, y)));
+        }
+    }
+    let near_share = |c: [f32; 3]| core.iter().filter(|p| dist(**p, c) < FACE_NEAR).count() as f32 / core.len().max(1) as f32;
+    match dominant(&side) {
+        Some((c, share)) if share >= 0.6 && near_share(c) >= 0.2 => Some(c),
+        Some(_) => None,
+        None => dominant(&core).filter(|&(_, share)| share >= 0.6).map(|(c, _)| c),
+    }
+}
+
+/// 範囲の縁の画素のうち地でない物（残差が `thr` を超える）から、その画素と同じ色（`FACE_NEAR` 以内）で 4 近傍に
+/// つながっている画素。細い物（縁の画素から 12 画素に満たない塊: 縁に届いた字の端・線）は入れない。
+fn flat_from_border(img: &Rgb, res: &[f32], thr: f32) -> Vec<usize> {
+    let (w, h) = (img.w, img.h);
+    let mut seen = vec![false; w * h];
+    let mut out = Vec::new();
+    let border = (0..w).flat_map(|x| [x, (h - 1) * w + x]).chain((0..h).flat_map(|y| [y * w, y * w + w - 1]));
+    for s0 in border {
+        if seen[s0] || res[s0] <= thr {
+            continue;
+        }
+        let seed = img.px[s0];
+        let mut comp = vec![s0];
+        let mut k = 0;
+        seen[s0] = true;
+        while k < comp.len() {
+            let i = comp[k];
+            k += 1;
+            let (x, y) = (i % w, i / w);
+            let mut go = |j: usize| {
+                if !seen[j] && res[j] > thr && dist(img.px[j], seed) < FACE_NEAR {
+                    seen[j] = true;
+                    comp.push(j);
+                }
+            };
+            if x > 0 {
+                go(i - 1);
+            }
+            if x + 1 < w {
+                go(i + 1);
+            }
+            if y > 0 {
+                go(i - w);
+            }
+            if y + 1 < h {
+                go(i + w);
+            }
+        }
+        if comp.len() >= 12 {
+            out.extend(comp);
+        }
+    }
+    out
+}
+
+/// 地が平らでない所（絵・模様・半透明の帯の上）の字の画素: 行の箱の中で、字の色に近い画素。地を面で当てはめる
+/// `residual_mask_lines` は、地が絵だと外れの大きさ（sigma）が大きくなり、字を 1 つも拾えないか、絵を字に数える。
+/// 字は 1 つの色で、地よりはっきり明るいか暗い: 箱の中の明るさの 5%・50%・95% の点で、中央から遠い側を字の側とし、
+/// その端の 1 割の画素の色の平均を字の色、箱の画素の色の中央値を地の色として、字の色からの距離が 2 色の距離の
+/// 0.45 倍より近い画素を字にする。字の側と中央の差が 40 に満たない・字が箱の 3% に満たないか半分を超えるなら None。
+pub fn text_colour_mask(img: &Rgb, lines: &[Bx]) -> Option<Vec<u8>> {
+    let (w, h) = (img.w, img.h);
+    let clip = |b: &Bx, pad: usize| (b.0.saturating_sub(pad).min(w), b.1.saturating_sub(pad).min(h), (b.2 + pad).min(w), (b.3 + pad).min(h));
+    let luma = |p: [f32; 3]| 0.114 * p[0] + 0.587 * p[1] + 0.299 * p[2];
+    let mut px: Vec<[f32; 3]> = Vec::new();
+    for b in lines {
+        let (x0, y0, x1, y1) = clip(b, 0);
+        for y in y0..y1 {
+            px.extend((x0..x1).map(|x| img.at(x, y)));
+        }
+    }
+    if px.len() < 64 {
+        return None;
+    }
+    let mut l: Vec<f32> = px.iter().map(|p| luma(*p)).collect();
+    l.sort_by(f32::total_cmp);
+    let at = |q: f32| l[((l.len() - 1) as f32 * q) as usize];
+    let (lo, mid, hi) = (at(0.05), at(0.5), at(0.95));
+    let bright = hi - mid >= mid - lo;
+    if (if bright { hi - mid } else { mid - lo }) < 40.0 {
+        return None;
+    }
+    let edge = if bright { at(0.9) } else { at(0.1) };
+    let mean = |pick: &dyn Fn(f32) -> bool| {
+        let (mut s, mut n) = ([0f32; 3], 0f32);
+        for p in px.iter().filter(|p| pick(luma(**p))) {
+            (0..3).for_each(|k| s[k] += p[k]);
+            n += 1.0;
+        }
+        s.map(|v| v / n.max(1.0))
+    };
+    let fg = mean(&|v| if bright { v >= edge } else { v <= edge });
+    let mut ground = [0f32; 3];
+    for k in 0..3 {
+        let mut c: Vec<f32> = px.iter().map(|p| p[k]).collect();
+        ground[k] = median(&mut c);
+    }
+    let near = 0.45 * dist(fg, ground);
+    let mut m = vec![0u8; w * h];
+    let (mut area, mut ink) = (0usize, 0usize);
+    for b in lines {
+        let (x0, y0, x1, y1) = clip(b, 2);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                area += 1;
+                if m[y * w + x] == 0 && dist(img.at(x, y), fg) < near {
+                    m[y * w + x] = 1;
+                    ink += 1;
+                }
+            }
+        }
+    }
+    (ink * 100 >= area * 3 && ink * 2 <= area).then_some(m)
 }
 
 /// Colours that are much more frequent inside the box than in the band around it.
@@ -464,7 +653,10 @@ pub fn erase(img: &Rgb, inner: Bx, dil: usize) -> Erased {
 
 pub fn erase_with(img: &Rgb, inner: Bx, dil: usize, hint: Hint) -> Erased {
     let (w, h) = (img.w, img.h);
-    let (m_res, pl, sigma, res) = residual_mask(img, inner);
+    let (m_res, pl, sigma, res) = match hint {
+        Hint::Lines(lines, _) => residual_mask_lines(img, inner, lines),
+        _ => residual_mask(img, inner),
+    };
     let m = if let Hint::Only(k) = hint {
         k.to_vec()
     } else {
@@ -615,6 +807,90 @@ mod tests {
             })
             .collect();
         (Rgb { w, h, px }, (6, 8, 62, 22), (29, 9, 61, 21))
+    }
+
+    /// 一覧の項目: 明るい紙（230）の上の、少し暗い帯（205。y 10..50）に、暗い縦線の「字」（x 20..80、y 22..42 と、
+    /// その下の行の頭が帯の下端まで）。字の箱は帯より背が高く、上下が紙にかかる
+    fn bar() -> (Rgb, Bx, Vec<Bx>) {
+        let (w, h) = (120, 60);
+        let px = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let on_bar = (10..50).contains(&y);
+                let text = (20..80).contains(&x) && (18..46).contains(&y) && x % 5 < 2;
+                if text {
+                    [40.0, 45.0, 50.0]
+                } else if on_bar {
+                    [185.0, 203.0, 213.0]
+                } else {
+                    [202.0, 222.0, 230.0]
+                }
+            })
+            .collect();
+        (Rgb { w, h, px }, (16, 6, 84, 56), vec![(20, 18, 80, 46)])
+    }
+
+    #[test]
+    fn text_on_a_picture_is_found_by_its_own_colour() {
+        // 明るさがばらばらの暗い地（絵）の上の白い「字」: 面の当てはめでは拾えないが、字の色からは拾える
+        let (w, h) = (160usize, 40usize);
+        let px: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let text = (20..140).contains(&x) && (12..28).contains(&y) && x % 5 < 2;
+                if text {
+                    [250.0; 3]
+                } else {
+                    let v = ((x * 37 + y * 91) % 97) as f32 * 1.4;
+                    [v + 10.0, v * 0.6 + 20.0, 60.0 - v * 0.3]
+                }
+            })
+            .collect();
+        let img = Rgb { w, h, px };
+        let glyphs = (12..28).flat_map(|y| (20..140).filter(|x| x % 5 < 2).map(move |x| y * w + x)).count();
+        let m = text_colour_mask(&img, &[(18, 10, 142, 30)]).expect("mask");
+        assert_eq!(m.iter().filter(|&&v| v != 0).count(), glyphs);
+        // 字の無い所では決めない
+        assert!(text_colour_mask(&img, &[(0, 0, 160, 8)]).is_none());
+    }
+
+    #[test]
+    fn the_ground_is_the_face_beside_the_glyphs_not_the_face_at_the_edge() {
+        let (img, inner, lines) = bar();
+        let count = |m: &[u8]| m.iter().filter(|&&v| v != 0).count();
+        let glyphs = (18..46).flat_map(|y| (20..80).filter(|x| x % 5 < 2).map(move |x| y * 120 + x)).count();
+        // 箱だけが手がかりでも（縁は紙、箱の上下も紙）、地は字のすぐ左右の色（帯）になる
+        let (m, _, _, _) = residual_mask(&img, inner);
+        assert_eq!(count(&m), glyphs);
+        // 行の箱を渡す: 字だけが残る。帯の上下の紙も字に数えない
+        let (m, plane, _, _) = residual_mask_lines(&img, inner, &lines);
+        assert_eq!(count(&m), glyphs);
+        let bg = plane_at(&plane, 50, 30);
+        assert!(dist(bg, [185.0, 203.0, 213.0]) < 3.0, "{bg:?}");
+        // 消したあとの字の所は、帯の色
+        let e = erase_with(&img, inner, 1, Hint::Lines(&lines, 2));
+        assert!(dist(e.out.at(21, 30), [185.0, 203.0, 213.0]) < 6.0, "{:?}", e.out.at(21, 30));
+        assert!(dist(e.out.at(50, 5), [202.0, 222.0, 230.0]) < 1.0);
+    }
+
+    #[test]
+    fn bright_text_on_a_dark_bar_stays_text_when_the_page_is_bright_too() {
+        // 白い紙の上の暗い帯に白い字: 字は紙と同じ色だが、紙とつながっていないので字のまま
+        let (mut img, inner, lines) = bar();
+        for (i, p) in img.px.iter_mut().enumerate() {
+            let (x, y) = (i % 120, i / 120);
+            let text = (20..80).contains(&x) && (18..46).contains(&y) && x % 5 < 2;
+            *p = if text {
+                [250.0; 3]
+            } else if (10..50).contains(&y) {
+                [60.0, 50.0, 40.0]
+            } else {
+                [250.0; 3]
+            };
+        }
+        let (m, _, _, _) = residual_mask_lines(&img, inner, &lines);
+        let glyphs = (18..46).flat_map(|y| (20..80).filter(|x| x % 5 < 2).map(move |x| y * 120 + x)).count();
+        assert_eq!(m.iter().filter(|&&v| v != 0).count(), glyphs);
     }
 
     #[test]

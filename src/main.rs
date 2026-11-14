@@ -30,6 +30,9 @@ mod panel;
 mod picker;
 mod pipeline;
 mod probe;
+mod evalset;
+mod replay;
+mod spell;
 mod selftest;
 #[allow(dead_code)]
 mod tl;
@@ -73,6 +76,9 @@ fn main() {
         Some("selftest-capture") => selftest::capture_check::run(&args[1..]),
         Some("selftest-target") => selftest::target(),
         Some("bench") if args.get(1).is_some_and(|a| a == "motion") => selftest::motion_bench(&args[2..]),
+        Some("bench") if args.get(1).is_some_and(|a| a == "replay") => replay::bench(&args[2..]),
+        Some("replay-target") => replay::target(&args[1..]),
+        Some("eval") => evalset::run(&args[1..]),
         Some("probe") => probe::run(&args[1..]),
         Some("shot") => probe::shot(&args[1..]),
         Some("panel") => open_panel(&args[1..]),
@@ -613,30 +619,85 @@ fn k2_dump(part: &str) -> i32 {
                 }
             }
             // 本体と同じく、窓全体を OCR で読み、読み落としを K2 で拾って読み直す
-            let read = match ocr::Ocr::new().and_then(|e| Ok((e.read(&bgra, w as u32, h as u32)?, e))) {
+            let read = match ocr::Ocr::new().and_then(|e| Ok((e.read_words(&bgra, w as u32, h as u32)?, e))) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("OCR で読めません: {e}");
                     return 1;
                 }
             };
-            let (read, engine) = read;
+            let ((read, words), engine) = read;
             // 本体と同じ共有の検出器で（ONNX Runtime の環境はプロセスに 1 つなので、上の物を閉じてから）
             drop(det);
             k2::start();
             let area = geom::Rect { x: 0, y: 0, w: w as i32, h: h as i32 };
             let started = std::time::Instant::now();
             while started.elapsed().as_secs() < 60 {
-                if let Some(r) = pipeline::k2_reread(&engine, &bgra, area, &read) {
+                let mut memo = pipeline::ReadMemo::default();
+                if let Some(r) = pipeline::k2_reread(&engine, &bgra, area, &read, &words, &mut memo) {
+                    // 突き合わせ（設計 wave3 §1）で直した行と語。前の読みと比べて見せる
+                    let (read, words) = match r.revised.clone() {
+                        Some((l, w)) => {
+                            for ((before, after), ws) in read.iter().zip(&l).zip(&w) {
+                                let marks: Vec<String> =
+                                    ws.iter().map(|w| format!("{}{}", w.text, if w.sure { "✓" } else { "?" })).collect();
+                                if before.text != after.text {
+                                    println!("  突き合わせ: 「{}」→「{}」  {}", before.text, after.text, marks.join(" "));
+                                } else {
+                                    println!("  突き合わせ: 「{}」  {}", after.text, marks.join(" "));
+                                }
+                            }
+                            (l.into_iter().filter(|l| !l.text.is_empty()).collect::<Vec<_>>(), w)
+                        }
+                        None => (read.clone(), words.clone()),
+                    };
                     let show = |mark: &str, l: &ocr::Line| {
                         println!("  {mark} ({}, {}) {}x{}  {}", l.rect.x, l.rect.y, l.rect.w, l.rect.h, l.text)
                     };
                     read.iter().for_each(|l| show("OCR", l));
                     println!("OCR {} 行。K2 で読み直し: {}", read.len(), r.detail);
                     r.extra.iter().for_each(|l| show("+", l));
+                    // 数の突き合わせ（設計 wave3 §2）: OCR と R1 の数字の並びと、確か・不確か
+                    for c in &r.numbers {
+                        let r1 = c.r1.as_ref().map_or("-".to_string(), |x| {
+                            let digits: Vec<String> = x
+                                .text
+                                .chars()
+                                .zip(&x.conf)
+                                .filter(|(ch, _)| ch.is_ascii_digit())
+                                .map(|(ch, p)| format!("{ch}:{p:.2}"))
+                                .collect();
+                            format!("{}（最小 {:.2}、数字 {}）", x.text, x.min_conf(), digits.join(" "))
+                        });
+                        println!(
+                            "  数 {:?}  ({}, {}) {}x{}  OCR「{}」{:?}  R1「{r1}」",
+                            c.verdict,
+                            c.line.x,
+                            c.line.y,
+                            c.line.w,
+                            c.line.h,
+                            c.ocr,
+                            tl::jastyle::digit_runs(&c.ocr)
+                        );
+                    }
+                    // 位置合わせを見る（KASANE_ALIGN_DEBUG）: 数の行の R1 の字の x と、OCR の語の箱
+                    if std::env::var_os("KASANE_ALIGN_DEBUG").is_some() {
+                        for c in &r.numbers {
+                            let Some(x) = &c.r1 else { continue };
+                            let chars: Vec<String> =
+                                x.text.chars().zip(&x.xs).map(|(ch, x)| format!("{ch}@{x:.0}")).collect();
+                            println!("    R1 {}", chars.join(" "));
+                            for w in words.iter().flatten().filter(|w| overlaps_y(w.rect, c.line)) {
+                                println!("    OCR {} [{}, {})", w.text, w.rect.x, w.rect.x + w.rect.w);
+                            }
+                        }
+                    }
+                    if r.r1_down {
+                        println!("  数: R1 で読めなかった回（数を含む短い札は、この回は訳を頼まない）");
+                    }
                     // 本体の読み取りと同じ順に: 日本語の所・字の無い所を捨て、切れ端をつなぎ、段落にまとめる
                     let mut kept = Vec::new();
-                    for l in read.into_iter().chain(r.extra) {
+                    for l in read.into_iter().chain(r.extra.clone()) {
                         if pipeline::on_japanese(&r.seen, l.rect) {
                             show("- 日本語の所", &l);
                         } else if r.support.as_deref().is_some_and(|s| pipeline::without_text(s, &l)) {
@@ -647,15 +708,53 @@ fn k2_dump(part: &str) -> i32 {
                     }
                     // 比べる: K2 を使わず、画素の隙間だけでつないだら
                     let (_, alone) = pipeline::join_by_pixels(kept.clone(), &bgra, area);
-                    let (kept, a) = pipeline::join_on_k2_lines(kept, &r.seen);
+                    let apart = |a: &ocr::Line, b: &ocr::Line| pipeline::faces_apart(&bgra, area, a, b);
+                    let (kept, a) = pipeline::join_on_k2_lines(kept, &r.seen, &apart);
                     let (kept, p) = pipeline::join_by_pixels(kept, &bgra, area);
-                    let (kept, b) = ocr::join_row_continuations(kept);
+                    let (kept, b) = ocr::join_row_continuations(kept, &apart);
                     println!(
                         "つないだ切れ端 {}（K2 の行 {a}、画素の隙間 {p}、小文字の続き {b}。画素の隙間だけなら {alone}）。段落:",
                         a + p + b
                     );
-                    for g in ocr::group(&kept) {
-                        println!("  ¶ {}", ocr::join(&g));
+                    let groups = ocr::group(&kept);
+                    for g in &groups {
+                        println!("  ¶ {}", ocr::join(g));
+                    }
+                    // 数を確かめた結果を当てた段落（本体の `apply_ocr` と同じ。数の語を外した札・訳さない文・待つ札）
+                    let blocks: Vec<uia::UiaBlock> = groups
+                        .iter()
+                        .filter(|g| !ocr::value_only(&ocr::join(g)) && !ocr::key_names(&ocr::join(g)))
+                        .map(|g| uia::UiaBlock {
+                            role: "line",
+                            text: ocr::join(g),
+                            lines: g.iter().map(|l| l.rect).collect(),
+                            font: None,
+                            fg: None,
+                            bg: None,
+                            ocr: true,
+                            clip: None,
+                            guard: Vec::new(),
+                            words: Vec::new(),
+                            hints: Vec::new(),
+                        })
+                        .collect();
+                    let flat: Vec<ocr::Word> = words
+                        .iter()
+                        .flatten()
+                        .cloned()
+                        .chain(r.extra.iter().map(|l| ocr::Word { text: l.text.clone(), rect: l.rect, sure: false }))
+                        .collect();
+                    let (blocks, plan) = pipeline::guard_numbers(blocks, &flat, &r.numbers, r.r1_down);
+                    println!(
+                        "数を確かめたあと: 数の語を外した札 {}、訳さない文 {}、この回は待つ札 {}。訳す段落:",
+                        plan.trimmed,
+                        plan.skipped.len(),
+                        plan.held.len()
+                    );
+                    for b in &blocks {
+                        let l = b.bounds();
+                        let guard: Vec<String> = b.guard.iter().map(|g| format!("({}, {}) {}x{}", g.x, g.y, g.w, g.h)).collect();
+                        println!("  ¶ ({}, {}) {}x{}  {}  守る箱 [{}]", l.x, l.y, l.w, l.h, b.text, guard.join(", "));
                     }
                     break;
                 }
@@ -668,6 +767,10 @@ fn k2_dump(part: &str) -> i32 {
             1
         }
     }
+}
+
+fn overlaps_y(a: geom::Rect, b: geom::Rect) -> bool {
+    (a.y + a.h).min(b.y + b.h) - a.y.max(b.y) > a.h.min(b.h) / 2
 }
 
 fn uia_dump(part: &str) -> i32 {

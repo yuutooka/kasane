@@ -60,83 +60,119 @@ impl Fit {
     }
 }
 
-/// PIL の BOX の重み（入力 `n` 画素 → 出力 `m` 画素の 1 つの向き）: 出力ごとに (最初の入力, 重みの並び)。
-/// 入力の画素の中心が、出力の画素の覆う区間 [中心 − 倍率/2, 中心 + 倍率/2) に入れば重み 1（足して 1 に直す）。
-fn box_weights(n: usize, m: usize) -> Vec<(usize, Vec<f32>)> {
+/// PIL の BOX の窓（入力 `n` 画素 → 出力 `m` 画素の 1 つの向き）: 出力ごとに（最初の入力の画素・画素の数・係数）。
+/// 入力の画素の中心が、出力の画素の覆う区間（中心 − 幅/2, 中心 + 幅/2] に入る画素を、同じ重みで平均する。境目の決まり
+/// （下は入らず、上は入る）と係数（22 ビットの固定小数点 `(int)(0.5 + 2^22 / 数)`）は PIL の Resample.c と同じ。
+/// 前は境目が [下, 上) で、倍率が 6.25 の窓（1920x1200）のように境目にちょうど画素の中心が乗るとき、その画素が隣の窓に
+/// 入って、4 分の 1 の画素で PIL と値が違っていた。丸めも f32 の足し算で、4K の窓では端数の向きが PIL と逆になり得た。
+fn box_windows(n: usize, m: usize) -> Vec<(u32, u32, u64)> {
     let scale = n as f64 / m as f64;
-    let support = scale * 0.5;
+    // 大きくするとき（窓が入力より小さい）は、PIL と同じく幅 1（いちばん近い画素）
+    let width = scale.max(1.0);
+    let support = width * 0.5;
     (0..m)
         .map(|x| {
             let center = (x as f64 + 0.5) * scale;
             let lo = ((center - support + 0.5) as i64).max(0) as usize;
             let hi = ((center + support + 0.5) as i64).min(n as i64) as usize;
-            let w: Vec<f64> = (lo..hi)
-                .map(|j| {
-                    let t = (j as f64 - center + 0.5) / scale;
-                    if (-0.5..0.5).contains(&t) {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                })
-                .collect();
-            let sum: f64 = w.iter().sum::<f64>().max(1e-9);
-            (lo, w.iter().map(|v| (v / sum) as f32).collect())
+            let inside = |j: usize| {
+                let t = (j as f64 - center + 0.5) / width;
+                t > -0.5 && t <= 0.5
+            };
+            let first = (lo..hi).find(|&j| inside(j)).unwrap_or(lo.min(n.saturating_sub(1)));
+            let count = (first..hi).take_while(|&j| inside(j)).count().max(1).min(n - first.min(n - 1));
+            (first as u32, count as u32, (0.5 + (1.0 / count as f64) * (1u64 << 22) as f64) as u64)
         })
         .collect()
 }
 
-/// 窓の絵（BGRA、幅 `w`・高さ `h`）を、入力の 1 フレーム（RGB の並び [3, 192, 320]）にする。PIL の resize（BOX）と同じく、
-/// 横に縮めて 8 ビットに丸めてから縦に縮める。余りは縮めた絵の平均の色。
+/// PIL の 8 ビットの丸め: `和 × 係数` に 0.5 を足して切り捨てる（22 ビットの固定小数点）。
+#[inline]
+fn fixed(sum: u32, k: u64) -> u32 {
+    ((((1u64 << 21) + sum as u64 * k) >> 22) as u32).min(255)
+}
+
+/// 窓の絵を W1 の入力の 1 フレームに縮める係。窓の大きさごとの窓の並び（`box_windows`）を覚えておくので、毎フレーム
+/// 作り直さない。計算は整数だけ（前は f32 の重みを 1 画素ずつ掛けていて、1920x1200 で 1 回 10 ms かかっていた）。
+pub struct Shrinker {
+    w: usize,
+    h: usize,
+    fit: Fit,
+    xs: Vec<(u32, u32, u64)>,
+    ys: Vec<(u32, u32, u64)>,
+    /// 縦の窓の和（cw x 3）
+    acc: Vec<u32>,
+}
+
+impl Shrinker {
+    pub fn new(w: usize, h: usize) -> Self {
+        Self::with_fit(w, h, Fit::of(w, h))
+    }
+
+    pub fn with_fit(w: usize, h: usize, fit: Fit) -> Self {
+        let (xs, ys) = (box_windows(w.max(1), fit.cw), box_windows(h.max(1), fit.ch));
+        Self { w, h, fit, xs, ys, acc: vec![0; fit.cw * 3] }
+    }
+
+    /// この係が、幅 `w`・高さ `h` の窓の物か。
+    pub fn fits(&self, w: usize, h: usize) -> bool {
+        (self.w, self.h) == (w, h)
+    }
+
+    pub fn fit(&self) -> Fit {
+        self.fit
+    }
+
+    /// 窓の絵（BGRA、この係の大きさ）を、入力の 1 フレーム（RGB の並び [3, 192, 320]）にする。PIL の resize（BOX）と
+    /// 同じく、横に縮めて 8 ビットに丸めてから縦に縮める。余りは縮めた絵の平均の色。
+    pub fn run(&mut self, bgra: &[u8]) -> Vec<u8> {
+        let (w, cw, ch) = (self.w, self.fit.cw, self.fit.ch);
+        let mut out = vec![0u8; 3 * W * H];
+        if bgra.len() < w * self.h * 4 || w == 0 || self.h == 0 {
+            return out;
+        }
+        let mut total = [0u64; 3];
+        for (oy, &(y0, yn, yk)) in self.ys.iter().enumerate() {
+            self.acc.fill(0);
+            for y in y0 as usize..(y0 + yn) as usize {
+                let src = &bgra[y * w * 4..(y + 1) * w * 4];
+                for (&(x0, xn, xk), a) in self.xs.iter().zip(self.acc.chunks_exact_mut(3)) {
+                    let (mut b, mut g, mut r) = (0u32, 0u32, 0u32);
+                    for p in src[x0 as usize * 4..(x0 + xn) as usize * 4].chunks_exact(4) {
+                        b += p[0] as u32;
+                        g += p[1] as u32;
+                        r += p[2] as u32;
+                    }
+                    // BGR → RGB
+                    a[0] += fixed(r, xk);
+                    a[1] += fixed(g, xk);
+                    a[2] += fixed(b, xk);
+                }
+            }
+            for (ox, a) in self.acc.chunks_exact(3).enumerate() {
+                for c in 0..3 {
+                    let v = fixed(a[c], yk);
+                    out[c * W * H + oy * W + ox] = v as u8;
+                    total[c] += v as u64;
+                }
+            }
+        }
+        // 余り（右と下）は平均の色
+        let mean = total.map(|v| (v / ((cw * ch) as u64).max(1)) as u8);
+        for c in 0..3 {
+            let plane = &mut out[c * W * H..(c + 1) * W * H];
+            for y in 0..ch {
+                plane[y * W + cw..(y + 1) * W].fill(mean[c]);
+            }
+            plane[ch * W..].fill(mean[c]);
+        }
+        out
+    }
+}
+
+/// 窓の絵（BGRA、幅 `w`・高さ `h`）を、入力の 1 フレームにする（1 回だけ縮めるとき。続けて縮めるなら `Shrinker`）。
 pub fn shrink(bgra: &[u8], w: usize, h: usize, fit: Fit) -> Vec<u8> {
-    let (cw, ch) = (fit.cw, fit.ch);
-    let (wx, wy) = (box_weights(w, cw), box_weights(h, ch));
-    // 横: [h][cw][3]
-    let mut row = vec![0u8; h * cw * 3];
-    for y in 0..h {
-        let src = &bgra[y * w * 4..(y + 1) * w * 4];
-        for (x, (lo, ws)) in wx.iter().enumerate() {
-            let mut acc = [0f32; 3];
-            for (k, wt) in ws.iter().enumerate() {
-                let p = &src[(lo + k) * 4..(lo + k) * 4 + 3];
-                // BGR → RGB
-                acc[0] += wt * p[2] as f32;
-                acc[1] += wt * p[1] as f32;
-                acc[2] += wt * p[0] as f32;
-            }
-            let o = (y * cw + x) * 3;
-            (0..3).for_each(|c| row[o + c] = (acc[c] + 0.5).clamp(0.0, 255.0) as u8);
-        }
-    }
-    // 縦: [ch][cw][3]
-    let mut small = vec![0u8; ch * cw * 3];
-    for (y, (lo, ws)) in wy.iter().enumerate() {
-        for x in 0..cw {
-            let mut acc = [0f32; 3];
-            for (k, wt) in ws.iter().enumerate() {
-                let p = &row[((lo + k) * cw + x) * 3..((lo + k) * cw + x) * 3 + 3];
-                (0..3).for_each(|c| acc[c] += wt * p[c] as f32);
-            }
-            let o = (y * cw + x) * 3;
-            (0..3).for_each(|c| small[o + c] = (acc[c] + 0.5).clamp(0.0, 255.0) as u8);
-        }
-    }
-    // 平均の色で埋めた 320x192 の、色ごとの面
-    let n = (cw * ch) as u64;
-    let mut mean = [0u64; 3];
-    small.chunks_exact(3).for_each(|p| (0..3).for_each(|c| mean[c] += p[c] as u64));
-    let mean = mean.map(|v| (v / n.max(1)) as u8);
-    let mut out = vec![0u8; 3 * W * H];
-    for c in 0..3 {
-        let plane = &mut out[c * W * H..(c + 1) * W * H];
-        plane.fill(mean[c]);
-        for y in 0..ch {
-            for x in 0..cw {
-                plane[y * W + x] = small[(y * cw + x) * 3 + c];
-            }
-        }
-    }
-    out
+    Shrinker::with_fit(w, h, fit).run(bgra)
 }
 
 /// 3 フレーム（古い順。`shrink` の物）を W1 の入力 [9, 192, 320] にする。
@@ -415,5 +451,40 @@ mod tests {
         let white = vec![255u8; 1600 * 900 * 4];
         let f = shrink(&white, 1600, 900, Fit::of(1600, 900));
         assert!(f.iter().all(|&v| v == 255));
+    }
+
+    /// PIL（12.3）の `resize((cw, ch), Image.BOX)` の結果（余りは平均の色）の指紋（FNV-1a）と比べる。絵は
+    /// `(3x² + 5y² + 7xy + 11c² + 17x + 31y) mod 256`（c は R・G・B の 0・1・2）。倍率が 6.25 の 1920x1200（窓の境目に
+    /// 画素の中心が乗る）・4K（12 画素の平均は端数を切り下げる）・入力より小さい窓も、1 画素も違わない。
+    #[test]
+    fn shrinking_matches_pil_box_bit_for_bit() {
+        let cases: [((usize, usize), u64); 5] = [
+            ((1920, 1200), 0xccfa_d8d2_ee6c_8579),
+            ((1366, 767), 0x1542_7495_2746_03d1),
+            ((3840, 2160), 0x1427_74eb_0532_7448),
+            ((200, 100), 0x6dc1_4eb4_d6f9_dfd5),
+            ((1283, 811), 0xa80f_814b_ec6c_5ebf),
+        ];
+        for ((w, h), want) in cases {
+            let mut bgra = vec![255u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let v = |c: usize| ((x * x * 3 + y * y * 5 + x * y * 7 + c * c * 11 + 17 * x + 31 * y) % 256) as u8;
+                    bgra[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[v(2), v(1), v(0)]);
+                }
+            }
+            let f = shrink(&bgra, w, h, Fit::of(w, h));
+            let hash = f.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3));
+            assert_eq!(hash, want, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn a_shrinker_is_reused_for_the_same_window_size() {
+        let mut s = Shrinker::new(640, 384);
+        assert!(s.fits(640, 384) && !s.fits(640, 385));
+        let px = vec![7u8; 640 * 384 * 4];
+        assert_eq!(s.run(&px), s.run(&px));
+        assert_eq!(s.run(&px), shrink(&px, 640, 384, s.fit()));
     }
 }

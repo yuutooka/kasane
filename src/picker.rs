@@ -6,24 +6,63 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    WindowFromPoint, GA_ROOT,
+    EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::geom;
 
-/// カーソルの下にあるトップレベルの窓。オーバーレイはクリック透過なので選ばれない。
+/// カーソルの下にあるトップレベルの窓。kasane 自身の窓（パネルも）・クリックが透ける窓・最前面の重ね窓（Discord など
+/// ほかのアプリのオーバーレイ）・設定 `pick_skip` のプロセスの窓は飛ばして、その下の窓を選ぶ。
 pub fn window_under_cursor() -> Option<HWND> {
     let mut p = POINT::default();
-    unsafe {
-        GetCursorPos(&mut p).ok()?;
-        let h = WindowFromPoint(p);
-        if h.is_invalid() {
-            return None;
-        }
-        let root = GetAncestor(h, GA_ROOT);
-        (!root.is_invalid()).then_some(root)
+    unsafe { GetCursorPos(&mut p).ok()? };
+    let skip = crate::panel::options().pick_skip;
+    // 上から順に（EnumWindows は手前から）、カーソルを含む見えている窓のうち、飛ばさない最初の物
+    struct Seek {
+        p: POINT,
+        skip: Vec<String>,
+        found: Option<HWND>,
     }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(l.0 as *mut Seek) };
+        let mut r = windows::Win32::Foundation::RECT::default();
+        let inside = unsafe { GetWindowRect(h, &mut r) }.is_ok()
+            && s.p.x >= r.left
+            && s.p.x < r.right
+            && s.p.y >= r.top
+            && s.p.y < r.bottom;
+        if !inside || !unsafe { IsWindowVisible(h) }.as_bool() || geom::is_cloaked(h) || passes_over(h, &s.skip) {
+            return TRUE;
+        }
+        s.found = Some(h);
+        FALSE
+    }
+    let mut seek = Seek { p, skip, found: None };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut seek as *mut Seek as isize));
+    }
+    seek.found.or_else(|| unsafe {
+        let h = WindowFromPoint(p);
+        let root = GetAncestor(h, GA_ROOT);
+        (!h.is_invalid() && !root.is_invalid()).then_some(root)
+    })
+}
+
+/// 窓を選ぶときに飛ばす窓か: kasane 自身（パネルも）・クリックが透ける窓・最前面の重ね窓（ほかのアプリの
+/// オーバーレイ: 最前面で、重ね窓で、道具窓か前に出ない窓）・`skip` のプロセス（小文字）。
+fn passes_over(h: HWND, skip: &[String]) -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    let name = process_name(h).to_lowercase();
+    if pid == unsafe { GetCurrentProcessId() } || name.starts_with("kasane") || skip.iter().any(|s| *s == name) {
+        return true;
+    }
+    let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+    let has = |f: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE| ex & f.0 != 0;
+    has(WS_EX_TRANSPARENT)
+        || (has(WS_EX_TOPMOST) && has(WS_EX_LAYERED) && (has(WS_EX_TOOLWINDOW) || has(WS_EX_NOACTIVATE)))
 }
 
 /// 対象にできない窓なら理由を返す。

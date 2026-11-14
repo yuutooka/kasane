@@ -50,6 +50,7 @@
                         <x:String>先読み</x:String>
                         <x:String>先読み・やわらか</x:String>
                         <x:String>先読み（前の作り）</x:String>
+                        <x:String>先読み・流れるように</x:String>
                         <x:String>すぐ跳ぶ</x:String>
                     </ComboBox>
                 </c:SettingRow>
@@ -133,6 +134,9 @@
                 </ContentControl>
                 <c:SettingRow Header="和文の大きさを英字に合わせる" Description="和文は同じ大きさでも英字より大きく見えるため、約 72% に縮めます。">
                     <ToggleSwitch x:Name="MatchSize" />
+                </c:SettingRow>
+                <c:SettingRow x:Name="FontRow" Header="和文の書体" Description="自動では、元の字の見た目（明朝・ゴシックなど）に近い書体を選びます。">
+                    <ComboBox x:Name="FontChoice" Width="300" />
                 </c:SettingRow>
             </c:SettingGroup>
 

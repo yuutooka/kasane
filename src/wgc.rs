@@ -71,6 +71,22 @@ impl Frame {
         Some(out)
     }
 
+    /// `crop` と同じ切り出しを、渡されたバッファへ（中身は入れ替える。確保し直さない）。はみ出せば false。
+    pub fn crop_into(&self, r: Rect, out: &mut Vec<u8>) -> bool {
+        let (x0, y0) = (r.x - self.origin.0, r.y - self.origin.1);
+        if r.w <= 0 || r.h <= 0 || x0 < 0 || y0 < 0 || x0 + r.w > self.w as i32 || y0 + r.h > self.h as i32 {
+            return false;
+        }
+        let row = (r.w * 4) as usize;
+        out.clear();
+        out.reserve(row * r.h as usize);
+        for y in 0..r.h {
+            let start = (((y0 + y) as u32 * self.w + x0 as u32) * 4) as usize;
+            out.extend_from_slice(&self.bgra[start..start + row]);
+        }
+        true
+    }
+
     /// 絵が覆っている画面の矩形。
     pub fn bounds(&self) -> Rect {
         Rect { x: self.origin.0, y: self.origin.1, w: self.w as i32, h: self.h as i32 }
@@ -320,10 +336,19 @@ impl WindowCapture {
             }
             let p = self.pending.take().expect("pending");
             let row = (p.w * 4) as usize;
-            let mut bgra = vec![0u8; row * p.h as usize];
-            for y in 0..p.h as usize {
-                let src = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), row);
-                bgra[y * row..(y + 1) * row].copy_from_slice(src);
+            // 前の絵のバッファを使い回す。毎回 9 MB（1920x1200）を確保して 0 で埋めると、それだけで 4 ms かかり
+            // （コピーそのものは 0.4 ms）、メモリも毎フレーム触り直していた（docs/review-speed-quality-model §1.3）
+            let mut bgra = self.last.take().map(|f| f.bgra).unwrap_or_default();
+            bgra.resize(row * p.h as usize, 0);
+            let pitch = map.RowPitch as usize;
+            if pitch == row {
+                let n = bgra.len();
+                bgra.copy_from_slice(std::slice::from_raw_parts(map.pData as *const u8, n));
+            } else {
+                for y in 0..p.h as usize {
+                    let src = std::slice::from_raw_parts((map.pData as *const u8).add(y * pitch), row);
+                    bgra[y * row..(y + 1) * row].copy_from_slice(src);
+                }
             }
             self.ctx.Unmap(&staging, 0);
             self.count += 1;

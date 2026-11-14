@@ -169,6 +169,18 @@ pub fn normalize(ja: &str, src: &str, role: &str, house: House) -> String {
             }
         }
     }
+    // 短い札（1〜2 語・大文字だけ・問いや叫びでない）に、訳す側が足した句読点を外す（「CREDITS.」→「クレジット。」、
+    // 「GALLERY」→「ギャラリー、」）。OCR の札は役割が分からないので、形で決める。原文の終わりの「.」は OCR の読み違いのことが多い
+    let caps_label = src_t.split_whitespace().count() <= 2
+        && !src_t.ends_with(['!', '?'])
+        && src_t.chars().any(|c| c.is_alphabetic())
+        && src_t.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase());
+    if caps_label && t.ends_with(['。', '、']) {
+        t.pop();
+    }
+    if t.ends_with('、') && !src_t.ends_with(',') {
+        t.pop();
+    }
     if src_t.ends_with("...") || src_t.ends_with('…') {
         for suf in ["...", "…", "・・・", "．．．"] {
             if let Some(x) = t.strip_suffix(suf) {
@@ -305,9 +317,120 @@ pub fn protected_tokens(src: &str) -> Vec<String> {
     out
 }
 
+/// 文の中の数字の並び（連続する数字と、その間の `:` `/` `.` `,` `%`）を、左から順に（設計 wave3 §2: 2 人の読みの数を
+/// 比べる単位）。空白は飛ばす（「95 / 100」と「95/100」は同じ並び。読み手によって空白の読み方が違う）。並びの始めと
+/// 終わりはいつも数字（文の終わりの「43.」は「43」）。字ごとの確からしさ（R1 の読み）を添えて渡すと、並びごとに、
+/// 中の数字のいちばん低い確からしさを返す（記号の確からしさは見ない）。
+pub fn digit_runs_with(chars: impl IntoIterator<Item = (char, f32)>) -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    let (mut run, mut low, mut pending) = (String::new(), 1.0f32, String::new());
+    for (c, p) in chars {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c.is_ascii_digit() {
+            if !run.is_empty() {
+                run.push_str(&pending);
+            }
+            pending.clear();
+            run.push(c);
+            low = low.min(p);
+        } else if !run.is_empty() && matches!(c, ':' | '/' | '.' | ',' | '%') {
+            pending.push(c);
+        } else if !run.is_empty() {
+            out.push((std::mem::take(&mut run), low));
+            (low, pending) = (1.0, String::new());
+        }
+    }
+    if !run.is_empty() {
+        out.push((run, low));
+    }
+    out
+}
+
+/// `digit_runs_with` の、確からしさの無い版（OCR の読み・訳の文）。
+pub fn digit_runs(text: &str) -> Vec<String> {
+    digit_runs_with(text.chars().map(|c| (c, 1.0))).into_iter().map(|(r, _)| r).collect()
+}
+
+/// 訳が原文の数を変えていないか（設計 wave3 §2: 訳す側が数を変えた・落とした訳は描かない）。原文の数字の並びの数
+/// （3 桁ごとの「,」は外し、`:` `/` `.` で分け、頭の 0 は外す: 「09:37」→ 9・37）が、どれも訳の中にある（同じ数だけ）か。
+/// 並ぶ順は見ない（日付・時刻は和文で順が変わる: 「Nov 14, 2026」→「2026年11月14日」、「09:37」→「9時37分」）。
+/// 訳にだけある数（月の名前が数になる）はかまわない。全角の数字・記号は半角にしてから比べる。
+pub fn numbers_kept(src: &str, ja: &str) -> bool {
+    fn numbers(text: &str) -> Vec<String> {
+        let half: String = text
+            .chars()
+            .map(|c| match c {
+                '\u{ff10}'..='\u{ff19}' | '\u{ff0c}' | '\u{ff0e}' | '\u{ff0f}' | '\u{ff1a}' | '\u{ff05}' => {
+                    char::from_u32(c as u32 - 0xfee0).unwrap()
+                }
+                c => c,
+            })
+            .collect();
+        let mut out = Vec::new();
+        for run in digit_runs(&half) {
+            let cs: Vec<char> = run.chars().collect();
+            // 3 桁ごとの「,」（後ろにちょうど 3 桁の数字が続く物）は外す
+            let joined: String = (0..cs.len())
+                .filter(|&i| {
+                    !(cs[i] == ','
+                        && cs[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count() == 3)
+                })
+                .map(|i| cs[i])
+                .collect();
+            for n in joined.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()) {
+                let t = n.trim_start_matches('0');
+                out.push(if t.is_empty() { "0".to_string() } else { t.to_string() });
+            }
+        }
+        out
+    }
+    let mut have = numbers(ja);
+    numbers(src).into_iter().all(|n| match have.iter().position(|h| *h == n) {
+        Some(i) => {
+            have.swap_remove(i);
+            true
+        }
+        None => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digit_runs_are_compared_in_order() {
+        // 2 人の読み（OCR と R1）の数を比べる単位
+        assert_eq!(digit_runs("Willpower : 95 / 100"), ["95/100"]);
+        assert_eq!(digit_runs("Willpower : 95/100"), digit_runs("Willpower : 95 / 100"));
+        assert_ne!(digit_runs("Willpower : SS / IEIEI"), digit_runs("Willpower : 95 / 100"));
+        assert_eq!(digit_runs("P.M. 09:37 Residential Area"), ["09:37"]);
+        assert_eq!(digit_runs("P.M. 09:37 Residential Area"), digit_runs("P.M. 09:37 Residential Area"));
+        assert_ne!(digit_runs("1,200 G"), digit_runs("1.200 G"));
+        assert_eq!(digit_runs("Increases damage by 1 after each selection."), ["1"]);
+        assert_eq!(digit_runs("Drunk Point : 43."), ["43"]);
+        assert_eq!(digit_runs("Lv 3 of 10, 50%"), ["3", "10,50"]);
+        assert!(digit_runs("No numbers here: just words.").is_empty());
+        // 確からしさは、並びの中の数字のいちばん低い物
+        let r = digit_runs_with("9:5 a".chars().zip([0.9, 0.1, 0.4, 0.95, 0.2]));
+        assert_eq!(r, [("9:5".to_string(), 0.4)]);
+    }
+
+    #[test]
+    fn translations_must_keep_the_numbers() {
+        assert!(numbers_kept("Willpower : 95 / 100", "意志力 : 95 / 100"));
+        assert!(numbers_kept("P.M. 09:37 Residential Area", "午後9時37分 住宅街"));
+        assert!(numbers_kept("Updated Nov 14, 2026", "2026年11月14日に更新"));
+        assert!(numbers_kept("Costs 1,200 G", "１２００ G かかる"));
+        assert!(numbers_kept("No numbers", "数は無い"));
+        // 時刻が落ちた・数が変わった・桁が変わった
+        assert!(!numbers_kept("P.M. 09:37 Residential Area", "午後 住宅街"));
+        assert!(!numbers_kept("Willpower : 95 / 100", "意志力 : 59 / 100"));
+        assert!(!numbers_kept("Costs 1,200 G", "120 G かかる"));
+        assert!(!numbers_kept("Increases damage by 1 after each selection.", "選ぶたびにダメージが増える。"));
+    }
 
     #[test]
     fn signs_dropped_from_numbers_are_put_back() {
@@ -356,6 +479,10 @@ mod tests {
         );
         assert_eq!(normalize("インベントリがいっぱい!", "", "text", House::Jtf), "インベントリがいっぱい！");
         assert_eq!(normalize("開く…", "Open...", "menuitem", House::Ms), "開く...");
+        // OCR の短い大文字の札に、訳す側が足した句読点
+        assert_eq!(normalize("クレジット。", "CREDITS.", "line", House::Ms), "クレジット");
+        assert_eq!(normalize("ギャラリー、", "GALLERY", "line", House::Ms), "ギャラリー");
+        assert_eq!(normalize("終わった。", "All done.", "line", House::Ms), "終わった。");
     }
 
     #[test]
