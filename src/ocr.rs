@@ -65,12 +65,23 @@ impl Ocr {
         let buffer = CryptographicBuffer::CreateFromByteArray(bgra)?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, w as i32, h as i32)?;
         let result = self.engine.RecognizeAsync(&bitmap)?.get()?;
+        // 傾いた字が多い絵では、OCR は絵全体を回して読み、語の箱を回したあとの座標で返す（設計 layered-screens §4.1）。
+        // その角度だけ、絵の真ん中を中心に回し戻す
+        let angle = result.TextAngle().and_then(|a| a.Value()).unwrap_or(0.0);
+        let turn = unrotation(angle, w as f32, h as f32);
+        if std::env::var_os("KASANE_OCR_ANGLE").is_some() {
+            eprintln!("OCR の角度 {angle:+.2}° {w}x{h}{}", if turn.is_some() { "（箱を回し戻す）" } else { "" });
+        }
         let (mut lines, mut all_words) = (Vec::new(), Vec::new());
         for line in result.Lines()? {
             let mut found: Vec<(String, [f32; 4])> = Vec::new();
             for word in line.Words()? {
                 let r = word.BoundingRect()?;
-                found.push((word.Text()?.to_string(), [r.X, r.Y, r.X + r.Width, r.Y + r.Height]));
+                let mut b = [r.X, r.Y, r.X + r.Width, r.Y + r.Height];
+                if let Some(t) = &turn {
+                    b = t.apply(b);
+                }
+                found.push((word.Text()?.to_string(), b));
             }
             // 行の終わりの、字と濃さの違う 1〜2 字（字のすぐ右のアイコンを字として読んだ物）は捨てる
             let keep = trim_trailing_icons(bgra, w as usize, h as usize, &found);
@@ -89,6 +100,11 @@ impl Ocr {
                     },
                 })
                 .collect();
+            if std::env::var_os("KASANE_OCR_RAW").is_some() {
+                let ws: Vec<String> =
+                    boxes.iter().map(|b| format!("{}[{},{})", b.text, b.rect.x, b.rect.x + b.rect.w)).collect();
+                eprintln!("[ocr] {}", ws.join(" "));
+            }
             // 語と語の隙間に面の境目（色の違う面・区切りの線）があれば、そこで別の行にする（横に並んだタブ・ボタン）
             for part in split_at_faces(bgra, w as usize, boxes) {
                 let rect = part.iter().skip(1).fold(part[0].rect, |a, w| union(a, w.rect));
@@ -100,8 +116,62 @@ impl Ocr {
     }
 }
 
+/// OCR の角度（度）を回し戻す変換。小さい角度（OCR が絵を回していない）なら None
+pub struct Unrotation {
+    cx: f32,
+    cy: f32,
+    cos: f32,
+    sin: f32,
+}
+
+/// OCR が回して読んだとみなす角度の下限（度）
+const OCR_TURN_MIN_DEG: f64 = 0.5;
+
+pub fn unrotation(angle_deg: f64, w: f32, h: f32) -> Option<Unrotation> {
+    if !angle_deg.is_finite() || angle_deg.abs() < OCR_TURN_MIN_DEG {
+        return None;
+    }
+    // まだ試し: KASANE_OCR_TURN=1 のときだけ（300 枚の評価で、ふつうの画面の読み直しの小さな絵にも 1.5〜5.5 度が出て、
+    // 回し戻すと誤りが 9.0 → 9.3% に増えた。傾いた画面だけに絞る決まりを決めてから）
+    let sign = match std::env::var("KASANE_OCR_TURN").as_deref() {
+        Ok("1") => 1.0,
+        Ok("-1") => -1.0,
+        _ => return None,
+    };
+    let t = (sign * angle_deg).to_radians() as f32;
+    Some(Unrotation { cx: w / 2.0, cy: h / 2.0, cos: t.cos(), sin: t.sin() })
+}
+
+impl Unrotation {
+    /// 箱 [x0, y0, x1, y1]（回したあとの座標）の四隅を回し戻し、それを囲む箱を返す
+    pub fn apply(&self, b: [f32; 4]) -> [f32; 4] {
+        let mut out = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for (x, y) in [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])] {
+            let (dx, dy) = (x - self.cx, y - self.cy);
+            let (rx, ry) = (self.cx + dx * self.cos - dy * self.sin, self.cy + dx * self.sin + dy * self.cos);
+            out = [out[0].min(rx), out[1].min(ry), out[2].max(rx), out[3].max(ry)];
+        }
+        out
+    }
+}
+
 /// 面の境目とみなす、地の色の距離（RGB の距離）
 const FACE_DIFF: i32 = 40;
+/// 地の色の違いを面の境目と見る、隙間の広さの下限（em の倍）。これより狭い隙間はふつうの語の間
+const WORD_GAP_EM: f32 = 0.8;
+/// 同じく、字の送り（`advance_of`）の倍。等幅の書体は語の間が 1 字分（0.6 em を超える）あくので、em だけで決めると
+/// ふつうの語の間でも地の違いで切る（Z.A.T.O. 2026-11-16: ぼかした絵の上の「… Those constitute」「for」）
+const GAP_ADVANCES: f32 = 1.6;
+
+/// 字の送り（空白も 1 字に数えた、1 字あたりの幅 px）。4 字に満たなければ 0（決めない）
+pub fn advance_of(text: &str, w: i32) -> f32 {
+    let n = text.chars().count();
+    if n >= 4 {
+        w.max(0) as f32 / n as f32
+    } else {
+        0.0
+    }
+}
 
 /// 1 行の語（左から）を、語と語の隙間に面の境目（`face_boundary`）がある所で切る。語が無ければ空。
 pub fn split_at_faces(bgra: &[u8], w: usize, words: Vec<Word>) -> Vec<Vec<Word>> {
@@ -111,10 +181,13 @@ pub fn split_at_faces(bgra: &[u8], w: usize, words: Vec<Word>) -> Vec<Vec<Word>>
     let rect = words.iter().skip(1).fold(words[0].rect, |a, w| union(a, w.rect));
     let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
     let em = em_of(&text, rect.h);
+    let advance = advance_of(&text, rect.w);
     let mut out: Vec<Vec<Word>> = Vec::new();
     for word in words {
         match out.last_mut() {
-            Some(run) if !face_boundary(bgra, w, run.last().expect("runs are never empty").rect, word.rect, em) => {
+            Some(run)
+                if !face_boundary(bgra, w, run.last().expect("runs are never empty").rect, word.rect, em, advance) =>
+            {
                 run.push(word)
             }
             _ => out.push(vec![word]),
@@ -125,8 +198,8 @@ pub fn split_at_faces(bgra: &[u8], w: usize, words: Vec<Word>) -> Vec<Vec<Word>>
 
 /// 同じ高さに並ぶ 2 つの字の箱 `a`（左）と `b`（右）の隙間に、面の境目があるか（設計 wave3 §1.1: 横に並んだ別の札
 /// ——タブ・ボタン——を 1 つの文にしない）。`px` は幅 `pw` の BGRA、箱はその中の座標、`em` は字の大きさ（`em_of`）。
-/// 1. 隙間のすぐ左と、すぐ右の地の色の距離が `FACE_DIFF` を超える（色の違う面。選んだタブとほかのタブ）。地の色は、
-///    箱の端をはさむ 4 px の幅の、字の箱のすぐ上・すぐ下 3 行の画素の中央値
+/// 1. 隙間が `WORD_GAP_EM` em 以上かつ字の送り `advance` の `GAP_ADVANCES` 倍以上で、隙間のすぐ左と、すぐ右の地の色の距離が `FACE_DIFF` を超える（色の違う面。選んだ
+///    タブとほかのタブ）。地の色は、箱の端をはさむ 4 px の幅の、字の箱のすぐ上・すぐ下 3 行の画素の中央値
 /// 2. 隙間の中に、行の高さ（1.2 em）の 8 割以上にわたって地でない画素が続く細い物がある（縦・斜めの区切り線、
 ///    タブの縁）。字の線は語の箱の中にあるので当たらない。いちばん背の高い字（l・I・括弧）も 1 em に届かない。
 ///    1 行あたりの太さが行の高さの 35% を超える物（アイコン）と、字の箱の上端・下端のどちらかに届かない物（読み落とした
@@ -134,7 +207,7 @@ pub fn split_at_faces(bgra: &[u8], w: usize, words: Vec<Word>) -> Vec<Vec<Word>>
 ///
 /// 両側の地がまだら（絵・写真の上の字: 画素の 6 割が中央値から `FACE_DIFF` 以内に入らない）なら、地が決まらないので
 /// どちらも見ない（境目なしとする）。隙間が無い（重なる・接する）箱も境目なし。
-pub fn face_boundary(px: &[u8], pw: usize, a: Rect, b: Rect, em: f32) -> bool {
+pub fn face_boundary(px: &[u8], pw: usize, a: Rect, b: Rect, em: f32, advance: f32) -> bool {
     let ph = (px.len() / 4 / pw.max(1)) as i32;
     let (gx0, gx1) = ((a.x + a.w).max(0), b.x.min(pw as i32));
     let (y0, y1) = (a.y.min(b.y).max(0), (a.y + a.h).max(b.y + b.h).min(ph));
@@ -177,7 +250,12 @@ pub fn face_boundary(px: &[u8], pw: usize, a: Rect, b: Rect, em: f32) -> bool {
     if !flat_l && !flat_r {
         return false;
     }
-    if dist2(left, right) > FACE_DIFF * FACE_DIFF {
+    // 地の色の違いで切るのは、隙間がふつうの語の間より広いときだけ（2026-11-15: 半透明の帯の台詞が人物の絵の上を
+    // 横切ると、語の間でも地が変わる。flashback の 1 行が「…deliver」「Take me to a place that」「represents …」の
+    // 3 つに割れて別々に訳された。テストの札の間は 1.1 em、台詞の語の間は 0.3〜0.6 em）。区切り線（下の 2）は隙間の広さに
+    // よらず見る
+    let wide = (WORD_GAP_EM * em).max(GAP_ADVANCES * advance);
+    if (gx1 - gx0) as f32 >= wide && dist2(left, right) > FACE_DIFF * FACE_DIFF {
         return true;
     }
     // 2. 行の高さ（1.2 em。箱の真ん中に置く）の帯で、地でない画素のつながり（8 近傍）
@@ -219,7 +297,11 @@ pub fn face_boundary(px: &[u8], pw: usize, a: Rect, b: Rect, em: f32) -> bool {
         let rows = (bottom + 1 - top) as f32;
         let reach = ((y1 - y0) as f32 * 0.15).ceil() as i32;
         let (top, bottom) = (by0 + top as i32, by0 + bottom as i32);
-        if rows >= 0.8 * line_h && (count as f32 / rows) <= 0.35 * line_h && top <= y0 + reach && bottom >= y1 - 1 - reach {
+        if rows >= 0.8 * line_h
+            && (count as f32 / rows) <= 0.35 * line_h
+            && top <= y0 + reach
+            && bottom >= y1 - 1 - reach
+        {
             return true;
         }
     }
@@ -311,7 +393,8 @@ pub fn rejoin_split_words(words: Vec<(String, [f32; 4])>) -> Vec<(String, [f32; 
         // 最後の語のほかは英字だけ、最後の語は句読点を除いて英字だけ。語の間は字の高さより狭い
         let n = parts.len();
         let ok_text = parts[..n - 1].iter().all(|p| letters(&p.0)) && letters(&core(&parts[n - 1].0));
-        let close = parts.windows(2).all(|w| w[1].1[0] - w[0].1[2] < (w[0].1[3] - w[0].1[1]).max(w[1].1[3] - w[1].1[1]));
+        let close =
+            parts.windows(2).all(|w| w[1].1[0] - w[0].1[2] < (w[0].1[3] - w[0].1[1]).max(w[1].1[3] - w[1].1[1]));
         let joined: String = parts.iter().map(|p| core(&p.0)).collect();
         ok_text
             && close
@@ -325,7 +408,10 @@ pub fn rejoin_split_words(words: Vec<(String, [f32; 4])>) -> Vec<(String, [f32; 
         let take = [3usize, 2].into_iter().find(|&k| i + k <= words.len() && joins(&words[i..i + k])).unwrap_or(1);
         let part = &words[i..i + take];
         let text: String = part.iter().map(|p| p.0.as_str()).collect();
-        let r = part.iter().skip(1).fold(part[0].1, |a, p| [a[0].min(p.1[0]), a[1].min(p.1[1]), a[2].max(p.1[2]), a[3].max(p.1[3])]);
+        let r = part
+            .iter()
+            .skip(1)
+            .fold(part[0].1, |a, p| [a[0].min(p.1[0]), a[1].min(p.1[1]), a[2].max(p.1[2]), a[3].max(p.1[3])]);
         out.push((text, r));
         i += take;
     }
@@ -398,7 +484,97 @@ pub fn looks_like_code(text: &str) -> bool {
     let symbols = t.chars().filter(|c| "{}[]=<>|&*#$\\/_`~^%@".contains(*c)).count();
     let words = t.split_whitespace().count();
     // コードの記号が多いか、空白の無い長い塊（パス・URL・識別子）だけ
-    symbols * 100 >= total * 15 || (words <= 2 && total >= 16 && t.contains(['/', '\\', '_', '.', '=']))
+    // 塊の中の「. / \ _ =」だけを見る（文の終わりの「.」は数えない: 「point-and-click adventure.」は文の終わりの行）
+    let inner = t.split_whitespace().any(|w| {
+        w.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']).contains(['/', '\\', '_', '.', '='])
+    });
+    symbols * 100 >= total * 15 || (words <= 2 && total >= 16 && inner)
+}
+
+/// 字の間をあけた題（「F l a s h B a c k」）の切れ端か: 空白で切った語が 2 つ以上あり、みな英字 1 字。字をつないだ
+/// 語を返す（2026-11-16: 切れ端「s h」を訳す側が「はぁ」と訳した）
+pub fn letter_spaced(text: &str) -> Option<String> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    (toks.len() >= 2 && toks.iter().all(|t| t.chars().count() == 1 && t.chars().all(char::is_alphabetic)))
+        .then(|| toks.concat())
+}
+
+/// 「キー: 値」の形の行か（YAML・設定の行: 「name: Login to Azure」「with:」「acrName: myregistry」）。キーは空白の無い
+/// 識別子で、小文字か「_」で始まる（札の「Note:」「Status:」は当たらない）。頭に一覧の「-」があってもよい
+fn key_value_line(text: &str) -> bool {
+    let t = text.trim().trim_start_matches(['-', ' ']);
+    let Some((key, _)) = t.split_once(':') else { return false };
+    let key = key.trim_end();
+    !key.is_empty()
+        && key.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// 行ごとに、コードの枠の中の行か（2026-11-16: 画面のコードの枠の YAML の「steps:」「- name: Login to Azure」
+/// 「with:」が訳された。1 行ずつ見ると文にも見える）。上下に続く行（間が行の高さの 2.5 倍まで、左右が重なる）の
+/// まとまりが 3 行以上で、その 6 割以上がコード（`looks_like_code`）か「キー: 値」の行で、6 字以上の行の 7 割以上の
+/// 字の送りが中央値から 5% 以内（等幅の字）なら、まとまりの行はみなコード。コードの行が 8 割以上なら、等幅でなくても
+pub fn code_blocks(lines: &[Line]) -> Vec<bool> {
+    let n = lines.len();
+    let mut group: Vec<usize> = (0..n).collect();
+    fn root(g: &mut [usize], i: usize) -> usize {
+        let mut i = i;
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
+        }
+        i
+    }
+    let ems: Vec<f32> = lines.iter().map(|l| em_of(&l.text, l.rect.h)).collect();
+    for i in 0..n {
+        for j in i + 1..n {
+            let (a, b) = (lines[i].rect, lines[j].rect);
+            let em = ems[i].max(ems[j]);
+            let gap = (b.y - (a.y + a.h)).max(a.y - (b.y + b.h)) as f32;
+            // 左右は 4 em ずつ広げて重なるか（同じ行の切れ端「name:」と「Login to Azure」、字下げの違う行）
+            let reach = (4.0 * em) as i32;
+            let side = a.x - reach < b.x + b.w && b.x - reach < a.x + a.w;
+            if gap <= 3.0 * em && side {
+                let (ri, rj) = (root(&mut group, i), root(&mut group, j));
+                group[ri] = rj;
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..n).map(|i| root(&mut group, i)).collect();
+    let mut out = vec![false; n];
+    for r in 0..n {
+        let members: Vec<usize> = (0..n).filter(|&i| roots[i] == r).collect();
+        if std::env::var_os("KASANE_CODE_DEBUG").is_some() && !members.is_empty() && members.len() < 3 {
+            let t: Vec<String> = members.iter().map(|&i| format!("{}@{:?}", lines[i].text, lines[i].rect)).collect();
+            eprintln!("[code] small {t:?}");
+        }
+        if members.len() < 3 {
+            continue;
+        }
+        let code = members.iter().filter(|&&i| looks_like_code(&lines[i].text) || key_value_line(&lines[i].text)).count();
+        let mut adv: Vec<f32> = members
+            .iter()
+            .filter(|&&i| lines[i].text.chars().count() >= 6)
+            .map(|&i| advance_of(&lines[i].text, lines[i].rect.w))
+            .filter(|a| *a > 0.0)
+            .collect();
+        adv.sort_by(f32::total_cmp);
+        let med = adv.get(adv.len() / 2).copied().unwrap_or(0.0);
+        let even = |i: usize| (advance_of(&lines[i].text, lines[i].rect.w) / med - 1.0).abs() <= 0.05;
+        let mono = adv.len() >= 3 && adv.iter().filter(|a| (*a / med - 1.0).abs() <= 0.05).count() * 10 >= adv.len() * 7;
+        if std::env::var_os("KASANE_CODE_DEBUG").is_some() {
+            let texts: Vec<&str> = members.iter().map(|&i| lines[i].text.as_str()).collect();
+            eprintln!("[code] {} lines, code {code}, mono {mono} adv {adv:?}: {texts:?}", members.len());
+        }
+        if (code * 10 >= members.len() * 6 && mono) || code * 10 >= members.len() * 8 {
+            // まとまりの中でも、比例の字の普通の文（コードの前置きの 1 行など）は外さない
+            for i in members {
+                let t = &lines[i].text;
+                out[i] = looks_like_code(t) || key_value_line(t) || t.chars().count() < 6 || (mono && even(i));
+            }
+        }
+    }
+    out
 }
 
 /// Windows の OCR が 1 行を 2 つに分けた所をつなぐ（引用符・省略記号のあとの広めの空白で分けることがある:
@@ -406,12 +582,14 @@ pub fn looks_like_code(text: &str) -> bool {
 /// 終わり、隙間が行の高さの 2 倍以内のとき。右が大文字で始まる切れ端（同じ行に並んだ札・メニュー）と、間に面の
 /// 境目がある切れ端（`apart(左, 右)`。`face_boundary`）はつながない。戻り値はつないだ行と、つないだ数。
 pub fn join_row_continuations(lines: Vec<Line>, apart: &dyn Fn(&Line, &Line) -> bool) -> (Vec<Line>, usize) {
+    // 左から並べる（上から並べると、左の行より数 px 上にある短い続き「for」が先に来て、つなげなかった。Z.A.T.O. 2026-11-16）。
+    // 続きは、左にある行のうち、隙間のいちばん狭い物につなぐ
     let mut sorted = lines;
-    sorted.sort_by_key(|l| (l.rect.y + l.rect.h / 2, l.rect.x));
+    sorted.sort_by_key(|l| (l.rect.x, l.rect.y));
     let mut out: Vec<Line> = Vec::new();
     let mut joined = 0;
     for l in sorted {
-        let next = out.iter_mut().rev().take(8).find(|a| {
+        let next = out.iter_mut().filter(|a| {
             let overlap = (a.rect.y + a.rect.h).min(l.rect.y + l.rect.h) - a.rect.y.max(l.rect.y);
             let h = a.rect.h.min(l.rect.h).max(1);
             let gap = l.rect.x - (a.rect.x + a.rect.w);
@@ -423,7 +601,7 @@ pub fn join_row_continuations(lines: Vec<Line>, apart: &dyn Fn(&Line, &Line) -> 
                 || prev.ends_with('\u{2026}');
             overlap * 10 >= h * 6 && gap >= 0 && gap <= 2 * a.rect.h.max(l.rect.h) && cont && !apart(a, &l)
         });
-        match next {
+        match next.min_by_key(|a| l.rect.x - (a.rect.x + a.rect.w)) {
             Some(a) => {
                 a.text = format!("{} {}", a.text.trim_end(), l.text.trim_start());
                 a.rect = union(a.rect, l.rect);
@@ -432,6 +610,7 @@ pub fn join_row_continuations(lines: Vec<Line>, apart: &dyn Fn(&Line, &Line) -> 
             None => out.push(l),
         }
     }
+    out.sort_by_key(|l| (l.rect.y + l.rect.h / 2, l.rect.x));
     (out, joined)
 }
 
@@ -449,20 +628,30 @@ pub fn union(a: Rect, b: Rect) -> Rect {
 /// 行ごとに訳して大きさも地もばらばらになっていた（architecture-next §17・M6）。ただし中央揃えで並んだメニューの
 /// 項目をつながないよう、中央・右だけでそろうときは、続きの印があるか、前の行が 5 語以上で文で終わっていないこと。
 pub fn group(lines: &[Line]) -> Vec<Vec<Line>> {
-    group_with(lines, &|_, _| false)
+    group_with(lines, &|_, _| false, &|_, _| false)
 }
 
 /// `group` に、画素の手がかり `same_item(上の行, 下の行)`（2 つの行が同じ 1 つの札・帯・ボタンの中にあるか）を
 /// 足した形。文面では別の文に見える短い 2 行（「Recovered Text / Message」: 縦に並んだメニューの項目と区別が
 /// つかない）も、同じ札の中にあれば 1 つの文にする。どちらの行も 4 語まで、上の行が文で終わっていないときだけ
 /// （札の中の名前と本文・見出しと説明はつながない）。
-pub fn group_with(lines: &[Line], same_item: &dyn Fn(&Line, &Line) -> bool) -> Vec<Vec<Line>> {
+///
+/// `differ(上の行, 下の行)` は、2 つの行の字の色がはっきり違うか（White Night Dream 2026-11-16: 薄い色の題「White Night
+/// Dream」と濃い色の項目「Continue」が 1 つの文になり、字の色も 2 行まとめて濃い方になった）。違えば、文の続きの印
+/// （小文字で始まる・ハイフンか読点で終わる）が無いかぎり、別の文にする。
+pub fn group_with(
+    lines: &[Line],
+    same_item: &dyn Fn(&Line, &Line) -> bool,
+    differ: &dyn Fn(&Line, &Line) -> bool,
+) -> Vec<Vec<Line>> {
     let mut sorted: Vec<&Line> = lines.iter().collect();
     sorted.sort_by_key(|l| (l.rect.y, l.rect.x));
     let mut groups: Vec<Vec<Line>> = Vec::new();
+    // 札の中の行として（画素の手がかりで）つないだ段落（一覧として分け直さない）
+    let mut on_item: Vec<bool> = Vec::new();
     for l in sorted {
         let mut placed = false;
-        for g in groups.iter_mut() {
+        for (g, by_item) in groups.iter_mut().zip(on_item.iter_mut()) {
             let last = g.last().expect("groups are never empty");
             let (a, b) = (last.rect, l.rect);
             // 数だけの行・キーの名前だけの行から文は始まらない
@@ -504,7 +693,10 @@ pub fn group_with(lines: &[Line], same_item: &dyn Fn(&Line, &Line) -> bool) -> V
             if key_names(&l.text) {
                 continue;
             }
-            if (column && !label && near_below && (!ends || cont) && (!value || cont)) || (item && !value) {
+            let joins = (column && !label && near_below && (!ends || cont) && (!value || cont)) || (item && !value);
+            let marked = l.text.chars().next().is_some_and(|c| c.is_lowercase()) || prev.ends_with(['-', ',']);
+            if joins && (marked || !differ(last, l)) {
+                *by_item |= item && !(column && !label && near_below && (!ends || cont) && (!value || cont));
                 g.push(l.clone());
                 placed = true;
                 break;
@@ -512,10 +704,33 @@ pub fn group_with(lines: &[Line], same_item: &dyn Fn(&Line, &Line) -> bool) -> V
         }
         if !placed {
             groups.push(vec![l.clone()]);
+            on_item.push(false);
         }
     }
-    groups.sort_by_key(|g| (g[0].rect.y / 40, g[0].rect.x));
-    groups
+    // 一覧（メニューの項目・やることの並び）は 1 行ずつ: 2 行以上で、どの行も 5 語まで・大文字か数字で始まり、文の
+    // 終わり（.!?）も続きの印（読点・ハイフン・冠詞や前置詞で終わる）も無い段落（OpenTTD のグラフのメニュー
+    // 「Operating profit graph / Income graph / …」が 1 つの文として訳されていた。2026-11-16）
+    let mut out: Vec<Vec<Line>> = Vec::new();
+    for (g, by_item) in groups.into_iter().zip(on_item) {
+        if !by_item && g.len() >= 2 && g.iter().all(|l| list_item(&l.text)) {
+            out.extend(g.into_iter().map(|l| vec![l]));
+        } else {
+            out.push(g);
+        }
+    }
+    out.sort_by_key(|g| (g[0].rect.y / 40, g[0].rect.x));
+    out
+}
+
+/// 一覧の 1 行らしいか（`group_with`）: 5 語まで、頭の印（- • * ·）を除いて大文字か数字で始まり、文の終わり・読点・
+/// ハイフン・続く語（`hangs`）で終わらない
+fn list_item(text: &str) -> bool {
+    let t = text.trim().trim_start_matches(['-', '\u{2022}', '*', '\u{00b7}', ' ']);
+    let words = t.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+    (1..=5).contains(&words)
+        && t.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit())
+        && !t.ends_with(['.', '!', '?', ',', ';', ':', '-'])
+        && !hangs(t)
 }
 
 /// 行の箱の高さ `h` から見込む字の大きさ（em）。箱は字にぴったりなので、行に背の高い字（大文字・数字・b d f h k l t）
@@ -662,14 +877,17 @@ pub(crate) mod tests {
         assert!(joined("Investigate the", "Gang History"));
         // 同じ札の中にあると画素で分かれば、文面では決められない 2 行もつなぐ（長い行・文で終わる行はつながない）
         let on_card = |a: &str, b: &str| {
-            group_with(&[line(a, 100, 100, 200), line(b, 100, 134, 120)], &|_, _| true).len() == 1
+            group_with(&[line(a, 100, 100, 200), line(b, 100, 134, 120)], &|_, _| true, &|_, _| false).len() == 1
         };
         assert!(!joined("Recovered Text", "Message"));
         assert!(on_card("Recovered Text", "Message"));
         assert!(!on_card("Nancy", "Hello there, how are you today?"));
         assert!(!on_card("All done.", "Next chapter"));
         // 小文字だけの行（箱が低い）も、前の行の続き
-        let low = group(&[line("lowers his head", 100, 100, 300), Line { text: "once more.".into(), rect: Rect { x: 100, y: 140, w: 120, h: 13 } }]);
+        let low = group(&[
+            line("lowers his head", 100, 100, 300),
+            Line { text: "once more.".into(), rect: Rect { x: 100, y: 140, w: 120, h: 13 } },
+        ]);
         assert_eq!(low.len(), 1);
         // 数だけの行は、前の行が続く形のときだけ文に入る
         assert!(joined("Appointment on the", "29th"));
@@ -689,7 +907,10 @@ pub(crate) mod tests {
         let w = |t: &str, x0: f32, x1: f32| (t.to_string(), [x0, 0.0, x1, 16.0]);
         let texts = |ws: Vec<(String, [f32; 4])>| ws.into_iter().map(|w| w.0).collect::<Vec<_>>();
         assert_eq!(texts(super::rejoin_split_words(vec![w("TIT", 0.0, 40.0), w("LE", 50.0, 75.0)])), ["TITLE"]);
-        assert_eq!(texts(super::rejoin_split_words(vec![w("CONTROL", 0.0, 100.0), w("S", 110.0, 120.0)])), ["CONTROLS"]);
+        assert_eq!(
+            texts(super::rejoin_split_words(vec![w("CONTROL", 0.0, 100.0), w("S", 110.0, 120.0)])),
+            ["CONTROLS"]
+        );
         assert_eq!(
             texts(super::rejoin_split_words(vec![w("NO", 0.0, 30.0), w("S", 45.0, 55.0), w("IGNAL", 65.0, 130.0)])),
             ["NO", "SIGNAL"]
@@ -697,10 +918,16 @@ pub(crate) mod tests {
         assert_eq!(texts(super::rejoin_split_words(vec![w("CREDI", 0.0, 70.0), w("TS.", 80.0, 110.0)])), ["CREDITS."]);
         // 2 つとも辞書の語・間が広い・数字まじりは、つながない
         assert_eq!(texts(super::rejoin_split_words(vec![w("in", 0.0, 20.0), w("to", 30.0, 50.0)])), ["in", "to"]);
-        assert_eq!(texts(super::rejoin_split_words(vec![w("CONTROL", 0.0, 100.0), w("S", 140.0, 150.0)])), ["CONTROL", "S"]);
+        assert_eq!(
+            texts(super::rejoin_split_words(vec![w("CONTROL", 0.0, 100.0), w("S", 140.0, 150.0)])),
+            ["CONTROL", "S"]
+        );
         assert_eq!(texts(super::rejoin_split_words(vec![w("a", 0.0, 10.0), w("dwarf", 20.0, 70.0)])), ["a", "dwarf"]);
         assert_eq!(super::rejoin_split_text("CONTROL S"), "CONTROLS");
-        assert_eq!(super::rejoin_split_text("To start with, it's a yellow dwarf."), "To start with, it's a yellow dwarf.");
+        assert_eq!(
+            super::rejoin_split_text("To start with, it's a yellow dwarf."),
+            "To start with, it's a yellow dwarf."
+        );
     }
 
     #[test]
@@ -727,7 +954,12 @@ pub(crate) mod tests {
         assert_eq!(super::trim_trailing_icons(&px, w, h, &words), 3);
         // 字と同じ濃さでも、字より背が高い・1 字にしては幅が広い物（線で描いたアイコン）は捨てる
         let tall = |t: &str, x0: f32, x1: f32| (t.to_string(), [x0, 2.0, x1, 28.0]);
-        let words = [word("Press", 10.0, 70.0), word("button", 78.0, 130.0), tall("C]", 170.0, 186.0), tall("[f]", 170.0, 186.0)];
+        let words = [
+            word("Press", 10.0, 70.0),
+            word("button", 78.0, 130.0),
+            tall("C]", 170.0, 186.0),
+            tall("[f]", 170.0, 186.0),
+        ];
         assert_eq!(super::trim_trailing_icons(&px, w, h, &words), 2);
         let words = [word("Press", 10.0, 70.0), word("button", 78.0, 130.0), word("C", 136.0, 186.0)];
         assert_eq!(super::trim_trailing_icons(&px, w, h, &words), 2);
@@ -824,7 +1056,8 @@ pub(crate) mod tests {
     fn a_line_ocr_split_after_an_ellipsis_is_joined_again() {
         let at = |text: &str, x: i32, w: i32| Line { text: text.into(), rect: Rect { x, y: 100, w, h: 20 } };
         // 「I can't...」と「remember a thing.」: 右が小文字で始まる
-        let (lines, n) = join_row_continuations(vec![at("remember a thing.", 160, 150), at("I can't...", 40, 100)], &|_, _| false);
+        let (lines, n) =
+            join_row_continuations(vec![at("remember a thing.", 160, 150), at("I can't...", 40, 100)], &|_, _| false);
         assert_eq!(n, 1);
         assert_eq!(lines[0].text, "I can't... remember a thing.");
         assert_eq!(lines[0].rect, Rect { x: 40, y: 100, w: 270, h: 20 });
@@ -841,18 +1074,15 @@ pub(crate) mod tests {
         // Z.A.T.O. の字の間の広い等幅の書体: 語の間が 1 字半ほどあき、OCR が 3 つに分けた
         // 画素も見る: 地は一様で、語の間に区切りは無い（面の境目で分けない）
         let at = |text: &str, x: i32, w: i32| Line { text: text.into(), rect: Rect { x, y: 120, w, h: 22 } };
-        let pieces = vec![
-            at("very unusual star?", 685, 285),
-            at("Did you know that our Sun", 188, 400),
-            at("is a", 620, 52),
-        ];
+        let pieces =
+            vec![at("very unusual star?", 685, 285), at("Did you know that our Sun", 188, 400), at("is a", 620, 52)];
         let (pw, ph) = (1000usize, 200usize);
         let mut px = page(pw, ph, [40, 40, 40]);
         for l in &pieces {
             strokes(&mut px, pw, l.rect, [230, 230, 230]);
         }
         let apart = |a: &Line, b: &Line| {
-            face_boundary(&px, pw, a.rect, b.rect, em_of(&a.text, a.rect.h).max(em_of(&b.text, b.rect.h)))
+            face_boundary(&px, pw, a.rect, b.rect, em_of(&a.text, a.rect.h).max(em_of(&b.text, b.rect.h)), 0.0)
         };
         let (lines, n) = join_row_continuations(pieces, &apart);
         assert_eq!(n, 2);
@@ -907,12 +1137,84 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn menus_and_lists_stay_one_item_per_line() {
+        let at = |text: &str, y: i32, w: i32| Line { text: text.into(), rect: Rect { x: 100, y, w, h: 16 } };
+        // OpenTTD のグラフのメニュー: 1 行ずつ
+        let menu = [
+            at("Operating profit graph", 100, 230),
+            at("Income graph", 120, 120),
+            at("Delivered cargo graph", 140, 210),
+            at("Performance history graph", 160, 250),
+        ];
+        assert_eq!(group(&menu).len(), 4);
+        // 折り返した文は 1 つのまま（大文字で始まる行があっても、文の終わりがある）
+        let prose = [
+            at("General Patton's Third Army counter-offensive on the", 100, 520),
+            at("Southern shoulder has gone well for the Americans. They", 120, 520),
+            at("have bypassed the German units.", 140, 300),
+        ];
+        assert_eq!(group(&prose).len(), 1);
+        // 2 行の題（冠詞で終わる）はつなぐ
+        assert_eq!(group(&[at("Investigate the", 100, 150), at("Gang History", 120, 120)]).len(), 1);
+    }
+
+    #[test]
+    fn letter_spaced_titles_and_code_blocks() {
+        assert_eq!(letter_spaced("F l a s h B a c k").as_deref(), Some("FlashBack"));
+        assert_eq!(letter_spaced("s h").as_deref(), Some("sh"));
+        assert_eq!(letter_spaced("I am here"), None);
+        // 等幅の字の YAML: キーだけの行も、文に見える値の行もコード。前置きの普通の文（比例の字）は外さない
+        let mono = |text: &str, x: i32, y: i32| Line {
+            text: text.into(),
+            rect: Rect { x, y, w: (text.chars().count() as f32 * 9.9) as i32, h: 17 },
+        };
+        let lines = [
+            Line { text: "Here is the workflow file for the deploy job:".into(), rect: Rect { x: 20, y: 20, w: 330, h: 17 } },
+            mono("steps:", 20, 73),
+            mono("- name: Login to Azure", 41, 137),
+            mono("uses: azure/login@v1", 61, 168),
+            mono("with:", 61, 200),
+            mono("acrName: myregistry", 81, 232),
+            mono("resourceGroup: my-rg", 81, 264),
+        ];
+        let code = code_blocks(&lines);
+        assert_eq!(code, [false, true, true, true, true, true, true]);
+        // 比例の字の、「キー: 値」の形の行が 2 行あるだけの札（「Note: …」「Status: Running」）はコードにしない
+        let ui = [
+            Line { text: "Note: changes apply after restart".into(), rect: Rect { x: 20, y: 20, w: 250, h: 17 } },
+            Line { text: "Status: Running".into(), rect: Rect { x: 20, y: 45, w: 110, h: 17 } },
+            Line { text: "Your game was saved a minute ago".into(), rect: Rect { x: 20, y: 70, w: 230, h: 17 } },
+        ];
+        assert!(code_blocks(&ui).iter().all(|c| !c));
+    }
+
+    #[test]
     fn tabs_side_by_side_are_separate_labels() {
         let (px, w, words) = tab_strip();
         let parts = split_at_faces(&px, w, words);
         let texts: Vec<String> =
             parts.iter().map(|p| p.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")).collect();
         assert_eq!(texts, ["Video", "Audio", "Game", "Controls", "Multiplayer"]);
+    }
+
+    #[test]
+    fn a_sentence_crossing_a_picture_is_not_split_at_word_gaps() {
+        // 半透明の帯の台詞が、人物の絵の上を横切る（flashback 2026-11-15）: 語の間で地が暗い面から明るい面に変わるが、
+        // 隙間はふつうの語の間（0.4 em）。区切り線も無い
+        let (w, h) = (400usize, 40usize);
+        let mut px = page(w, h, [40, 38, 36]);
+        fill(&mut px, w, Rect { x: 200, y: 0, w: 200, h: 40 }, [150, 160, 175]);
+        let a = Rect { x: 120, y: 10, w: 72, h: 20 };
+        let b = Rect { x: 202, y: 10, w: 80, h: 20 };
+        strokes(&mut px, w, a, [235, 235, 235]);
+        strokes(&mut px, w, b, [235, 235, 235]);
+        let em = em_of("place that", 20);
+        assert!((b.x - a.x - a.w) as f32 / em < WORD_GAP_EM);
+        assert!(!face_boundary(&px, w, a, b, em, 0.0));
+        // 同じ地の違いでも、隙間が札の間ほど広ければ境目
+        let b2 = Rect { x: 230, y: 10, w: 80, h: 20 };
+        strokes(&mut px, w, b2, [235, 235, 235]);
+        assert!(face_boundary(&px, w, a, b2, em, 0.0));
     }
 
     #[test]

@@ -209,6 +209,33 @@ impl Motion {
     }
 }
 
+/// 訳文の縁取り（settings.json の `outline`。見立てと決まりは look/outline.rs）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Outline {
+    /// 元の字に縁取りがあると見たときだけ付ける。ただし、縁が字と見分けにくい色のとき、地が平らで縁が無くても
+    /// 読める色のときは付けない（標準）
+    #[default]
+    Auto,
+    /// 付けない（単色の字だけ）
+    None,
+    /// 元に縁が無くても、字と逆の明るさの細い縁を付ける（模様のある地や、字と地の明るさが近い所で読みやすい）
+    Always,
+}
+
+impl Outline {
+    pub fn name(self) -> &'static str {
+        match self {
+            Outline::Auto => "auto",
+            Outline::None => "none",
+            Outline::Always => "always",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Outline> {
+        [Outline::Auto, Outline::None, Outline::Always].into_iter().find(|m| m.name() == s)
+    }
+}
+
 impl Fit {
     /// settings.json の値から。前の設定（1 つだけ選ぶ `fit`、さらに前の吹き出しのオン・オフ `notes`）も読み替える:
     /// shrink → 下限 0.5 / english・notes=false → 英語のまま / note・wrap・extend → 標準（全部入）。
@@ -293,6 +320,8 @@ pub struct Options {
     /// 和文の書体（`font`）: 空か "auto" なら元の字から選ぶ（look/typeset.rs の `map_family`）。書体の名前
     /// （"Yu Mincho"・"BIZ UDPGothic" など、この PC に入っている物）なら、どの訳もその書体で描く
     pub font: String,
+    /// 訳文の縁取り（`outline`: auto / none / always。標準は auto）
+    pub outline: Outline,
     /// 開発用: K2 の形状を使って単行の傾斜描画を試す。
     pub tilted_text: bool,
     /// 開発用の審判（judge.rs）: 訳を重ねた画面を K2 で見て、おかしそうな画面を残す（標準は切ってある。`capture` も要る）
@@ -302,6 +331,13 @@ pub struct Options {
     pub all_out: bool,
     /// 学習の組を貯める（learn.rs。標準は切ってある）
     pub learn: Learn,
+    /// プライベート（`private`。一時的な入り切り。標準は切）: 入りの間は、端末に何も書き残さない。学習の組・W1 の材料・
+    /// 審判の保存・訳の記録（tm.jsonl）・動きの記録（trace.jsonl）を、それぞれの設定が入りでも書かない。選んだ窓の四隅の
+    /// 括弧を濃い紺で出したままにして、入りだと分かるようにする。切れば元どおり書く
+    pub private: bool,
+    /// 上に開いた窓も訳す（`follow`。標準は切）: 訳している窓の手前に、同じアプリの窓（選ぶたびに開く窓・ツールチップ・
+    /// メニュー）が開いたら、その窓にも自動で重ね、閉じたら外す（main.rs の `follow_popups`）
+    pub follow: bool,
 }
 
 /// 学習の組（窓の絵と読み取りの答え）を、端末の中に貯めるか（M3.5）。
@@ -383,13 +419,24 @@ impl Default for Options {
             w1_veto: W1Veto::All,
             pick_skip: Vec::new(),
             font: String::new(),
+            outline: Outline::Auto,
             tilted_text: false,
             judge: false,
             all_out: false,
             fade_out: true,
             learn: Learn::default(),
+            private: false,
+            follow: false,
         }
     }
+}
+
+/// プライベートが入りか（書き残す所が読む。設定を読むたびに合わせる）
+static PRIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// プライベートが入りか（入りなら、端末に何も書き残さない）
+pub fn private() -> bool {
+    PRIVATE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static OPTIONS: std::sync::LazyLock<std::sync::RwLock<Options>> =
@@ -406,6 +453,7 @@ pub fn mode() -> Mode {
 }
 
 pub fn set_options(o: Options) {
+    PRIVATE.store(o.private, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut cur) = OPTIONS.write() {
         *cur = o;
     }
@@ -462,10 +510,13 @@ pub fn load_options() -> Options {
             Some(f) if !f.eq_ignore_ascii_case("auto") => f.to_string(),
             _ => d.font,
         },
+        outline: v["outline"].as_str().and_then(Outline::from_name).unwrap_or(d.outline),
         tilted_text: v["tilted_text"].as_bool().unwrap_or(d.tilted_text),
         judge: v["judge"].as_bool().unwrap_or(d.judge) || std::env::var_os("KASANE_JUDGE").is_some(),
         all_out: v["all_out"].as_bool().unwrap_or(d.all_out),
         learn: Learn::from_settings(&v),
+        private: v["private"].as_bool().unwrap_or(d.private),
+        follow: v["follow"].as_bool().unwrap_or(d.follow),
     }
 }
 
@@ -488,6 +539,16 @@ mod tests {
         assert_eq!(f.min_scale, 0.7);
         assert_eq!(Fit::from_settings(&json!({"fallback": "normal"})).fallback, Fallback::Normal);
         assert_eq!(Fit::from_settings(&json!({"fallback": "here"})).fallback, Fallback::Here);
+    }
+
+    #[test]
+    fn outline_setting_reads_auto_none_always_and_falls_back_to_auto() {
+        assert_eq!(Options::default().outline, Outline::Auto);
+        for (name, want) in [("auto", Outline::Auto), ("none", Outline::None), ("always", Outline::Always)] {
+            assert_eq!(Outline::from_name(name), Some(want));
+            assert_eq!(want.name(), name);
+        }
+        assert_eq!(Outline::from_name("outline"), None);
     }
 
     #[test]

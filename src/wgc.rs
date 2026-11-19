@@ -166,6 +166,17 @@ impl WindowCapture {
             let item: GraphicsCaptureItem =
                 factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(hwnd)?;
             let pool_size = item.Size()?;
+            // 閉じた・大きさの無い窓（すぐ消えたツールチップなど）の絵の溜め場は作らない（2026-11-16: 上に開いた窓に
+            // 次々と重ねていた間に、溜め場を作る所で落ちた）
+            if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool()
+                || pool_size.Width <= 0
+                || pool_size.Height <= 0
+            {
+                return Err(windows::core::Error::new(
+                    windows::core::HRESULT(0x80070578u32 as i32),
+                    "窓が閉じたか、大きさがありません",
+                ));
+            }
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,

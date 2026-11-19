@@ -396,8 +396,150 @@ pub fn numbers_kept(src: &str, ja: &str) -> bool {
     })
 }
 
+/// 画面の札によく出る 1〜2 語の英語の、決まった訳（2026-11-16: 軽い翻訳モデルが札の語を文の語として訳した:
+/// 「Dismiss」→「解雇」、「No」→「違う」、「Settings」→「舞台設定」）。意味が場面で変わる語（Save・Restart・Load）は
+/// 入れない。大文字・小文字と、終わりの「:」「?」「!」「.」は見ない。当たらなければ None
+pub fn ui_label(text: &str) -> Option<&'static str> {
+    const LABELS: [(&str, &str); 26] = [
+        ("yes", "はい"),
+        ("no", "いいえ"),
+        ("cancel", "キャンセル"),
+        ("close", "閉じる"),
+        ("dismiss", "閉じる"),
+        ("back", "戻る"),
+        ("go back", "戻る"),
+        ("next", "次へ"),
+        ("previous", "前へ"),
+        ("quit", "終了"),
+        ("exit", "終了"),
+        ("quit game", "ゲームを終了"),
+        ("exit game", "ゲームを終了"),
+        ("settings", "設定"),
+        ("options", "オプション"),
+        ("continue", "続ける"),
+        ("resume", "再開"),
+        ("new game", "ニューゲーム"),
+        ("skip", "スキップ"),
+        ("retry", "もう一度"),
+        ("try again", "もう一度"),
+        ("help", "ヘルプ"),
+        ("credits", "クレジット"),
+        ("apply", "適用"),
+        ("confirm", "確認"),
+        ("main menu", "メインメニュー"),
+    ];
+    let key = text.trim().trim_end_matches([':', '?', '!', '.', ' ']).to_lowercase();
+    LABELS.iter().find(|(en, _)| *en == key).map(|(_, ja)| *ja)
+}
+
+/// 訳さずに英語のまま残す名前か: 札が 1 語だけで（英字とアポストロフィ・ハイフン、3 字以上）、英語の綴りの辞書に
+/// 無い語（2026-11-18: 町の名前「Cursenday」を軽い翻訳モデルが「…誕生日」、人の名前「Lacie」を「レース」と訳した）。
+/// 辞書が使えなければ false
+pub fn keep_as_name(text: &str) -> bool {
+    let t = text.trim().trim_end_matches(['.', ':', '!', '?']);
+    let word = t.split_whitespace().count() == 1
+        && t.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 3
+        && t.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-')
+        && t.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    word && crate::spell::known(&t.to_lowercase()) == Some(false)
+}
+
+/// 数を目印に置き換えた文（訳す側が数を落とした・変えたときに訳し直す用。2026-11-16: 軽いモデル fugumt が
+/// 「205752 and 205857 are …」の数を落とし、訳が捨てられて段落ごと英語のまま残った）。数（数字と、間の「:/.,」）を
+/// 1 つずつ `X1`・`X2`… にする（軽いモデルは X1 をそのまま写す。「#1」は「1 番」に変えた）。元の文に同じ形の語が
+/// あれば、文字を Z・Q に替える。数が無ければ None。戻り値は（置き換えた文, 目印の文字, 数の並び）
+pub fn mask_numbers(src: &str) -> Option<(String, char, Vec<String>)> {
+    let chars: Vec<char> = src.chars().collect();
+    let taken = |m: char| chars.windows(2).any(|w| w[0] == m && w[1].is_ascii_digit());
+    let mark = ['X', 'Z', 'Q'].into_iter().find(|m| !taken(*m))?;
+    let (mut out, mut nums) = (String::new(), Vec::new());
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len()
+            && (chars[i].is_ascii_digit()
+                || (matches!(chars[i], ':' | '/' | '.' | ',')
+                    && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())))
+        {
+            i += 1;
+        }
+        nums.push(chars[start..i].iter().collect::<String>());
+        out.push(mark);
+        out.push_str(&nums.len().to_string());
+    }
+    (!nums.is_empty()).then_some((out, mark, nums))
+}
+
+/// `mask_numbers` の目印を、訳 `ja` の中で元の数に戻す。目印が 1 つでも欠けた・余った訳は None（全角の目印も読む）。
+pub fn unmask_numbers(ja: &str, mark: char, nums: &[String]) -> Option<String> {
+    let full = char::from_u32(mark as u32 + 0xfee0).unwrap_or(mark);
+    let chars: Vec<char> = ja.chars().collect();
+    let digit = |c: char| match c {
+        '0'..='9' => Some(c as u32 - '0' as u32),
+        '\u{ff10}'..='\u{ff19}' => Some(c as u32 - 0xff10),
+        _ => None,
+    };
+    let (mut out, mut seen) = (String::new(), vec![0usize; nums.len()]);
+    let mut i = 0;
+    while i < chars.len() {
+        if (chars[i] == mark || chars[i] == full) && chars.get(i + 1).and_then(|c| digit(*c)).is_some() {
+            let mut j = i + 1;
+            let mut n = 0usize;
+            while let Some(d) = chars.get(j).and_then(|c| digit(*c)) {
+                n = n * 10 + d as usize;
+                j += 1;
+            }
+            if n == 0 || n > nums.len() {
+                return None;
+            }
+            seen[n - 1] += 1;
+            out.push_str(&nums[n - 1]);
+            i = j;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    seen.iter().all(|&c| c == 1).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unknown_one_word_names_stay_english() {
+        if crate::spell::known("church").is_none() {
+            return;
+        }
+        assert!(super::keep_as_name("Cursenday"));
+        assert!(!super::keep_as_name("Church"));
+        assert!(!super::keep_as_name("Settings"));
+        assert!(!super::keep_as_name("Astro Hospital"));
+        assert!(!super::keep_as_name("ok"));
+    }
+
+    #[test]
+    fn numbers_are_masked_and_restored() {
+        let (m, mark, nums) =
+            super::mask_numbers("Yes. 205752 and 205857 are screenshots, just 7-10% at 09:37.").expect("numbers");
+        assert_eq!(m, "Yes. X1 and X2 are screenshots, just X3-X4% at X5.");
+        assert_eq!((mark, nums.len()), ('X', 5));
+        let ja = "はい。X1 と X2 はスクリーンショットで、X5 に X3〜X4% だけ。";
+        assert_eq!(
+            super::unmask_numbers(ja, mark, &nums).as_deref(),
+            Some("はい。205752 と 205857 はスクリーンショットで、09:37 に 7〜10% だけ。")
+        );
+        assert!(super::numbers_kept("Yes. 205752 and 205857 are screenshots, just 7-10% at 09:37.", &super::unmask_numbers(ja, mark, &nums).unwrap()));
+        // 目印が欠けた・2 回出た訳は戻さない
+        assert_eq!(super::unmask_numbers("はい。X1 だけ。", mark, &nums), None);
+        assert_eq!(super::mask_numbers("Model X1 has 3 slots").map(|m| m.1), Some('Z'));
+        assert_eq!(super::mask_numbers("No numbers here"), None);
+    }
+
     use super::*;
 
     #[test]

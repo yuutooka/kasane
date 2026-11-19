@@ -84,7 +84,8 @@ pub struct Shot<'a> {
 
 /// 組を書き出す（設定が入っていて、貯めてよいアプリなら）。書き出しは別のスレッドに任せる。
 pub fn save(shot: &Shot, options: &crate::panel::Learn) {
-    if !options.on || options.excludes(shot.app) {
+    // プライベートの間は貯めない
+    if !options.on || options.excludes(shot.app) || crate::panel::private() {
         return;
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);

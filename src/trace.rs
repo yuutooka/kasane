@@ -183,6 +183,10 @@ pub fn record(
     rect: Option<Rect>,
     detail: String,
 ) {
+    // プライベートの間は記録しない（文の指紋と箱だけの記録でも、端末に残さない）
+    if crate::panel::private() {
+        return;
+    }
     let Some(t) = tracer() else { return };
     let e = Event {
         t_ms: t.start.elapsed().as_millis() as u64,

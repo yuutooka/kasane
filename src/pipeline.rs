@@ -258,9 +258,21 @@ impl Translator {
                 };
                 while let Ok(job) = rx.recv() {
                     let (gen, reply) = (job.gen, job.reply.clone());
+                    // 数を落とした・変えた訳（読み手は描かない）は、すぐには送らず、数を目印にして訳し直す
+                    let mut dropped: Vec<(u32, String)> = Vec::new();
+                    let source = |id: u32| job.req.blocks.iter().find(|b| b.id == id && !b.ctx).map(|b| b.text.as_str());
                     let result = engine.translate(&job.req, &mut |ids, ja, draft| {
+                        if let ([id], false) = (ids, draft) {
+                            if source(*id).is_some_and(|src| !jastyle::numbers_kept(src, ja)) {
+                                dropped.push((*id, ja.to_string()));
+                                return;
+                            }
+                        }
                         let _ = reply.send(ReaderMsg::Entry { gen, ids: ids.to_vec(), ja: ja.to_string(), draft });
                     });
+                    for (id, ja) in retry_numbers(&mut *engine, &job.req, dropped) {
+                        let _ = reply.send(ReaderMsg::Entry { gen, ids: vec![id], ja, draft: false });
+                    }
                     let _ = reply.send(ReaderMsg::Done { gen, error: result.err() });
                 }
             })
@@ -284,6 +296,50 @@ impl Translator {
     fn submit(&self, job: Job) -> bool {
         self.inner.lock().is_ok_and(|i| i.tx.send(job).is_ok())
     }
+}
+
+/// 数を落とした・変えた訳（`dropped`: 番号と訳）を、数を目印（X1…）にした文で訳し直し、目印を数に戻す。戻して数が
+/// そろった訳はそれを、そろわなければ元の訳を返す（読み手が、数の変わった訳として描かない）。
+fn retry_numbers(
+    engine: &mut dyn engine::Engine,
+    req: &engine::Request,
+    dropped: Vec<(u32, String)>,
+) -> Vec<(u32, String)> {
+    if dropped.is_empty() {
+        return Vec::new();
+    }
+    let masks: Vec<Option<(String, char, Vec<String>)>> = dropped
+        .iter()
+        .map(|(id, _)| req.blocks.iter().find(|b| b.id == *id).and_then(|b| jastyle::mask_numbers(&b.text)))
+        .collect();
+    let blocks: Vec<engine::ReqBlock> = dropped
+        .iter()
+        .zip(&masks)
+        .filter_map(|((id, _), m)| {
+            let b = req.blocks.iter().find(|b| b.id == *id)?;
+            Some(engine::ReqBlock { text: m.as_ref()?.0.clone(), ja: None, ..b.clone() })
+        })
+        .collect();
+    let mut again: HashMap<u32, String> = HashMap::new();
+    if !blocks.is_empty() {
+        let retry = engine::Request { blocks, ..req.clone() };
+        let _ = engine.translate(&retry, &mut |ids, ja, draft| {
+            if let ([id], false) = (ids, draft) {
+                again.insert(*id, ja.to_string());
+            }
+        });
+    }
+    dropped
+        .into_iter()
+        .zip(masks)
+        .map(|((id, first), m)| {
+            let fixed = m.and_then(|(_, mark, nums)| {
+                let src = req.blocks.iter().find(|b| b.id == id)?.text.as_str();
+                jastyle::unmask_numbers(again.get(&id)?, mark, &nums).filter(|ja| jastyle::numbers_kept(src, ja))
+            });
+            (id, fixed.unwrap_or(first))
+        })
+        .collect()
 }
 
 struct ReaderHandle {
@@ -347,7 +403,8 @@ impl OcrWorker {
                 let mut memo = ReadMemo::default();
                 while let Ok(job) = jobs.recv() {
                     let started = Instant::now();
-                    let read = engine.read_words(&job.px, job.area.w as u32, job.area.h as u32).map_err(|e| e.to_string());
+                    let read =
+                        engine.read_words(&job.px, job.area.w as u32, job.area.h as u32).map_err(|e| e.to_string());
                     let (lines, words) = match read {
                         Ok((l, w)) => (Ok(l), w),
                         Err(e) => (Err(e), Vec::new()),
@@ -2079,12 +2136,8 @@ impl Reader {
         // 2. 同じ文・同じ大きさが別の場所にある（スクロールなど）→ 描き直さずに位置だけ動かす
         // 3. どこにも無い → 2 回続けて見えなかったら消す（一瞬の取りこぼしでちらつかない）
         // 組み直している訳（描き手が新しい絵を描いている）は、描けるまでそのまま出しておく（突き合わせない）
-        let mut matched: Vec<bool> = self
-            .map
-            .placements
-            .iter()
-            .map(|s| self.tickets.iter().any(|t| t.retires() == Some(s.id)))
-            .collect();
+        let mut matched: Vec<bool> =
+            self.map.placements.iter().map(|s| self.tickets.iter().any(|t| t.retires() == Some(s.id))).collect();
         let mut fresh = Vec::new();
         let mut retypeset = Vec::new();
         for p in &self.map.pieces {
@@ -2624,10 +2677,19 @@ impl Reader {
     /// 翻訳メモリの訳（いまのエンジンの質の段階以上の物）。覚えたときではなく、いまの表記の規則で整え直して出す
     /// （規則を直す前に覚えた訳も、直した規則で出す。例: 2026-10-29 より前に覚えた訳には、改行が残っている）。
     fn remembered(&self, role: &str, text: &str) -> Option<String> {
+        // 画面の札によく出る語は、決まった訳（翻訳器に頼まない）
+        if let Some(ja) = jastyle::ui_label(text) {
+            return Some(ja.to_string());
+        }
+        // 辞書に無い 1 語の札（町・人の名前）は訳さない: 原文と同じ訳として返す（描く側は、原文と同じ訳は描かない）
+        if jastyle::keep_as_name(text) {
+            return Some(text.to_string());
+        }
         let min = crate::tm::rank(self.translator.engine());
         let ja = self.tm.lock().ok()?.get(&self.app, role, text, min)?;
         let fixed = jastyle::normalize(&ja, text, role, jastyle::house_for(self.kind));
-        (!fixed.is_empty()).then_some(fixed)
+        // 数を落とした・変えた訳は使わない（覚えた後で数の決まりができた・前の版が覚えた物。訳し直してもらう）
+        (!fixed.is_empty() && jastyle::numbers_kept(text, &fixed)).then_some(fixed)
     }
 
     fn on_entry(&mut self, gen: u64, ids: &[u32], ja: &str, draft: bool) {
@@ -2643,7 +2705,8 @@ impl Reader {
                 if fixed.is_empty() {
                     continue;
                 }
-                if let Ok(mut tm) = self.tm.lock() {
+                // 数を落とした・変えた訳は覚えない（覚えると、次からは翻訳器に頼まずにその訳を出し、描かずに捨て続ける）
+                if let (Ok(mut tm), true) = (self.tm.lock(), jastyle::numbers_kept(&text, &fixed)) {
                     // 下訳は速いエンジンの訳として覚える（確定の訳が届けば質の段階が上の訳で上書きされる）
                     tm.put(&self.app, role, &text, &fixed, if draft { "local" } else { self.translator.engine() });
                 }
@@ -3400,19 +3463,27 @@ impl Reader {
         // 英字が少ない・コード・入力欄とパスワード欄（ユーザーが打った文字は訳さない）・UIA と重なる・UIA で読めて
         // 訳さない所・ページの外・K2 が日本語と言った所・K2 が字を見なかった所
         let mut dropped = [0usize; 8];
+        // コードの枠（等幅の字で、コードか「キー: 値」の行が多いまとまり）の行は、1 行ずつコードに見えなくても訳さない
+        let code = ocr::code_blocks(&lines);
         let lines: Vec<ocr::Line> = lines
             .into_iter()
-            .map(|mut l| {
+            .zip(code)
+            .map(|(mut l, code)| {
                 l.rect.x += area.x;
                 l.rect.y += area.y;
-                l
+                // 字の間をあけた題の切れ端: 字をつなぎ、4 字以上の辞書の語にならなければ訳さない（記号だけの行にする）
+                if let Some(word) = ocr::letter_spaced(&l.text) {
+                    let known = word.len() >= 4 && crate::spell::known(&word.to_lowercase()) == Some(true);
+                    l.text = if known { word } else { String::from("-") };
+                }
+                (l, code)
             })
-            .filter(|l| {
+            .filter(|(l, code)| {
                 // 数だけの行（「29th」）は、ここでは捨てない: 前の行の続きなら文に入る。続きでなければ、段落に
                 // まとめたあとで捨てる（前は先に捨てていて、「Appointment on the / 29th」の 29th が訳から落ちていた）
                 let reason = if !l.text.chars().any(|c| c.is_ascii_alphanumeric()) {
                     Some(0)
-                } else if ocr::looks_like_code(&l.text) {
+                } else if *code || ocr::looks_like_code(&l.text) {
                     Some(1)
                 } else if inputs.iter().any(|r| overlaps(*r, l.rect)) {
                     Some(2)
@@ -3431,6 +3502,7 @@ impl Reader {
                 }
                 reason.is_none()
             })
+            .map(|(l, _)| l)
             .collect();
         // 1 行が 2 つに分かれた所をつなぐ: 同じ K2 の行に乗る切れ端と、小文字で続く切れ端
         let apart = |a: &ocr::Line, b: &ocr::Line| faces_apart(px, area, a, b);
@@ -3443,7 +3515,9 @@ impl Reader {
         let lines: Vec<ocr::Line> = lines
             .into_iter()
             .filter(|l| {
-                let reason = if on_japanese(&seen, l.rect) {
+                // K2 が日本語と言った行でも、OCR の文がはっきり英語なら捨てない（英語の文のあとに日本語のリンク・名前が
+                // 続く 1 行を、K2 が行ごと日本語と見た: チャットの「… in its own session: 技術資料の…」2026-11-16）
+                let reason = if on_japanese(&seen, l.rect) && !clearly_english(&l.text) {
                     Some(6)
                 } else if support.as_deref().is_some_and(|s| without_text(s, l)) {
                     Some(7)
@@ -3456,9 +3530,12 @@ impl Reader {
                 reason.is_none()
             })
             .collect();
+        // 重なった層の字・二重の読みを捨てる決まり（`drop_hidden_layers`）は、設計を見てもらってから入れる（2026-11-15:
+        // 傾いた行の箱が縦に膨らみ、隣の行を下の層と見て捨てる誤りがあった）。いまは `kasane k2` で数を見るだけ
+        let under_layer = 0;
         let detail = format!(
             "lines={total} kept={} few_letters={} code={} input={} uia={} covered={} outside_page={} k2_japanese={} \
-             k2_no_text={} joined={} ms={ocr_ms:.0} stable={} early={} waited={} changed_tiles={} full_tiles={full}",
+             k2_no_text={} under_layer={under_layer} joined={} ms={ocr_ms:.0} stable={} early={} waited={} changed_tiles={} full_tiles={full}",
             lines.len(),
             dropped[0],
             dropped[1],
@@ -3492,7 +3569,9 @@ impl Reader {
         let mut groups = if self.kind == "web" && documents.is_empty() {
             ocr::group_web(&lines)
         } else {
-            ocr::group_with(&lines, &|a, b| same_item(px, area, a.rect, b.rect))
+            ocr::group_with(&lines, &|a, b| same_item(px, area, a.rect, b.rect), &|a, b| {
+                inks_differ(px, area, a.rect, b.rect)
+            })
         };
         // 数だけ・英字が 1 字までの文・キーの名前だけの文は訳さない
         groups.retain(|g| !ocr::value_only(&ocr::join(g)) && !ocr::key_names(&ocr::join(g)));
@@ -3512,9 +3591,9 @@ impl Reader {
                     .iter()
                     .filter(|w| {
                         let (cx, cy) = (w.rect.x + w.rect.w / 2, w.rect.y + w.rect.h / 2);
-                        g.iter().map(|l| relative(l.rect, frame)).any(|l| {
-                            cx >= l.x && cx < l.x + l.w && cy >= l.y && cy < l.y + l.h
-                        })
+                        g.iter()
+                            .map(|l| relative(l.rect, frame))
+                            .any(|l| cx >= l.x && cx < l.x + l.w && cy >= l.y && cy < l.y + l.h)
                     })
                     .map(|w| (w.rect, w.sure))
                     .collect(),
@@ -3871,7 +3950,7 @@ pub struct NumberCheck {
 pub struct NumberPlan {
     /// 数の語を外して訳す札にした段落の数
     pub trimmed: usize,
-    /// 訳さない段落（確かでない数を含む長い文）の範囲
+    /// 確かでない数を含むが、長い文なので OCR の読みのまま訳す段落の範囲（2026-11-15 までは訳さなかった）
     pub skipped: Vec<Rect>,
     /// この回は訳を頼まない段落（R1 で読めなかった回の、数を含む短い札）の範囲
     pub held: Vec<Rect>,
@@ -3885,7 +3964,9 @@ const NUMBER_LABEL_WORDS: usize = 4;
 /// - 確かでない数の語を含む札（英数字を含む語が `NUMBER_LABEL_WORDS` 以下）: 数の語を外し、残りの語の続きを
 ///   それぞれ 1 つの札にする（「Willpower :」、「P.M.」と「Residential Area」）。数の語の箱は `guard` に入れ、描く側は
 ///   消さず・重ねない（数の画素は元のまま見える）
-/// - それより長い文: 訳さない（`skipped`。間違った数を描くより、英語のままの方が害が小さい）
+/// - それより長い文: OCR の読みのまま訳す（`skipped` に数える）。2026-11-15 までは訳さなかったが、台詞の終わりの
+///   「Reputation-10」1 つで 2 行の台詞がまるごと英語のまま残った（flashback・7 Days）。長い文の数の読み違いより、
+///   文が訳されないことの害の方が大きい
 /// - R1 で読めなかった回（`r1_down`、またはその行の数が `Unread`）の、数を含む札: この回は訳を頼まない（`held`）。
 ///   長い文は OCR の読みのまま
 pub fn guard_numbers(
@@ -3903,7 +3984,8 @@ pub fn guard_numbers(
     for b in blocks {
         let line_of = |r: Rect| b.lines.iter().position(|l| centre_in(r, *l));
         let tokens: Vec<&str> = b.text.split_whitespace().collect();
-        let short = tokens.iter().filter(|t| t.chars().any(|c| c.is_ascii_alphanumeric())).count() <= NUMBER_LABEL_WORDS;
+        let short =
+            tokens.iter().filter(|t| t.chars().any(|c| c.is_ascii_alphanumeric())).count() <= NUMBER_LABEL_WORDS;
         let has_number = number_words(&tokens).iter().any(|m| *m);
         // この段落の行と同じ K2 の行の、確かでない数の語（段落の行の箱の外の物も: OCR が「Drunk Point」までを行に
         // して読み、すぐ右の「: 43」を読み落とした。守らなければ、消す箱が右へ伸びて数も消える）
@@ -3927,6 +4009,7 @@ pub fn guard_numbers(
         }
         if !short {
             plan.skipped.push(b.bounds());
+            out.push(b);
             continue;
         }
         // 段落の語（行の順、左から）を、確かでない数の語と行の変わり目で切る
@@ -4051,6 +4134,85 @@ fn rect_area(r: Rect) -> i64 {
 
 /// OCR の行が、K2 が日本語と言った所にあるか: 行の面積の半分以上が日本語の行に入り、英語の行とは重ならない。
 /// 英語の OCR は、日本語の字をでたらめな英字に読む（訳すと、日本語の上に意味の無い訳が出る）。
+/// OCR の行の文がはっきり英語か: 英字 2 字以上の語（英字とアポストロフィだけの物）が 4 つ以上あり、その 7 割以上が
+/// 英語の綴りの辞書の語。英語の OCR は日本語の字を記号や短い字の並びに読むので、日本語の行ではまず当たらない。
+/// 辞書が使えなければ false
+pub fn clearly_english(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphabetic()))
+        .filter(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic() || c == '\''))
+        .collect();
+    words.len() >= 4
+        && words.iter().filter(|w| crate::spell::known(w) == Some(true)).count() * 10 >= words.len() * 7
+}
+
+/// 英語の行の中の、K2 が日本語と見た所（K2 の英語の行の外）にある OCR の語を外す（英語の OCR が日本語の字を読んだ
+/// 物: 「の動き）」→「ON)」。2026-11-16）。英語の行と行の間の 1 字の語・記号だけの語（アイコン）も外す。行のほかの語が K2 の英語の行の上にあるときだけ。外したあと、行の頭に
+/// 残った記号だけの語（「.」）も、K2 の英語の行の外なら外す。
+fn drop_words_on_japanese(revised: &mut [Vec<ocr::Word>], seen: &[K2Seen]) {
+    use crate::k2::decode::Script;
+    let inside = |w: &ocr::Word, script: Script| {
+        let (cx, cy) = (w.rect.x + w.rect.w / 2, w.rect.y + w.rect.h / 2);
+        seen.iter()
+            .any(|s| s.script == script && cx >= s.rect.x && cx < s.rect.x + s.rect.w && cy >= s.rect.y && cy < s.rect.y + s.rect.h)
+    };
+    for ws in revised.iter_mut() {
+        if !ws.iter().any(|w| !w.text.is_empty() && inside(w, Script::Latin)) {
+            continue;
+        }
+        // K2 の日本語の区間ごとに: そこにある語に、3 字以上の辞書の語か数字があれば、K2 の見誤り（英語の名前・版の番号を
+        // 日本語と見た: 「Office worker」「(1.042 R SDk)」）として残す。どれも無い（「ON)」のような短い字と記号だけ）なら外す
+        let mut dropped = false;
+        for s in seen.iter().filter(|s| s.script == Script::Japanese) {
+            let on = |w: &ocr::Word| {
+                let (cx, cy) = (w.rect.x + w.rect.w / 2, w.rect.y + w.rect.h / 2);
+                !w.text.is_empty()
+                    && cx >= s.rect.x
+                    && cx < s.rect.x + s.rect.w
+                    && cy >= s.rect.y
+                    && cy < s.rect.y + s.rect.h
+                    && !inside(w, Script::Latin)
+            };
+            let english = ws.iter().filter(|w| on(w)).any(|w| {
+                let letters: String = w.text.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+                w.text.chars().any(|c| c.is_ascii_digit())
+                    || (letters.len() >= 3 && crate::spell::known(&letters) != Some(false))
+            });
+            if english {
+                continue;
+            }
+            for w in ws.iter_mut().filter(|w| on(w)) {
+                w.text.clear();
+                dropped = true;
+            }
+        }
+        if dropped {
+            for w in ws.iter_mut().filter(|w| !w.text.is_empty()) {
+                if w.text.chars().any(char::is_alphanumeric) || inside(w, Script::Latin) {
+                    break;
+                }
+                w.text.clear();
+            }
+        }
+        // K2 の英語の行と行の間（どの英語の行にも乗らない所）にある英字 1 字の語で、同じ行の左にも右にも英語の行の
+        // 語がある物は、アイコンを字に読んだ物（「Take [鉛筆] Red Marker?」の鉛筆を「Z」。2026-11-16）。a・A・I・記号・
+        // 数字は残す（行の頭や終わりの 1 字・記号は、本物のことが多い）
+        let latin: Vec<bool> = ws.iter().map(|w| !w.text.is_empty() && inside(w, Script::Latin)).collect();
+        for k in 0..ws.len() {
+            let t = &ws[k].text;
+            let lone = t.chars().count() == 1
+                && t.chars().all(|c| c.is_alphabetic() && !matches!(c, 'a' | 'A' | 'I'))
+                && !latin[k]
+                && latin[..k].iter().any(|&l| l)
+                && latin[k + 1..].iter().any(|&l| l);
+            if lone {
+                ws[k].text.clear();
+            }
+        }
+    }
+}
+
 pub fn on_japanese(seen: &[K2Seen], r: Rect) -> bool {
     use crate::k2::decode::Script;
     seen.iter().any(|s| s.script == Script::Japanese && rect_area(clip(s.rect, r)) * 2 >= rect_area(r))
@@ -4152,22 +4314,106 @@ fn same_line_by_pixels(px: &[u8], pw: usize, a: Rect, b: Rect) -> bool {
     inside.sort_unstable();
     let normal = if inside.len() >= 3 { inside[inside.len() * 9 / 10] as f32 } else { 0.0 }.max(0.3 * band as f32);
     let between = runs(x0, x1).into_iter().max().unwrap_or(0) as f32;
-    between <= (2.2 * normal).min(band as f32)
+    // 上限は帯の高さ。ただし等幅の書体は語の間が帯の高さを超える（Z.A.T.O. 2026-11-16: 語の間 25〜31 px、帯 22〜27 px）
+    // ので、その行のふつうの隙間の 1.3 倍までは認める
+    between <= (2.2 * normal).min((band as f32).max(1.3 * normal))
 }
 
 /// 画面の座標の 2 つの切れ端（`a` が左、`b` が右）の間に、面の境目があるか（`ocr::face_boundary`。設計 wave3 §1.1）。
 /// `px` は `area` の絵。
 pub fn faces_apart(px: &[u8], area: Rect, a: &ocr::Line, b: &ocr::Line) -> bool {
+    // 右の切れ端が小文字の語で始まるなら、文の続き（札・タブの名前は大文字で始まる）。地が変わっても切らない
+    // （flashback の台詞「… that / represents the city the most.」）
+    if b.text.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(|c: char| c.is_ascii_lowercase()) {
+        return false;
+    }
     let local = |r: Rect| Rect { x: r.x - area.x, y: r.y - area.y, ..r };
     let em = ocr::em_of(&a.text, a.rect.h).max(ocr::em_of(&b.text, b.rect.h));
-    ocr::face_boundary(px, area.w.max(0) as usize, local(a.rect), local(b.rect), em)
+    let advance = ocr::advance_of(&format!("{} {}", a.text, b.text), a.rect.w + b.rect.w + em as i32 / 2);
+    ocr::face_boundary(px, area.w.max(0) as usize, local(a.rect), local(b.rect), em, advance)
+}
+
+/// 重なった層の字（2026-11-15）: ふつうの画面で、2 つの文の行の箱が大きく重なることはない。重なっていれば別の層
+/// （半透明の暗い板の下の字と、その上の説明・吹き出し・ポップアップ）で、OCR は両方を拾う。はっきりした方（字と地の明るさの
+/// 差が 1.5 倍以上・25 以上大きい）だけを残す。差が小さければ両方残す（どちらが手前か分からない）。あわせて、近くにある
+/// 同じ文（OCR と R1 が、傾いた手書きの語を少しずれた所で別々に読んだ物）を 1 つにする（後の物を捨てる。OCR の行が先）。
+/// `px` は `area` の絵（BGRA）、行は画面の座標。戻り値は残した行と、捨てた数。
+pub fn drop_hidden_layers(lines: Vec<ocr::Line>, px: &[u8], area: Rect) -> (Vec<ocr::Line>, usize) {
+    let pw = area.w.max(0) as usize;
+    let ph = if pw == 0 { 0 } else { px.len() / 4 / pw };
+    // 字と地の明るさの差: 行の箱のうち、相手の箱 `not` に入らない所の明るさの、中央値から上の 3% の点・下の 3% の点への
+    // 遠い方（重なった箱は、お互いの字の画素を含むので、重ならない所で比べる）
+    let contrast = |r: Rect, not: Rect| -> f32 {
+        let (x0, y0) = ((r.x - area.x).max(0) as usize, (r.y - area.y).max(0) as usize);
+        let (x1, y1) = (((r.x + r.w - area.x).max(0) as usize).min(pw), ((r.y + r.h - area.y).max(0) as usize).min(ph));
+        if x1 <= x0 || y1 <= y0 {
+            return 0.0;
+        }
+        let inside = |x: usize, y: usize| {
+            let (sx, sy) = (x as i32 + area.x, y as i32 + area.y);
+            sx >= not.x && sx < not.x + not.w && sy >= not.y && sy < not.y + not.h
+        };
+        let step = ((x1 - x0) * (y1 - y0) / 4000).max(1);
+        let mut v: Vec<u8> = (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .step_by(step)
+            .filter(|&(x, y)| !inside(x, y))
+            .map(|(x, y)| {
+                let i = (y * pw + x) * 4;
+                ((px[i] as u32 * 29 + px[i + 1] as u32 * 150 + px[i + 2] as u32 * 77) >> 8) as u8
+            })
+            .collect();
+        if v.len() < 16 {
+            return f32::NAN; // ほとんど相手の箱の中: 比べられない
+        }
+        v.sort_unstable();
+        let at = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize] as f32;
+        (at(0.97) - at(0.5)).max(at(0.5) - at(0.03))
+    };
+    let key =
+        |t: &str| t.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let mut drop = vec![false; lines.len()];
+    for i in 0..lines.len() {
+        for j in 0..lines.len() {
+            if i == j || drop[i] || drop[j] {
+                continue;
+            }
+            let (a, b) = (lines[i].rect, lines[j].rect);
+            let inter = ((a.x + a.w).min(b.x + b.w) - a.x.max(b.x)).max(0) as i64
+                * ((a.y + a.h).min(b.y + b.h) - a.y.max(b.y)).max(0) as i64;
+            let small = ((a.w * a.h).min(b.w * b.h)).max(1) as i64;
+            // 下の層: 同じ高さで大きく重なり、自分がはっきり暗い（重ならない所どうしで比べる）。傾いた行は箱が縦に
+            // 膨らみ、隣の行の箱と重なるので、箱の真ん中の高さが行の高さの半分より離れていれば、別の行（同じ層）とみる
+            let same_height = ((a.y + a.h / 2) - (b.y + b.h / 2)).abs() * 2 <= a.h.min(b.h);
+            if same_height && inter * 10 >= small * 3 {
+                let (ci, cj) = (contrast(a, b), contrast(b, a));
+                if cj >= 1.5 * ci && cj - ci >= 25.0 {
+                    drop[i] = true;
+                    continue;
+                }
+            }
+            // 二重の読み: 同じ文（3 字以上）が、行の高さ 2 つぶん以内にある。後の物を捨てる
+            let near = ((a.x + a.w / 2) - (b.x + b.w / 2)).abs() <= 2 * a.h.max(b.h)
+                && ((a.y + a.h / 2) - (b.y + b.h / 2)).abs() <= 2 * a.h.max(b.h);
+            if i > j && near {
+                let ka = key(&lines[i].text);
+                if ka.len() >= 3 && ka == key(&lines[j].text) {
+                    drop[i] = true;
+                }
+            }
+        }
+    }
+    let n = drop.iter().filter(|d| **d).count();
+    (lines.into_iter().zip(drop).filter(|(_, d)| !d).map(|(l, _)| l).collect(), n)
 }
 
 /// 同じ高さに並ぶ OCR の行のうち、画素で見て隙間がふつうの字の間隔ほどしかなく、間に面の境目の無い物を、左から
 /// 1 つにつなぐ（`same_line_by_pixels`・`faces_apart`）。`px` は `area` の絵、行は画面の座標。
 pub fn join_by_pixels(lines: Vec<ocr::Line>, px: &[u8], area: Rect) -> (Vec<ocr::Line>, usize) {
+    // 左から並べる（上から並べると、左の行より 1 px でも上にある右の切れ端が先に来て、つなげない。Z.A.T.O. 2026-11-16:
+    // 「The major Ity … bright」と「1 n fact, it has」）
     let mut sorted = lines;
-    sorted.sort_by_key(|l| (l.rect.y + l.rect.h / 2, l.rect.x));
+    sorted.sort_by_key(|l| (l.rect.x, l.rect.y));
     let local = |r: Rect| Rect { x: r.x - area.x, y: r.y - area.y, ..r };
     let mut out: Vec<ocr::Line> = Vec::new();
     let mut joined = 0;
@@ -4175,13 +4421,23 @@ pub fn join_by_pixels(lines: Vec<ocr::Line>, px: &[u8], area: Rect) -> (Vec<ocr:
         // 同じ高さで、すぐ左にある行（右端がいちばん近い物）
         let left = out
             .iter_mut()
-            .rev()
-            .take(8)
             .filter(|a| {
                 let overlap = (a.rect.y + a.rect.h).min(l.rect.y + l.rect.h) - a.rect.y.max(l.rect.y);
                 overlap * 10 >= a.rect.h.min(l.rect.h) * 6 && a.rect.x + a.rect.w <= l.rect.x
             })
             .max_by_key(|a| a.rect.x + a.rect.w);
+        if std::env::var_os("KASANE_JOIN_DEBUG").is_some() {
+            if let Some(a) = left.as_ref() {
+                eprintln!(
+                    "[join] 「{}」|「{}」 gap {} px {} apart {}",
+                    a.text,
+                    l.text,
+                    l.rect.x - (a.rect.x + a.rect.w),
+                    same_line_by_pixels(px, area.w as usize, local(a.rect), local(l.rect)),
+                    faces_apart(px, area, a, &l)
+                );
+            }
+        }
         match left {
             Some(a)
                 if l.rect.x - (a.rect.x + a.rect.w) <= 3 * a.rect.h.max(l.rect.h)
@@ -4195,6 +4451,7 @@ pub fn join_by_pixels(lines: Vec<ocr::Line>, px: &[u8], area: Rect) -> (Vec<ocr:
             _ => out.push(l),
         }
     }
+    out.sort_by_key(|l| (l.rect.y + l.rect.h / 2, l.rect.x));
     (out, joined)
 }
 
@@ -4299,10 +4556,8 @@ pub struct AlignCount {
 
 /// 突き合わせで R1 の字を語に割り当てる範囲（語の箱の左右を x 高さの何倍広げるか）
 const ALIGN_PAD: f32 = 0.3;
-/// 食い違いで R1 を採る・穴を埋める、R1 の字の確からしさ
-const ALIGN_SURE: f32 = 0.9;
-/// R1 だけの読みを、英語の辞書の語なら受け入れる確からしさの平均の下限（設計 wave3 §5.2。確かな読みの下限 0.9 より低い）
-const R1_DICT_MEAN: f32 = 0.6;
+// 食い違いで R1 を採る・穴を埋める確からしさ（align_sure）と、R1 だけの読みを辞書の語なら受け入れる確からしさ（dict_mean。
+// 設計 wave3 §5.2）は、R1 の版ごとに `crate::k2::thresholds()`（v3 は 0.9 と 0.6）
 
 /// 正規化した語（空白を除き小文字）。突き合わせの比べ方
 fn align_norm(t: &str) -> String {
@@ -4314,6 +4569,21 @@ fn dict_key(t: &str) -> String {
     t.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
 }
 
+/// 語 `t` が辞書の語か（突き合わせの決め手）: この画面で合った語（`known`）か、英語の綴りの辞書（`spell`）。端の記号を
+/// 除いた語が英字（とアポストロフィ）だけで 2 字以上のときだけ: 数字まじり（綴りの辞書は数字のある語を正しいとみなす:
+/// 「mac0S」）・中に記号のある語（記号を除くと別の語になる: 「DI-SS」→ diss）は辞書の語としない。全部大文字の語（略語:
+/// 「API」と「APT」）は、綴りの辞書では決めない（この画面で合った語だけ）
+fn dict_word(t: &str, known: &dyn Fn(&str) -> bool, spell: &dyn Fn(&str) -> bool) -> bool {
+    // 端の、文によくある記号だけを除く（「fir$」の $ のような読み違えた字は除かない: 除くと辞書の語「fir」になる）
+    let word = t.trim_matches(|c: char| ".,;:!?'\"()[]\u{2018}\u{2019}\u{201c}\u{201d}".contains(c));
+    let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+    if letters < 2 || !word.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '\u{2019}') {
+        return false;
+    }
+    let key = dict_key(word);
+    known(&key) || (!word.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase) && spell(&key))
+}
+
 /// 1 本の K2 の行での、OCR の語ごとの突き合わせの決まり（設計 wave3 §1 の手順 1〜3・5）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum WordCall {
@@ -4323,6 +4593,12 @@ pub enum WordCall {
     Differed { text: String, took_r1: bool, by_dict: bool, digits: bool },
     /// R1 がその区間に字を読まなかった。K2 の字の芯に重なっていれば OCR のまま（不確か）、いなければ捨てる
     NoR1 { drop: bool },
+    /// 合った（確か）が、大文字・小文字は R1 に合わせた（文の途中の「IS」「It」→「is」「it」）
+    Recased { text: String },
+    /// OCR が行の左の端の外の模様を記号として語の頭に付けた（「--*Keep」）: 頭の記号を外した文と、箱の新しい左の端
+    Trimmed { text: String, left: i32, took_r1: bool },
+    /// OCR が 1 語を割った後ろの切れ端（「1 n」の n）。前の語 `into`（語の番号）が R1 の 1 語になり、この語の箱はそこへ入る
+    Joined { into: usize },
 }
 
 /// 1 本の K2 の行の突き合わせ（設計 wave3 §1）。`words` はその行に乗る OCR の語（左から）、`r` は R1 が行ぜんぶを
@@ -4336,6 +4612,7 @@ pub fn align_line(
     core: (f32, f32),
     covered: &[(i32, i32)],
     known: &dyn Fn(&str) -> bool,
+    spell: &dyn Fn(&str) -> bool,
 ) -> (Vec<WordCall>, Vec<(String, f32, f32, std::ops::Range<usize>)>) {
     let pad = ALIGN_PAD * xh;
     let chars: Vec<char> = r.text.chars().collect();
@@ -4359,47 +4636,100 @@ pub fn align_line(
         let min = if text.is_empty() { 0.0 } else { min };
         (text, min)
     };
+    // 0. 行の左の端（K2 の字の芯）より左にある字でない物（点線の枠・縁の模様）を、OCR が記号として読み、語の頭に
+    //    付けた物（「--*Keep」「-imuch」。2026-11-16 クラフトの説明の点線の枠）: 頭の記号を外して比べ、箱は R1 の最初の
+    //    字の所からにする（外さないと記号ごと訳され、行の左の端もずれて段落が割れる）。引用符・括弧・@・# は外さない
+    let trims: Vec<Option<(String, i32)>> = words
+        .iter()
+        .enumerate()
+        .map(|(k, w)| {
+            let (theirs, _) = seg(k);
+            let lead = w.text.chars().take_while(|c| !c.is_alphanumeric()).count();
+            let junk = lead > 0
+                && lead < w.text.chars().count()
+                && !w.text.chars().take(lead).all(|c| "\"'([\u{201c}\u{2018}@#".contains(c))
+                && (w.rect.x as f32) < core.0 - 0.3 * xh
+                && theirs.starts_with(|c: char| c.is_alphanumeric());
+            if !junk {
+                return None;
+            }
+            let first = (0..chars.len()).find(|&i| owner[i] == Some(k) && !chars[i].is_whitespace());
+            let left = first
+                .and_then(|i| r.xs.get(i))
+                .map_or(w.rect.x, |&x| ((x - 0.5 * xh).floor() as i32).max(w.rect.x));
+            // 記号と字の間が離れているときだけ（箱の左の端から R1 の最初の字まで x 高さの 1.8 倍以上: 点線の枠は字から
+            // 離れている）。字に付いた記号（「@名前」「.claude」「-X」、項目の頭の「-」）は、その語の一部
+            ((left - w.rect.x) as f32 >= 1.8 * xh).then(|| (w.text.chars().skip(lead).collect(), left))
+        })
+        .collect();
+    let texts: Vec<String> =
+        words.iter().zip(&trims).map(|(w, t)| t.as_ref().map_or_else(|| w.text.clone(), |t| t.0.clone())).collect();
     let calls = words
         .iter()
         .enumerate()
         .map(|(k, w)| {
             let (theirs, min) = seg(k);
+            let ours = &texts[k];
             if theirs.is_empty() {
                 // 5. R1 がこの区間に字を読まなかった: K2 の字の芯に重ならない語（アイコン・模様）は捨てる
                 let (x0, x1) = (w.rect.x as f32, (w.rect.x + w.rect.w) as f32);
                 return WordCall::NoR1 { drop: x1 <= core.0 || x0 >= core.1 };
             }
             // 2. 空白と大文字小文字を除いて同じ
-            if align_norm(&w.text) == align_norm(&theirs) {
-                return WordCall::Agreed;
+            if align_norm(ours) == align_norm(&theirs) {
+                return match recase(words, k, ours, &theirs, min) {
+                    Some(text) => WordCall::Recased { text },
+                    None => WordCall::Agreed,
+                };
             }
             // 3. 食い違い: (a) 片方だけが辞書の語 (b) R1 が確かで、OCR の語が 3 字以下か記号まじり (c) OCR
             // 数の語の食い違い: どちらかが数の語（英数字の半分以上が数字）。R1 が字を数字と読み違えただけの語（「5quad」）は当たらない
             // 字の数が 2 つ以上違う物は、読み違えた数ではない（K2 の別の行の読み「Digcs.4」と「Squad」）
             let alnum = |t: &str| t.chars().filter(|c| c.is_ascii_alphanumeric()).count() as i32;
-            let digits = (has_number_word(&theirs) || has_number_word(&w.text)) && (alnum(&theirs) - alnum(&w.text)).abs() <= 1;
-            let dict = |t: &str| dict_key(t).len() >= 2 && known(&dict_key(t));
-            let (ours_known, theirs_known) = (dict(&w.text), dict(&theirs));
-            let short = w.text.chars().count() <= 3 || w.text.chars().any(|c| !c.is_alphanumeric());
+            let digits =
+                (has_number_word(&theirs) || has_number_word(ours)) && (alnum(&theirs) - alnum(ours)).abs() <= 1;
+            let dict = |t: &str| dict_word(t, known, spell);
+            let (ours_known, theirs_known) = (dict(ours), dict(&theirs));
+            let short = ours.chars().count() <= 3 || ours.chars().any(|c| !c.is_alphanumeric());
             // 字（英数字）は同じで記号だけ違う（R1 が読点・アポストロフィを落とした「Doubts,」→「Doubts」）: OCR のまま。
             // 小さな記号は R1 の方が読み落としやすく、行末の読点は段落のまとめ方を変える
-            let same_letters = dict_key(&w.text) == dict_key(&theirs);
-            let (take, by_dict) = if same_letters {
+            let same_letters = dict_key(ours) == dict_key(&theirs);
+            // OCR が数と読んだ語を、R1 の数でない語に替えない（「10」→「le」・「15」→「IS」・「8K」→「or」。数は §2 の守る
+            // 区間で扱う）。OCR がアクセントのある字を読んだ語も替えない（R1 は英語の字だけ: 「Unité」→「Unite」）
+            let keep_number = has_number_word(ours) && !has_number_word(&theirs);
+            let accented = ours.chars().any(|c| c.is_alphabetic() && !c.is_ascii());
+            let (take, by_dict) = if same_letters || keep_number || accented {
                 (false, false)
             } else if ours_known != theirs_known {
                 (theirs_known, true)
+            } else if ours_known {
+                // どちらも辞書の語（「and」と「ana」・「for」と「or」）: OCR のまま
+                (false, true)
             } else {
                 // 1 字だけの R1 の読みは根拠にしない（「Employee's」の「's」を OCR は「s」、R1 は「e」と読んだ）
-                (min >= ALIGN_SURE && short && dict_key(&theirs).len() >= 2, false)
+                (min >= crate::k2::thresholds().align_sure && short && dict_key(&theirs).len() >= 2, false)
             };
             // R1 の文に入れてよいのは英語の字だけ: かな・漢字の印（〓）は落とす（「-jSRAM」と「〓SRAM」→「SRAM」）。
             // 印を残すと、訳す側がそのまま返し、太い「＝」のような字が描かれる
             let theirs: String = theirs.chars().filter(|c| c.is_ascii()).collect::<String>().trim().to_string();
             let take = take && !theirs.is_empty();
-            let text = if take { theirs } else { w.text.clone() };
+            let text = if take { theirs } else { ours.clone() };
             WordCall::Differed { text, took_r1: take, by_dict, digits }
         })
+        .collect::<Vec<_>>();
+    let calls: Vec<WordCall> = calls
+        .into_iter()
+        .zip(&trims)
+        .map(|(c, t)| match (t, c) {
+            (Some((t, left)), WordCall::Agreed) => WordCall::Trimmed { text: t.clone(), left: *left, took_r1: false },
+            (Some((_, left)), WordCall::Recased { text }) => WordCall::Trimmed { text, left: *left, took_r1: false },
+            (Some((_, left)), WordCall::Differed { text, took_r1, .. }) => {
+                WordCall::Trimmed { text, left: *left, took_r1 }
+            }
+            (_, c) => c,
+        })
         .collect();
+    let calls = join_split_words(words, calls, &chars, &r.conf, &owner, &|k: &str| known(k) || spell(k), spell);
     // 4. 穴埋め: どの語にも、OCR の行にも当たらない R1 の字の続き（空白で切る）。確からしさの平均が 0.9 以上で、
     //    英字を含み、数字を含まない物（数字は §2 の守る区間で扱う）
     // かな・漢字の印（〓）でも切る（穴に入れるのは英語の字だけ）
@@ -4428,14 +4758,113 @@ pub fn align_line(
         };
         let text: String = chars[a..=b].iter().collect();
         let mean = r.conf[a..=b].iter().sum::<f32>() / (b + 1 - a) as f32;
-        if (mean >= ALIGN_SURE || (mean >= R1_DICT_MEAN && crate::spell::english_words(&text)))
-            && text.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2
+        let th = crate::k2::thresholds();
+        // 1 字の語（「A」「I」「a」）も、とても確かで、すぐ右に OCR の語があれば入れる（行の頭の「A reliable …」の A を
+        // OCR が読み落とした。2026-11-16）。離れた 1 字はアイコンを読んだ物が多いので入れない
+        let lone = matches!(text.as_str(), "A" | "I" | "a")
+            && mean >= th.align_sure.max(0.95)
+            && covered.iter().any(|&(a, _)| a as f32 >= r.xs[b] && a as f32 - r.xs[b] <= 2.0 * xh);
+        if (mean >= th.align_sure || (mean >= th.dict_mean && crate::spell::english_words(&text)))
+            && (text.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2 || lone)
             && !text.chars().any(|c| c.is_ascii_digit())
         {
             holes.push((text, r.xs[a] - 0.5 * xh, r.xs[b] + 0.5 * xh, a..b + 1));
         }
     }
     (calls, holes)
+}
+
+/// 字は同じで大文字・小文字だけ違う語を、R1 に合わせるか（Z.A.T.O. 2026-11-16: 等幅の字の「is」「it」「its」を OCR が
+/// 「IS」「It」「Its」と読む）。R1 が確か（`align_sure` 以上）で小文字だけの語と読み、OCR の語が 2 字目より後に大文字を
+/// 含むか、行の中の前の語が文の終わりでない所で大文字で始まるとき。大文字の語の多い行（見出し・ボタンの「SAVE GAME」）
+/// では合わせない。合わせた文を返す
+fn recase(words: &[&ocr::Word], k: usize, ours: &str, theirs: &str, min: f32) -> Option<String> {
+    let letters = |t: &str| t.chars().filter(|c| c.is_alphabetic()).collect::<Vec<_>>();
+    if min < crate::k2::thresholds().align_sure
+        || ours == theirs
+        || letters(theirs).iter().any(|c| c.is_uppercase())
+        || letters(ours).len() != letters(theirs).len()
+    {
+        return None;
+    }
+    let caps = words
+        .iter()
+        .filter(|w| letters(&w.text).len() >= 2 && letters(&w.text).iter().all(|c| c.is_uppercase()))
+        .count();
+    if caps * 2 >= words.len() {
+        return None;
+    }
+    let inner_capital = letters(ours).iter().skip(1).any(|c| c.is_uppercase());
+    let mid_sentence =
+        k > 0 && !words[k - 1].text.trim_end_matches(['"', '\'', ')', '\u{201d}']).ends_with(['.', '!', '?', ':']);
+    if !(inner_capital || mid_sentence) {
+        return None;
+    }
+    // OCR の語の記号（読点・引用符）は残し、英字だけを R1 の大文字・小文字にする
+    let mut lower = letters(theirs).into_iter();
+    Some(ours.chars().map(|c| if c.is_alphabetic() { lower.next().unwrap_or(c) } else { c }).collect())
+}
+
+/// OCR が 1 語を 2 つ以上に割った所（Z.A.T.O. の等幅の字 2026-11-16: 「1 n」「t 1 mes」「major Ity」「w ith」）を、R1 の
+/// 1 語にする。隣り合う語の R1 の字（`owner`）の間に空白が無く、つないだ R1 の字が英字（と語の終わりの記号）だけで
+/// 確か（どの字も `align_sure` 以上）、辞書の語で、OCR の切れ端のどれかが語らしくない（数字まじり・辞書にない 2 字以上・
+/// a と I 以外の 1 字）とき。切れ端がどれも語なら割らない所（「a way」を R1 が「away」と読んでも、OCR のまま）
+fn join_split_words(
+    words: &[&ocr::Word],
+    mut calls: Vec<WordCall>,
+    chars: &[char],
+    conf: &[f32],
+    owner: &[Option<usize>],
+    known: &dyn Fn(&str) -> bool,
+    spell: &dyn Fn(&str) -> bool,
+) -> Vec<WordCall> {
+    let span = |k: usize| -> Option<(usize, usize)> {
+        let first = (0..chars.len()).find(|&i| owner[i] == Some(k) && !chars[i].is_whitespace())?;
+        let last = (0..chars.len()).rev().find(|&i| owner[i] == Some(k) && !chars[i].is_whitespace())?;
+        Some((first, last))
+    };
+    // 語らしいかは綴りの辞書で（この画面で合った語は使わない: OCR と R1 が同じに読んだ切れ端「Ity」も入っている）
+    let word = |k: &str| spell(k);
+    let odd = |t: &str| {
+        let key = dict_key(t);
+        t.chars().any(|c| c.is_ascii_digit())
+            || (key.len() >= 2 && !word(&key))
+            || (key.len() == 1 && !matches!(key.as_str(), "a" | "i"))
+    };
+    let sure = crate::k2::thresholds().align_sure;
+    let mut k = 0;
+    while k < words.len() {
+        let Some((start, mut end)) = span(k) else {
+            k += 1;
+            continue;
+        };
+        let mut m = k;
+        while m + 1 < words.len() {
+            let Some((a, b)) = span(m + 1) else { break };
+            if a <= end || chars[end + 1..a].iter().any(|c| c.is_whitespace()) {
+                break;
+            }
+            m += 1;
+            end = b;
+        }
+        if m > k {
+            let text: String = chars[start..=end].iter().collect();
+            let body = text.trim_end_matches(|c: char| ".,;:!?'\")".contains(c));
+            let ok = !body.is_empty()
+                && body.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-')
+                && conf[start..=end].iter().all(|&c| c >= sure)
+                && known(&dict_key(body))
+                && words[k..=m].iter().any(|w| odd(&w.text));
+            if ok {
+                calls[k] = WordCall::Differed { text, took_r1: true, by_dict: true, digits: false };
+                for c in calls.iter_mut().take(m + 1).skip(k + 1) {
+                    *c = WordCall::Joined { into: k };
+                }
+            }
+        }
+        k = m + 1;
+    }
+    calls
 }
 
 /// R1 の読みから見て、日本語の行か: かな・漢字の印（〓）が 2 字以上続いた所（確からしさ 0.8 以上）を日本語の字に数え、
@@ -4466,6 +4895,38 @@ fn r1_japanese_line(r: &crate::k2::Reading) -> bool {
         }
     }
     ja >= 2 && !crate::uia::english_line(&text)
+}
+
+fn mostly_words(r: &crate::k2::Reading, known: &dyn Fn(&str) -> bool) -> bool {
+    let th = crate::k2::thresholds();
+    let chars: Vec<char> = r.text.chars().collect();
+    if chars.len() != r.conf.len() || chars.iter().any(|&c| crate::look::typeset::is_ja(c)) || has_number_word(&r.text)
+    {
+        return false;
+    }
+    let (mut good, mut all, mut words) = (0usize, 0usize, 0usize);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let letters: String = chars[start..i].iter().filter(|c| c.is_ascii_alphabetic()).collect();
+        if letters.is_empty() {
+            continue;
+        }
+        words += 1;
+        all += letters.len();
+        let mean = r.conf[start..i].iter().sum::<f32>() / (i - start) as f32;
+        if mean >= th.align_sure || (letters.len() >= 2 && known(&letters)) {
+            good += letters.len();
+        }
+    }
+    words >= 3 && all >= 8 && good * 10 >= all * 7
 }
 
 /// 数の語（英数字の半分以上が数字の、空白で区切った語）を含むか。R1 が字の線を数字と読み違えた語（「He1lo」）は当たらない
@@ -4648,7 +5109,13 @@ pub fn k2_reread(
                 let value = unread.is_empty() && ocr::value_only(&texts.join(" "));
                 let check = NumberCheck {
                     line: core,
-                    words: on.iter().zip(&marks).filter(|(_, m)| **m).map(|((_, _, w), _)| w.rect).chain(unread).collect(),
+                    words: on
+                        .iter()
+                        .zip(&marks)
+                        .filter(|(_, m)| **m)
+                        .map(|((_, _, w), _)| w.rect)
+                        .chain(unread)
+                        .collect(),
                     verdict: NumberVerdict::Unread,
                     ocr: texts.join(" "),
                     r1: None,
@@ -4778,7 +5245,7 @@ pub fn k2_reread(
     // まず合った語だけを見て（辞書なし）、この画面で合った語を辞書に入れる
     for (d, input) in todo.iter().zip(&inputs) {
         let (Some((ws, xh, core, covered)), Some(r)) = (input, d.reading.as_ref()) else { continue };
-        let (first, _) = align_line(ws, r, *xh, *core, covered, &|_| false);
+        let (first, _) = align_line(ws, r, *xh, *core, covered, &|_| false, &|_| false);
         for (w, c) in ws.iter().zip(&first) {
             if *c == WordCall::Agreed && dict_key(&w.text).len() >= 2 {
                 memo.agreed.insert(dict_key(&w.text));
@@ -4790,7 +5257,10 @@ pub fn k2_reread(
         .zip(&inputs)
         .map(|(d, input)| {
             let (ws, xh, core, covered) = input.as_ref()?;
-            Some(align_line(ws, d.reading.as_ref()?, *xh, *core, covered, &|k| memo.agreed.contains(k)))
+            // 辞書: この画面で合った語と、英語の綴りの辞書（Windows）
+            let known = |k: &str| memo.agreed.contains(k);
+            let spell = |k: &str| crate::spell::known(k) == Some(true);
+            Some(align_line(ws, d.reading.as_ref()?, *xh, *core, covered, &known, &spell))
         })
         .collect();
     let debug = std::env::var_os("KASANE_ALIGN_DEBUG").is_some();
@@ -4806,9 +5276,15 @@ pub fn k2_reread(
             let chars: Vec<String> = r.text.chars().zip(&r.xs).map(|(ch, x)| format!("{ch}@{x:.0}")).collect();
             let ws: Vec<String> =
                 d.on.iter().map(|(_, _, w)| format!("{}[{},{})", w.text, w.rect.x, w.rect.x + w.rect.w)).collect();
-            eprintln!("[align] R1 {}
+            eprintln!(
+                "[align] R1 {}
 [align] OCR {}
-[align] {:?} holes {:?}", chars.join(" "), ws.join(" "), calls, holes.iter().map(|h| &h.0).collect::<Vec<_>>());
+[align] {:?} holes {:?}",
+                chars.join(" "),
+                ws.join(" "),
+                calls,
+                holes.iter().map(|h| &h.0).collect::<Vec<_>>()
+            );
         }
         count_align.lines += 1;
         let r = d.reading.as_ref().expect("aligned lines have a reading");
@@ -4826,21 +5302,23 @@ pub fn k2_reread(
         let mut unsure_numbers = Vec::new();
         for (&(i, j, w), c) in d.on.iter().zip(&calls) {
             match c {
-                WordCall::Agreed => {
+                WordCall::Agreed | WordCall::Recased { .. } => {
                     count_align.agreed += 1;
                     revised[i][j].sure = true;
+                    if let WordCall::Recased { text } = c {
+                        revised[i][j].text = text.clone();
+                    }
                     // 位置合わせのずれ（R1 の列 = 4 px の正面の行 = 4 × 2.15 x / 32 窓の px）
-                    let xs: Vec<f32> = r
-                        .xs
-                        .iter()
-                        .zip(r.text.chars())
-                        .filter(|(x, ch)| {
-                            !ch.is_whitespace()
-                                && **x >= w.rect.x as f32 - ALIGN_PAD * d.line.x_height_window
-                                && **x < (w.rect.x + w.rect.w) as f32 + ALIGN_PAD * d.line.x_height_window
-                        })
-                        .map(|(x, _)| *x)
-                        .collect();
+                    let xs: Vec<f32> =
+                        r.xs.iter()
+                            .zip(r.text.chars())
+                            .filter(|(x, ch)| {
+                                !ch.is_whitespace()
+                                    && **x >= w.rect.x as f32 - ALIGN_PAD * d.line.x_height_window
+                                    && **x < (w.rect.x + w.rect.w) as f32 + ALIGN_PAD * d.line.x_height_window
+                            })
+                            .map(|(x, _)| *x)
+                            .collect();
                     let col = 4.0 * 2.15 * d.line.x_height_window / crate::k2::reader::LINE_H as f32;
                     if let (Some(a), Some(b)) = (xs.first(), xs.last()) {
                         offsets.push(((a + b) / 2.0 - (w.rect.x as f32 + w.rect.w as f32 / 2.0)) / col);
@@ -4859,6 +5337,23 @@ pub fn k2_reread(
                     if *digits {
                         unsure_numbers.push(w.rect);
                     }
+                }
+                WordCall::Trimmed { text, left, took_r1 } => {
+                    count_align.differed += 1;
+                    count_align.took_r1 += usize::from(*took_r1);
+                    revised[i][j].text = text.clone();
+                    revised[i][j].sure = !*took_r1;
+                    let r0 = revised[i][j].rect;
+                    if *left > r0.x && *left < r0.x + r0.w {
+                        revised[i][j].rect = Rect { x: *left, w: r0.x + r0.w - *left, ..r0 };
+                    }
+                }
+                WordCall::Joined { into } => {
+                    // 前の語（R1 の 1 語にした物）の箱に入れて、この語は消す（OCR の別の行の切れ端でも、同じ K2 の行の上）
+                    count_align.differed += 1;
+                    let (fi, fj, _) = d.on[*into];
+                    revised[fi][fj].rect = ocr::union(revised[fi][fj].rect, w.rect);
+                    revised[i][j].text.clear();
                 }
                 WordCall::NoR1 { drop } => {
                     count_align.no_r1 += 1;
@@ -4937,7 +5432,11 @@ pub fn k2_reread(
     for d in todo.iter().filter(|d| d.missed.is_some()) {
         match &d.reading {
             // R1 の読みが確か、または英語の辞書の語（設計 wave3 §5.2）
-            Some(r) if r.sure_english() || (r.mean_conf() >= R1_DICT_MEAN && crate::spell::english_words(&r.text)) => {
+            Some(r)
+                if r.sure_english()
+                    || (r.mean_conf() >= crate::k2::thresholds().dict_mean && crate::spell::english_words(&r.text))
+                    || mostly_words(r, &|w| crate::spell::known(w) == Some(true)) =>
+            {
                 let xclip = (d.core.x as f32, (d.core.x + d.core.w) as f32);
                 let words = if r.xs.len() == r.text.chars().count() {
                     r1_words(r, 0..r.xs.len(), d.line.x_height_window, d.line.baseline_window, xclip)
@@ -5032,6 +5531,7 @@ pub fn k2_reread(
         });
     }
     // 突き合わせで変わった OCR の行（語の文・捨てた語）
+    drop_words_on_japanese(&mut revised, &seen);
     let revised = (c.lines > 0).then(|| {
         let ws: Vec<Vec<ocr::Word>> =
             revised.into_iter().map(|ws| ws.into_iter().filter(|w| !w.text.is_empty()).collect()).collect();
@@ -5066,7 +5566,8 @@ fn line_holes(px: &[u8], pw: usize, core: Rect, covered: &[(i32, i32)], x_height
         let p = &px[(y as usize * pw + x as usize) * 4..];
         0.114 * p[0] as f32 + 0.587 * p[1] as f32 + 0.299 * p[2] as f32
     };
-    let mut sample: Vec<f32> = (y0..y1).flat_map(|y| (x0..x1).step_by(2).map(move |x| (x, y))).map(|(x, y)| luma(x, y)).collect();
+    let mut sample: Vec<f32> =
+        (y0..y1).flat_map(|y| (x0..x1).step_by(2).map(move |x| (x, y))).map(|(x, y)| luma(x, y)).collect();
     sample.sort_by(f32::total_cmp);
     let ground = sample[sample.len() / 2];
     let pad = (0.3 * x_height).ceil() as i32;
@@ -5376,7 +5877,15 @@ fn compare(s: &Placement, now: &[u8], part: Rect, view: Rect) -> Option<Change> 
 
 /// `compare` と同じ比べ方を、訳の元の文字の箱 `core`・取り込んだ範囲 `region`・描いたときの画素 `sample`・元の字の画素
 /// `mask` で（描き手が描いた絵を、出す前に確かめる: `catch_up`）。
-fn compare_at(core: Rect, region: Rect, sample: &[u8], mask: &[u8], now: &[u8], part: Rect, view: Rect) -> Option<Change> {
+fn compare_at(
+    core: Rect,
+    region: Rect,
+    sample: &[u8],
+    mask: &[u8],
+    now: &[u8],
+    part: Rect,
+    view: Rect,
+) -> Option<Change> {
     let v = clip(clip(core, view), part);
     if v.w <= 0 || v.h <= 0 || (v.w * v.h) * 4 < core.w * core.h {
         return None;
@@ -5541,6 +6050,50 @@ fn ink_ratio(px: &[u8]) -> f32 {
 /// `a` の真ん中から `b` の真ん中まで面が続き（間に境目が無い）、`a` の上と `b` の下には、行の高さの 1.3 倍までに
 /// 面の終わりがある（面が 2 つの行をちょうど囲んでいる）。広い面の上に並んだメニューの項目は、面が上下に続くので
 /// 当てはまらない。行ごとに帯が分かれた一覧は、間に境目があるので当てはまらない。
+/// 行の箱 `r`（画面の座標）の字の色: 箱の中の画素の明るさの中央値を地とし、地からの明るさの差が大きい方から 2 割の
+/// 画素（字の芯。縁の混ざった色を除く）の色の中央値。字の画素が 12 に満たなければ None。`px` は `area` の絵（BGRA）。
+fn ink_of(px: &[u8], area: Rect, r: Rect) -> Option<[i32; 3]> {
+    let aw = area.w.max(0) as usize;
+    let ah = if aw == 0 { 0 } else { px.len() / 4 / aw };
+    let (x0, y0) = ((r.x - area.x).max(0) as usize, (r.y - area.y).max(0) as usize);
+    let (x1, y1) = (((r.x + r.w - area.x).max(0) as usize).min(aw), ((r.y + r.h - area.y).max(0) as usize).min(ah));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let at = |x: usize, y: usize| {
+        let i = (y * aw + x) * 4;
+        [px[i + 2] as i32, px[i + 1] as i32, px[i] as i32]
+    };
+    let luma = |p: [i32; 3]| (299 * p[0] + 587 * p[1] + 114 * p[2]) / 1000;
+    let pts: Vec<[i32; 3]> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect();
+    let mut ls: Vec<i32> = pts.iter().map(|p| luma(*p)).collect();
+    ls.sort_unstable();
+    let ground = ls[ls.len() / 2];
+    let mut far: Vec<(i32, [i32; 3])> = pts.iter().map(|p| ((luma(*p) - ground).abs(), *p)).collect();
+    far.sort_unstable_by_key(|(d, _)| std::cmp::Reverse(*d));
+    // 地と見分けのつく画素（明るさの差 24 以上）のうち、差の大きい方から 2 割
+    let ink: Vec<[i32; 3]> = far.iter().take_while(|(d, _)| *d >= 24).map(|(_, p)| *p).collect();
+    let core = &ink[..ink.len() / 5];
+    if core.len() < 12 {
+        return None;
+    }
+    let mut out = [0; 3];
+    for (k, o) in out.iter_mut().enumerate() {
+        let mut v: Vec<i32> = core.iter().map(|p| p[k]).collect();
+        v.sort_unstable();
+        *o = v[v.len() / 2];
+    }
+    Some(out)
+}
+
+/// 2 つの行（画面の座標）の字の色がはっきり違うか（RGB の距離が 90 を超える）。色が決まらなければ違わないとする。
+fn inks_differ(px: &[u8], area: Rect, a: Rect, b: Rect) -> bool {
+    match (ink_of(px, area, a), ink_of(px, area, b)) {
+        (Some(p), Some(q)) => (0..3).map(|k| (p[k] - q[k]).pow(2)).sum::<i32>() > 90 * 90,
+        _ => false,
+    }
+}
+
 fn same_item(px: &[u8], area: Rect, a: Rect, b: Rect) -> bool {
     let aw = area.w.max(0) as usize;
     if px.len() < aw * area.h.max(0) as usize * 4 || a.h < 4 || b.h < 4 {
@@ -6808,6 +7361,24 @@ mod tests {
         assert!(!on_japanese(&[ja], Rect { x: 280, y: 104, w: 120, h: 16 }));
         // K2 を使っていなければ何も捨てない
         assert!(!on_japanese(&[], Rect { x: 110, y: 104, w: 120, h: 16 }));
+        // 英語の文のあとに日本語のリンクが続く行（K2 は行ごと日本語と見る）: OCR の文がはっきり英語なら残す
+        if crate::spell::known("started").is_some() {
+            assert!(clearly_english("I've started the full documentation rewrite in its own session:"));
+            assert!(!clearly_english("ON) ."));
+            assert!(!clearly_english("lIl Ul ON) ..."));
+        }
+        // 英語の行の中の、日本語の所に OCR が読んだ語（「の動き）」→「ON)」）と、そのあとの記号だけの語は外す
+        let word = |text: &str, x: i32, w: i32| ocr::Word { text: text.into(), rect: Rect { x, y: 104, w, h: 16 }, sure: false };
+        let mut ws = vec![vec![word("ON)", 104, 55), word(".", 171, 3), word("I'll", 181, 16), word("pass", 204, 36)]];
+        let ja = seen(Rect { x: 100, y: 100, w: 70, h: 24 }, Script::Japanese);
+        let en = seen(Rect { x: 176, y: 100, w: 300, h: 24 }, Script::Latin);
+        drop_words_on_japanese(&mut ws, &[ja, en]);
+        let kept: Vec<&str> = ws[0].iter().filter(|w| !w.text.is_empty()).map(|w| w.text.as_str()).collect();
+        assert_eq!(kept, ["I'll", "pass"]);
+        // 英語の行に乗る語が無い行（K2 が行ごと日本語と見た行）は、ここでは触らない
+        let mut alone = vec![vec![word("started", 104, 50)]];
+        drop_words_on_japanese(&mut alone, &[ja]);
+        assert_eq!(alone[0][0].text, "started");
     }
 
     /// 幅 `w`・高さ 20 の暗い絵に、`ink` の [x0, x1) の列だけ明るい字を描く。
@@ -6880,7 +7451,11 @@ mod tests {
     }
 
     fn word_at(text: &str, x: i32, pitch: i32) -> ocr::Word {
-        ocr::Word { text: text.into(), rect: Rect { x: x - pitch / 2, y: 100, w: pitch * text.chars().count() as i32, h: 20 }, sure: false }
+        ocr::Word {
+            text: text.into(),
+            rect: Rect { x: x - pitch / 2, y: 100, w: pitch * text.chars().count() as i32, h: 20 },
+            sure: false,
+        }
     }
 
     #[test]
@@ -6889,19 +7464,19 @@ mod tests {
         let r = reading_at("Drunk Point :43", 100.0, 10.0, 0.97);
         let words = [word_at("Orunk", 100, 10), word_at("Paint", 160, 10)];
         let ws: Vec<&ocr::Word> = words.iter().collect();
-        let (calls, holes) = align_line(&ws, &r, 10.0, (95.0, 260.0), &[(95, 205)], &|_| false);
+        let (calls, holes) = align_line(&ws, &r, 10.0, (95.0, 260.0), &[(95, 205)], &|_| false, &|_| false);
         // 辞書が無ければ、どちらも 5 字の英字の語なので OCR のまま（不確か）
         assert!(calls.iter().all(|c| matches!(c, WordCall::Differed { took_r1: false, .. })), "{calls:?}");
         // R1 にしか無い「:43」は数字を含むので穴埋めしない（数は §2 の守る区間）
         assert!(holes.is_empty(), "{holes:?}");
         // 「Drunk」がこの画面で合った語なら、辞書の語の方を採る
-        let (calls, _) = align_line(&ws, &r, 10.0, (95.0, 260.0), &[(95, 205)], &|k| k == "drunk");
+        let (calls, _) = align_line(&ws, &r, 10.0, (95.0, 260.0), &[(95, 205)], &|k| k == "drunk", &|_| false);
         assert_eq!(calls[0], WordCall::Differed { text: "Drunk".into(), took_r1: true, by_dict: true, digits: false });
         // 同じ読みは一致（大文字小文字・空白は見ない）
         let r = reading_at("Drunk Point", 100.0, 10.0, 0.97);
         let words = [word_at("drunk", 100, 10), word_at("Point", 160, 10)];
         let ws: Vec<&ocr::Word> = words.iter().collect();
-        let (calls, _) = align_line(&ws, &r, 10.0, (95.0, 220.0), &[], &|_| false);
+        let (calls, _) = align_line(&ws, &r, 10.0, (95.0, 220.0), &[], &|_| false, &|_| false);
         assert_eq!(calls, [WordCall::Agreed, WordCall::Agreed]);
     }
 
@@ -6910,17 +7485,38 @@ mod tests {
         // OCR の 3 字以下の語・記号まじりの語は、R1 の字が全部 0.9 以上なら R1 を採る
         let r = reading_at("Apply", 100.0, 10.0, 0.95);
         let words = [ocr::Word { text: "ADD".into(), rect: Rect { x: 95, y: 100, w: 50, h: 20 }, sure: false }];
-        let (calls, _) = align_line(&[&words[0]], &r, 10.0, (90.0, 150.0), &[], &|_| false);
+        let (calls, _) = align_line(&[&words[0]], &r, 10.0, (90.0, 150.0), &[], &|_| false, &|_| false);
         assert!(matches!(&calls[0], WordCall::Differed { text, took_r1: true, .. } if text == "Apply"), "{calls:?}");
         // R1 に自信が無ければ OCR のまま
         let r = reading_at("Apply", 100.0, 10.0, 0.6);
-        let (calls, _) = align_line(&[&words[0]], &r, 10.0, (90.0, 150.0), &[], &|_| false);
+        let (calls, _) = align_line(&[&words[0]], &r, 10.0, (90.0, 150.0), &[], &|_| false, &|_| false);
         assert!(matches!(&calls[0], WordCall::Differed { text, took_r1: false, .. } if text == "ADD"));
         // R1 が数字を読んだ所の食い違いは、数の食い違い（大きな「15」を OCR が「IEI」と読んだ）
         let r = reading_at("15", 110.0, 20.0, 0.67);
         let words = [word_at("IEI", 110, 10)];
-        let (calls, _) = align_line(&[&words[0]], &r, 23.0, (100.0, 150.0), &[], &|_| false);
+        let (calls, _) = align_line(&[&words[0]], &r, 23.0, (100.0, 150.0), &[], &|_| false, &|_| false);
         assert!(matches!(calls[0], WordCall::Differed { digits: true, .. }));
+    }
+
+    #[test]
+    fn an_r1_line_is_taken_when_most_of_its_words_are_sure_or_known() {
+        let words = ["you", "to", "talk", "about", "her", "she", "your", "dog"];
+        let known = |w: &str| words.contains(&w.to_lowercase().as_str());
+        let text = "De you heve to talk about her Iike she s your dog?.";
+        let mut r = reading_at(text, 0.0, 5.0, 0.7);
+        assert!(mostly_words(&r, &known));
+        // 辞書の語が少なく、確かでもない行は受け入れない（切り出して OCR で読む）
+        let r2 = reading_at("Qx vbn tlk zzq prr", 0.0, 5.0, 0.7);
+        assert!(!mostly_words(&r2, &known));
+        // 確かな語（確からしさ 0.95）なら辞書に無くても数える
+        let r3 = reading_at("Qx vbn tlk zzq prr", 0.0, 5.0, 0.95);
+        assert!(mostly_words(&r3, &known));
+        // 数の語・かな漢字の印のある行、短い行は、ここでは受け入れない
+        assert!(!mostly_words(&reading_at("you have 15 talk about", 0.0, 5.0, 0.95), &known));
+        assert!(!mostly_words(&reading_at("you have 〓〓 talk about", 0.0, 5.0, 0.95), &known));
+        assert!(!mostly_words(&reading_at("to her", 0.0, 5.0, 0.95), &known));
+        r.conf.pop();
+        assert!(!mostly_words(&r, &known), "字と確からしさの数が合わない読みは受け入れない");
     }
 
     #[test]
@@ -6929,17 +7525,17 @@ mod tests {
         // 〓 は落とす（訳す側が 〓 をそのまま返し、太い「＝」が描かれていた）
         let r = reading_at("〓SRAM", 100.0, 10.0, 0.97);
         let words = [word_at("-jSRAM", 100, 10)];
-        let (calls, _) = align_line(&[&words[0]], &r, 10.0, (90.0, 160.0), &[], &|_| false);
+        let (calls, _) = align_line(&[&words[0]], &r, 10.0, (90.0, 160.0), &[], &|_| false, &|_| false);
         assert!(matches!(&calls[0], WordCall::Differed { text, took_r1: true, .. } if text == "SRAM"), "{calls:?}");
         // R1 が 〓 だけを読んだ語は、R1 を採らない
         let r = reading_at("〓〓〓", 100.0, 10.0, 0.97);
         let words = [word_at("-j", 100, 10)];
-        let (calls, _) = align_line(&[&words[0]], &r, 10.0, (90.0, 140.0), &[], &|_| false);
+        let (calls, _) = align_line(&[&words[0]], &r, 10.0, (90.0, 140.0), &[], &|_| false, &|_| false);
         assert!(matches!(&calls[0], WordCall::Differed { took_r1: false, .. }), "{calls:?}");
         // 穴埋めは 〓 で切り、英字の所だけ（「〓SRAM」→「SRAM」）
         let r = reading_at("Tile 〓SRAM", 100.0, 10.0, 0.97);
         let words = [word_at("Tile", 100, 10)];
-        let (_, holes) = align_line(&[&words[0]], &r, 10.0, (95.0, 220.0), &[(95, 140)], &|_| false);
+        let (_, holes) = align_line(&[&words[0]], &r, 10.0, (95.0, 220.0), &[(95, 140)], &|_| false, &|_| false);
         assert_eq!(holes.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), ["SRAM"]);
         // かな・漢字の多い行（R1 で 〓 5 字・英字 14 字）は日本語の行。英字が 3 倍あれば英語の行
         assert!(r1_japanese_line(&reading_at("〓〓〓〓〓SRAM / Memory Tile", 90.0, 12.0, 1.0)));
@@ -6955,27 +7551,27 @@ mod tests {
         let r = reading_at("P.M. Residential Area", 100.0, 10.0, 0.97);
         let words = [word_at("P.M.", 100, 10), word_at("Residential", 150, 10)];
         let ws: Vec<&ocr::Word> = words.iter().collect();
-        let (calls, holes) = align_line(&ws, &r, 10.0, (95.0, 310.0), &[(95, 255)], &|_| false);
+        let (calls, holes) = align_line(&ws, &r, 10.0, (95.0, 310.0), &[(95, 255)], &|_| false, &|_| false);
         assert_eq!(calls, [WordCall::Agreed, WordCall::Agreed]);
         assert_eq!(holes.len(), 1);
         assert_eq!(holes[0].0, "Area");
         assert!(holes[0].1 >= 255.0 && holes[0].2 <= 310.0, "{holes:?}");
         // 自信の無い穴は、英語の辞書の語でなければ埋めない（設計 wave3 §5.2）。自信がとても無ければ、辞書の語でも埋めない
         let r = reading_at("P.M. Residential Arqz", 100.0, 10.0, 0.7);
-        assert!(align_line(&ws, &r, 10.0, (95.0, 310.0), &[(95, 255)], &|_| false).1.is_empty());
+        assert!(align_line(&ws, &r, 10.0, (95.0, 310.0), &[(95, 255)], &|_| false, &|_| false).1.is_empty());
         let r = reading_at("P.M. Residential Area", 100.0, 10.0, 0.5);
-        assert!(align_line(&ws, &r, 10.0, (95.0, 310.0), &[(95, 255)], &|_| false).1.is_empty());
+        assert!(align_line(&ws, &r, 10.0, (95.0, 310.0), &[(95, 255)], &|_| false, &|_| false).1.is_empty());
         if crate::spell::known("area").is_some() {
             let r = reading_at("P.M. Residential Area", 100.0, 10.0, 0.7);
-            assert_eq!(align_line(&ws, &r, 10.0, (95.0, 310.0), &[(95, 255)], &|_| false).1.len(), 1);
+            assert_eq!(align_line(&ws, &r, 10.0, (95.0, 310.0), &[(95, 255)], &|_| false, &|_| false).1.len(), 1);
         }
         // 行の終わりのアイコンを「e」と読んだ語: R1 は何も読まず、K2 の字の芯の外 → 捨てる。芯の中なら残す
         let r = reading_at("Orunk", 100.0, 10.0, 0.97);
         let words = [word_at("Orunk", 100, 10), word_at("e", 300, 10)];
         let ws: Vec<&ocr::Word> = words.iter().collect();
-        let (calls, _) = align_line(&ws, &r, 10.0, (95.0, 150.0), &[], &|_| false);
+        let (calls, _) = align_line(&ws, &r, 10.0, (95.0, 150.0), &[], &|_| false, &|_| false);
         assert_eq!(calls[1], WordCall::NoR1 { drop: true });
-        let (calls, _) = align_line(&ws, &r, 10.0, (95.0, 320.0), &[], &|_| false);
+        let (calls, _) = align_line(&ws, &r, 10.0, (95.0, 320.0), &[], &|_| false, &|_| false);
         assert_eq!(calls[1], WordCall::NoR1 { drop: false });
     }
 
@@ -7031,6 +7627,44 @@ mod tests {
         let labels = r1_labels(&px, w, words);
         let texts: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["Video", "Audio", "Game", "Controls", "Multiplayer"]);
+    }
+
+    #[test]
+    fn a_dim_line_under_a_bright_one_and_a_double_reading_are_dropped() {
+        // 暗い板の下の字（明るさの差 20）と、その上に重なる明るい説明（差 200）。別の所の同じ文が 2 回
+        let (w, h) = (400usize, 100usize);
+        let mut px = vec![0u8; w * h * 4];
+        let paint = |px: &mut Vec<u8>, r: Rect, v: u8| {
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    let i = (y as usize * w + x as usize) * 4;
+                    px[i..i + 3].copy_from_slice(&[v, v, v]);
+                }
+            }
+        };
+        paint(&mut px, Rect { x: 0, y: 0, w: 400, h: 100 }, 30);
+        // 暗い字の線（地 30 に 50）と、明るい字の線（地 30 に 230）
+        for k in 0..20 {
+            paint(&mut px, Rect { x: 20 + k * 9, y: 14, w: 2, h: 14 }, 50);
+            paint(&mut px, Rect { x: 25 + k * 9, y: 20, w: 2, h: 14 }, 230);
+        }
+        let area = Rect { x: 0, y: 0, w: w as i32, h: h as i32 };
+        let line = |t: &str, x, y, lw| ocr::Line { text: t.into(), rect: Rect { x, y, w: lw, h: 16 } };
+        let lines = vec![
+            line("in the alley a little", 18, 13, 180),
+            line("The game simulates lives", 22, 19, 180),
+            line("selecting options", 200, 60, 120),
+            line("selecting options", 206, 66, 118),
+        ];
+        let (kept, n) = drop_hidden_layers(lines, &px, area);
+        assert_eq!(n, 2);
+        assert_eq!(
+            kept.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["The game simulates lives", "selecting options"]
+        );
+        // 重ならない暗い行は残す（使えない項目の灰色の字なども訳す）
+        let alone = vec![line("in the alley a little", 18, 13, 180), line("Other text", 200, 60, 100)];
+        assert_eq!(drop_hidden_layers(alone, &px, area).1, 0);
     }
 
     #[test]
@@ -7117,7 +7751,11 @@ mod tests {
         let words: Vec<ocr::Word> = text
             .split_whitespace()
             .map(|t| {
-                let w = ocr::Word { text: t.into(), rect: Rect { x, y, w: 10 * t.chars().count() as i32, h: 16 }, sure: false };
+                let w = ocr::Word {
+                    text: t.into(),
+                    rect: Rect { x, y, w: 10 * t.chars().count() as i32, h: 16 },
+                    sure: false,
+                };
                 x += w.rect.w + 6;
                 w
             })
@@ -7174,15 +7812,27 @@ mod tests {
             runs: 1,
             ..Default::default()
         };
-        assert_eq!(compare_numbers("P.M. 09:37 Residential Area", false, &r1("P.M. 09:37 Residential Area", 0.95)), NumberVerdict::Sure);
+        assert_eq!(
+            compare_numbers("P.M. 09:37 Residential Area", false, &r1("P.M. 09:37 Residential Area", 0.95)),
+            NumberVerdict::Sure
+        );
         // 空白の読み方の違いは数の違いではない
         assert_eq!(compare_numbers("Willpower : 95 / 100", false, &r1("Willpower: 95/100", 0.9)), NumberVerdict::Sure);
-        assert_eq!(compare_numbers("Willpower : 95 / 100", false, &r1("Willpower : 96 / 100", 0.9)), NumberVerdict::Unsure);
+        assert_eq!(
+            compare_numbers("Willpower : 95 / 100", false, &r1("Willpower : 96 / 100", 0.9)),
+            NumberVerdict::Unsure
+        );
         assert_eq!(compare_numbers("Costs 1,200 G", false, &r1("Costs 1.200 G", 0.9)), NumberVerdict::Unsure);
         // R1 の数字の確からしさが低い・片方にしか無い・OCR の語が数字の見間違いらしい
         assert_eq!(compare_numbers("Drunk Point : 43", false, &r1("Drunk Point : 43", 0.4)), NumberVerdict::Unsure);
-        assert_eq!(compare_numbers("P.M. 09:37 Residential Area", false, &r1("P.M. Residential Area", 0.95)), NumberVerdict::Unsure);
-        assert_eq!(compare_numbers("Willpower : SS / IEIEI", true, &r1("Willpower : SS / IEIEI", 0.95)), NumberVerdict::Unsure);
+        assert_eq!(
+            compare_numbers("P.M. 09:37 Residential Area", false, &r1("P.M. Residential Area", 0.95)),
+            NumberVerdict::Unsure
+        );
+        assert_eq!(
+            compare_numbers("Willpower : SS / IEIEI", true, &r1("Willpower : SS / IEIEI", 0.95)),
+            NumberVerdict::Unsure
+        );
     }
 
     #[test]
@@ -7198,7 +7848,10 @@ mod tests {
         assert_eq!(out[0].guard, [words[2].rect, words[4].rect]);
         for g in &out[0].guard {
             assert!(!out[0].lines.iter().any(|l| clip(*l, *g).w > 0), "数の箱は消す行に入らない");
-            assert!(out[0].hints.iter().flatten().all(|h| clip(h.bounds, *g).w <= 0), "K2 の手がかりも数の箱の手前まで");
+            assert!(
+                out[0].hints.iter().flatten().all(|h| clip(h.bounds, *g).w <= 0),
+                "K2 の手がかりも数の箱の手前まで"
+            );
         }
         // 時刻が食い違った: 前後を別々の札に（時刻は元の絵）
         let (b, words) = number_block("P.M. 09:37 Residential Area", 300);
@@ -7242,13 +7895,17 @@ mod tests {
     }
 
     #[test]
-    fn long_sentences_with_unsure_numbers_are_not_translated() {
+    fn long_sentences_with_unsure_numbers_are_still_translated() {
+        // 長い文は、確かでない数があっても OCR の読みのまま訳す（台詞が英語のまま残らないように。2026-11-15）
         let (long, lw) = number_block("Increases damage by 1 after each selection.", 200);
         let (other, ow) = number_block("Open the settings", 260);
         let words: Vec<ocr::Word> = lw.iter().chain(&ow).cloned().collect();
         let (out, plan) =
             guard_numbers(vec![long.clone(), other], &words, &[number_check(&lw, NumberVerdict::Unsure)], false);
-        assert_eq!(out.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["Open the settings"]);
+        assert_eq!(
+            out.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
+            ["Increases damage by 1 after each selection.", "Open the settings"]
+        );
         assert_eq!(plan.skipped, [long.bounds()]);
         // 数字の無い行・数の突き合わせの無い行には触らない
         let (out, plan) = guard_numbers(vec![long.clone()], &words, &[], false);
@@ -7454,7 +8111,8 @@ mod tests {
         };
         // 一覧の左の列（x 100）に 3 つ、右の列（x 600）に 1 つ、左の列の見出し（字が 2 倍）
         let looks = [look(1, 100, 100, 28.0, 700), look(2, 100, 150, 31.0, 600), look(3, 102, 200, 32.4, 400)];
-        let members: Vec<&Look> = looks.iter().filter(|l| family_of(l, Rect { x: 100, y: 250, w: 180, h: 24 }, 30.0)).collect();
+        let members: Vec<&Look> =
+            looks.iter().filter(|l| family_of(l, Rect { x: 100, y: 250, w: 180, h: 24 }, 30.0)).collect();
         assert_eq!(members.len(), 3);
         assert_eq!(family_look(&members), (31.0, 600));
         assert!(!family_of(&look(4, 600, 100, 30.0, 400), Rect { x: 100, y: 250, w: 180, h: 24 }, 30.0));

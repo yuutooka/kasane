@@ -55,6 +55,12 @@
                         <x:String>原文のみ</x:String>
                     </ComboBox>
                 </c:SettingRow>
+                <c:SettingRow Header="上に開いたウィンドウも翻訳" Description="翻訳中のウィンドウの手前に、同じアプリのウィンドウ（選ぶたびに開く画面・ツールチップ・メニュー）が開いたら、そこにも自動で重ねます。閉じると外します。">
+                    <ToggleSwitch x:Name="Follow" />
+                </c:SettingRow>
+                <c:SettingRow Header="プライベート" Description="オンの間は、学習データ・翻訳メモリ・記録などを、この PC に何も残しません（それぞれの設定がオンでも）。翻訳中のウィンドウの四隅に濃い紺の括弧が出ます。オフにすると元に戻ります。">
+                    <ToggleSwitch x:Name="Private" />
+                </c:SettingRow>
             </c:SettingGroup>
 
             <TextBlock Text="翻訳中のウィンドウ" Style="{StaticResource GroupTitle}" />

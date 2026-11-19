@@ -148,6 +148,10 @@ pub fn dir() -> PathBuf {
 
 /// 見つけた物と、その時の窓の中身の画面（BGRA、`area` は画面の座標）を残す。残したファイルの名前（拡張子なし）。
 pub fn save(app: &str, area: Rect, bgra: &[u8], shown: &[Shown], seen: &[Seen], found: &[Finding]) -> Option<String> {
+    // プライベートの間は残さない
+    if crate::panel::private() {
+        return None;
+    }
     let dir = dir();
     std::fs::create_dir_all(&dir).ok()?;
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -248,8 +252,12 @@ mod tests {
         let mut found = check(&shown, &seen);
         assert_eq!(found.len(), 2);
         let lines = [crate::k2::ReadLine { baseline: [[0.0, 0.0], [1.0, 0.0]], x_height: 8.0 }; 2];
-        let read =
-            |text: &str| crate::k2::Reading { text: text.into(), conf: vec![1.0; text.chars().count()], runs: 1, ..Default::default() };
+        let read = |text: &str| crate::k2::Reading {
+            text: text.into(),
+            conf: vec![1.0; text.chars().count()],
+            runs: 1,
+            ..Default::default()
+        };
         // R1 が使えなければ、そのまま
         assert_eq!(confirm_english(&mut found, &lines, |_| None), 0);
         assert_eq!(found.len(), 2);

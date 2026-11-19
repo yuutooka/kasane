@@ -138,6 +138,13 @@
                 <c:SettingRow x:Name="FontRow" Header="和文の書体" Description="自動では、元の字の見た目（明朝・ゴシックなど）に近い書体を選びます。">
                     <ComboBox x:Name="FontChoice" Width="300" />
                 </c:SettingRow>
+                <c:SettingRow x:Name="OutlineRow" Header="縁取り" Description="自動は、原文に縁取りがあるときだけ付けます。読みにくくなる色の組み合わせでは付けません。">
+                    <ComboBox x:Name="OutlineChoice" Width="300">
+                        <x:String>自動（原文に合わせる）</x:String>
+                        <x:String>付けない（単色）</x:String>
+                        <x:String>常に付ける（字と逆の明るさの細い縁）</x:String>
+                    </ComboBox>
+                </c:SettingRow>
             </c:SettingGroup>
 
             <TextBlock Text="訳文が収まらないとき" Style="{StaticResource GroupTitle}" />

@@ -34,8 +34,7 @@ const OVERLAP: usize = 64;
 const SMALL: [&str; 4] = ["k2_v6_int8_u8_text.onnx", "k2_v6_int8_u8.onnx", "k2_v2_int8_u8.onnx", "k2_v2_int8.onnx"];
 const LARGE: [&str; 3] =
     ["k2_v6_1280x704_int8_u8_text.onnx", "k2_v6_1280x704_int8_u8.onnx", "k2_v2_1280x704_int8_u8.onnx"];
-/// R1（行を読むモデル。metadata の `kasane.model` が `reader`）
-const READER: [&str; 1] = ["r1v3_npu_int8.onnx"];
+const READER: [&str; 2] = ["r1v8a_npu_int8.onnx", "r1v3_npu_int8.onnx"];
 /// W1（見る係。`kasane.model` が `watcher`。uint8 の入力の版）。v3 が先（本物の画面で学び直した: 背景だけ変わった字を
 /// 落ち着いたと見る率が 7 Days で 30% → 46%。入出力は v2 と同じ。2026-11-07）、なければ v2（相関の層で大きい動きも
 /// 測る。NPU 2.6 ms）、v1
@@ -231,10 +230,55 @@ impl ReadLine {
     }
 }
 
-/// R1 の読みを英語の行とみなす、字の確からしさの平均と最小の下限。本物の窓 10 枚で、正しく読めた英語の行は平均 0.93 以上、
-/// 模様・ゲージ・訳の切れ端を読んだ物（「4B E」「.an」）は 0.89 以下だった
-const SURE_MEAN: f32 = 0.9;
-const SURE_MIN: f32 = 0.4;
+/// R1 の読みをどこまで信じるかの境目（版ごとに違う。確からしさの出方が版で変わるため）。
+/// - `sure_mean`・`sure_min`: R1 だけの読みを英語の行とみなす、字の確からしさの平均と最小の下限。v3 は本物の窓 10 枚で、
+///   正しく読めた英語の行は平均 0.93 以上、模様・ゲージ・訳の切れ端を読んだ物（「4B E」「.an」）は 0.89 以下だった
+/// - `align_sure`: 突き合わせで、食い違った短い語に R1 を採る・穴を埋める確からしさ（pipeline の突き合わせ）
+/// - `dict_mean`: R1 だけの読みを、英語の辞書の語なら受け入れる確からしさの平均の下限
+/// R1 のモデルの metadata `kasane.thresholds`（「align_sure=0.85,sure_mean=0.8」の形）で版ごとに決め、環境変数
+/// `KASANE_R1_THRESHOLDS`（同じ形）で上書きできる（物差しで選ぶとき）。無ければ v3 で決めた値。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct R1Thresholds {
+    pub align_sure: f32,
+    pub dict_mean: f32,
+    pub sure_mean: f32,
+    pub sure_min: f32,
+}
+
+impl R1Thresholds {
+    pub const V3: Self = Self { align_sure: 0.9, dict_mean: 0.6, sure_mean: 0.9, sure_min: 0.4 };
+
+    /// 「名前=値」をカンマで並べた物を当てる（分からない名前・値は無視する）
+    pub fn apply(mut self, spec: &str) -> Self {
+        for item in spec.split(',') {
+            let Some((k, v)) = item.split_once('=') else { continue };
+            let Ok(v) = v.trim().parse::<f32>() else { continue };
+            match k.trim() {
+                "align_sure" => self.align_sure = v,
+                "dict_mean" => self.dict_mean = v,
+                "sure_mean" => self.sure_mean = v,
+                "sure_min" => self.sure_min = v,
+                _ => {}
+            }
+        }
+        self
+    }
+}
+
+static THRESHOLDS: std::sync::RwLock<R1Thresholds> = std::sync::RwLock::new(R1Thresholds::V3);
+
+/// 今の R1 の境目（R1 を読み込んだときに決まる。読み込む前は v3 の値）
+pub fn thresholds() -> R1Thresholds {
+    *THRESHOLDS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_thresholds(meta: Option<&str>) {
+    let mut t = R1Thresholds::V3.apply(meta.unwrap_or(""));
+    if let Ok(env) = std::env::var("KASANE_R1_THRESHOLDS") {
+        t = t.apply(&env);
+    }
+    *THRESHOLDS.write().unwrap_or_else(|e| e.into_inner()) = t;
+}
 
 /// R1 で読んだ 1 行: 文と、字ごとの確からしさ、R1 を流した回数、字ごとの位置。
 #[derive(Clone, Debug, Default)]
@@ -266,8 +310,8 @@ impl Reading {
     pub fn sure_english(&self) -> bool {
         self.text.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2
             && !self.text.chars().any(crate::look::typeset::is_ja)
-            && self.mean_conf() >= SURE_MEAN
-            && self.min_conf() >= SURE_MIN
+            && self.mean_conf() >= thresholds().sure_mean
+            && self.min_conf() >= thresholds().sure_min
     }
 }
 
@@ -291,6 +335,7 @@ impl Detector {
         let reader = (0..npu.models().len()).find(|&i| npu.models()[i].is_reader());
         let watcher = (0..npu.models().len()).find(|&i| npu.models()[i].is_watcher());
         let charset = reader::charset(reader.and_then(|i| npu.models()[i].meta("kasane.charset")));
+        set_thresholds(reader.and_then(|i| npu.models()[i].meta("kasane.thresholds")).as_deref());
         Ok(Self { npu, trunks, reader, watcher, charset, f32s: Vec::new(), u8s: Vec::new() })
     }
 
@@ -440,6 +485,13 @@ mod tests {
         assert!(!r("Day #", &[1.0, 1.0, 1.0, 1.0, 0.11]).sure_english());
         assert!(!r("i", &[1.0]).sure_english());
         assert!(!r(" ", &[1.0]).sure_english());
+    }
+
+    #[test]
+    fn thresholds_come_from_a_spec_and_ignore_unknown_names() {
+        let t = R1Thresholds::V3.apply("sure_mean=0.8, align_sure=0.85,unknown=1,dict_mean=x");
+        assert_eq!(t, R1Thresholds { align_sure: 0.85, dict_mean: 0.6, sure_mean: 0.8, sure_min: 0.4 });
+        assert_eq!(R1Thresholds::V3.apply(""), R1Thresholds::V3);
     }
 
     #[test]

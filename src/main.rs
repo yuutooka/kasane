@@ -10,6 +10,7 @@ mod change;
 mod clicks;
 mod clip;
 mod engine;
+mod evalset;
 mod geom;
 mod gfx;
 mod judge;
@@ -30,10 +31,13 @@ mod panel;
 mod picker;
 mod pipeline;
 mod probe;
-mod evalset;
+mod r1data;
 mod replay;
-mod spell;
 mod selftest;
+mod spell;
+mod stake;
+mod stake_bench;
+mod stake_synth;
 #[allow(dead_code)]
 mod tl;
 mod tm;
@@ -63,6 +67,11 @@ fn main() {
     unsafe {
         // 座標はすべて物理ピクセルで扱う（WGC・DWM と揃える）
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // COM の MTA を、プロセスが終わるまで保つ（返しはしない）。読み手・K2・描き手のスレッドは MTA に入って使い、
+        // 終わると抜ける。全部が抜けると MTA が畳まれ、WinRT の部品の DLL が外れるが、windows-rs は部品の作り手
+        // （activation factory）を static に覚えたままなので、次に窓に重ねたとき、外れた部品を呼んで落ちた（2026-11-15〜18 の
+        // 4 回: FactoryCache の Direct3D11CaptureFramePool・Language、GraphicsCapture.dll_unloaded）
+        let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
     }
     if let Err(e) = overlay::register_class() {
         eprintln!("オーバーレイの窓のクラスを登録できません: {e}");
@@ -77,9 +86,23 @@ fn main() {
         Some("selftest-target") => selftest::target(),
         Some("bench") if args.get(1).is_some_and(|a| a == "motion") => selftest::motion_bench(&args[2..]),
         Some("bench") if args.get(1).is_some_and(|a| a == "replay") => replay::bench(&args[2..]),
+        Some("bench") if args.get(1).is_some_and(|a| a == "stakes") => stake_bench::run(&args[2..]),
         Some("replay-target") => replay::target(&args[1..]),
         Some("eval") => evalset::run(&args[1..]),
+        Some("r1data") => r1data::run(&args[1..]),
         Some("probe") => probe::run(&args[1..]),
+        // 開発用: 題名で選んだ窓の手前に開いている、同じアプリの窓（設定 follow で自動で重ねる物）
+        Some("above") if args.len() == 2 => match picker::find_by_title(&args[1]) {
+            Some(t) => {
+                let found = picker::windows_above(t);
+                println!("{} の手前の同じアプリの窓 {}", picker::describe(t), found.len());
+                for h in found {
+                    println!("  {}  {:?}", picker::describe(h), geom::frame_bounds(h));
+                }
+                0
+            }
+            None => 1,
+        },
         Some("shot") => probe::shot(&args[1..]),
         Some("panel") => open_panel(&args[1..]),
         Some("uia") if args.len() == 2 => uia_dump(&args[1]),
@@ -639,10 +662,17 @@ fn k2_dump(part: &str) -> i32 {
                     let (read, words) = match r.revised.clone() {
                         Some((l, w)) => {
                             for ((before, after), ws) in read.iter().zip(&l).zip(&w) {
-                                let marks: Vec<String> =
-                                    ws.iter().map(|w| format!("{}{}", w.text, if w.sure { "✓" } else { "?" })).collect();
+                                let marks: Vec<String> = ws
+                                    .iter()
+                                    .map(|w| format!("{}{}", w.text, if w.sure { "✓" } else { "?" }))
+                                    .collect();
                                 if before.text != after.text {
-                                    println!("  突き合わせ: 「{}」→「{}」  {}", before.text, after.text, marks.join(" "));
+                                    println!(
+                                        "  突き合わせ: 「{}」→「{}」  {}",
+                                        before.text,
+                                        after.text,
+                                        marks.join(" ")
+                                    );
                                 } else {
                                     println!("  突き合わせ: 「{}」  {}", after.text, marks.join(" "));
                                 }
@@ -698,7 +728,7 @@ fn k2_dump(part: &str) -> i32 {
                     // 本体の読み取りと同じ順に: 日本語の所・字の無い所を捨て、切れ端をつなぎ、段落にまとめる
                     let mut kept = Vec::new();
                     for l in read.into_iter().chain(r.extra.clone()) {
-                        if pipeline::on_japanese(&r.seen, l.rect) {
+                        if pipeline::on_japanese(&r.seen, l.rect) && !pipeline::clearly_english(&l.text) {
                             show("- 日本語の所", &l);
                         } else if r.support.as_deref().is_some_and(|s| pipeline::without_text(s, &l)) {
                             show("- 字の無い所", &l);
@@ -706,12 +736,29 @@ fn k2_dump(part: &str) -> i32 {
                             kept.push(l);
                         }
                     }
+                    // 本体と同じく、コード（1 行ずつと、コードの枠のまとまり）は訳さない
+                    let code = ocr::code_blocks(&kept);
+                    let mut plain = Vec::new();
+                    for (l, c) in kept.into_iter().zip(code) {
+                        if c || ocr::looks_like_code(&l.text) {
+                            show("- コード", &l);
+                        } else {
+                            plain.push(l);
+                        }
+                    }
+                    let kept = plain;
                     // 比べる: K2 を使わず、画素の隙間だけでつないだら
                     let (_, alone) = pipeline::join_by_pixels(kept.clone(), &bgra, area);
                     let apart = |a: &ocr::Line, b: &ocr::Line| pipeline::faces_apart(&bgra, area, a, b);
                     let (kept, a) = pipeline::join_on_k2_lines(kept, &r.seen, &apart);
                     let (kept, p) = pipeline::join_by_pixels(kept, &bgra, area);
                     let (kept, b) = ocr::join_row_continuations(kept, &apart);
+                    let before = kept.clone();
+                    let (kept, layered) = pipeline::drop_hidden_layers(kept, &bgra, area);
+                    println!("重なった下の層・二重の読みとして捨てた行 {layered}");
+                    for l in before.iter().filter(|l| !kept.iter().any(|k| k.rect == l.rect && k.text == l.text)) {
+                        show("- 下の層・二重", l);
+                    }
                     println!(
                         "つないだ切れ端 {}（K2 の行 {a}、画素の隙間 {p}、小文字の続き {b}。画素の隙間だけなら {alone}）。段落:",
                         a + p + b
@@ -753,7 +800,8 @@ fn k2_dump(part: &str) -> i32 {
                     );
                     for b in &blocks {
                         let l = b.bounds();
-                        let guard: Vec<String> = b.guard.iter().map(|g| format!("({}, {}) {}x{}", g.x, g.y, g.w, g.h)).collect();
+                        let guard: Vec<String> =
+                            b.guard.iter().map(|g| format!("({}, {}) {}x{}", g.x, g.y, g.w, g.h)).collect();
                         println!("  ¶ ({}, {}) {}x{}  {}  守る箱 [{}]", l.x, l.y, l.w, l.h, b.text, guard.join(", "));
                     }
                     break;
@@ -847,6 +895,10 @@ struct App {
     /// 最後のエンジンの切り替えの失敗
     engine_error: Option<String>,
     status_written: Option<(String, Instant)>,
+    /// 自動で重ねた、上に開いた窓（設定 `follow`）と、その下の訳している窓
+    auto: HashMap<isize, isize>,
+    /// 前の見張りで見つけた、上に開いた窓（2 回続けて見えた窓だけに重ねる: 一瞬で消える窓に次々と重ねない）
+    above_seen: Vec<isize>,
 }
 
 /// `engine`: 起動のときに指定したエンジン（無ければ操作パネルの設定、それも無ければ DeepL）。
@@ -856,9 +908,24 @@ fn run_app(engine: Option<&str>) -> i32 {
     let hotkeys = std::env::var_os("KASANE_NO_HOTKEY").is_none();
     if hotkeys {
         unsafe {
-            if let Err(e) = RegisterHotKey(None, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(b'T')) {
-                eprintln!("Ctrl+Alt+T を登録できません（ほかのアプリが使っているかもしれません）: {e}");
-                return 1;
+            // 前の kasane が落ちた直後は、Windows がその後始末（落ちたときの記録を取る）をしている数秒の間、ホットキーが
+            // まだ前のプロセスの物として残る（2026-11-16: 落ちた直後にパネルから起動し直して、ここで止まった）。
+            // 15 秒まで待ってから諦める
+            let started = Instant::now();
+            loop {
+                match RegisterHotKey(None, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(b'T')) {
+                    Ok(()) => break,
+                    Err(_) if started.elapsed() < Duration::from_secs(15) => {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    Err(e) => {
+                        eprintln!("Ctrl+Alt+T を登録できません（ほかのアプリが使っているかもしれません）: {e}");
+                        return 1;
+                    }
+                }
+            }
+            if started.elapsed() > Duration::from_millis(600) {
+                println!("Ctrl+Alt+T が空くのを {:.1} 秒待ちました", started.elapsed().as_secs_f32());
             }
             if let Err(e) = RegisterHotKey(None, HOTKEY_REFRESH, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(b'R'))
             {
@@ -897,6 +964,8 @@ fn run_app(engine: Option<&str>) -> i32 {
         switching: None,
         engine_error: None,
         status_written: None,
+        auto: HashMap::new(),
+        above_seen: Vec::new(),
     };
     app.write_status(true);
     // 訳している窓の上で右ボタンをダブルクリックしても、やり直し（Ctrl+Alt+R と同じ）
@@ -935,6 +1004,52 @@ fn run_app(engine: Option<&str>) -> i32 {
 }
 
 impl App {
+    /// 上に開いた窓も訳す（設定 `follow`）: 選んだ窓の手前に開いた同じアプリの窓（選ぶたびに開く窓・ツールチップ・
+    /// メニュー）に自動で重ね、閉じたら外す（閉じた窓は重ね窓が外れたと知らせる）。下の窓を外したら、上の窓も外す。
+    /// 設定を切れば、自動で重ねた窓をみな外す。下の窓 1 つにつき 6 つまで。訳は翻訳メモリ（アプリごと）を共にするので、
+    /// 同じ文はすぐ出る
+    fn follow_popups(&mut self) {
+        const MAX_PER_TARGET: usize = 6;
+        let on = panel::options().follow;
+        let targets = self.readers.targets();
+        // 外す: 設定が切れた・下の窓をもう訳していない
+        let gone: Vec<isize> =
+            self.auto.iter().filter(|(_, parent)| !on || !targets.contains(parent)).map(|(w, _)| *w).collect();
+        for w in gone {
+            self.auto.remove(&w);
+            let h = windows::Win32::Foundation::HWND(w as *mut _);
+            if self.overlays.is_on(h) {
+                self.overlays.stop(h);
+            }
+        }
+        if !on {
+            return;
+        }
+        let parents: Vec<isize> = targets.into_iter().filter(|t| !self.auto.contains_key(t)).collect();
+        let mut seen_now = Vec::new();
+        for parent in parents {
+            let ph = windows::Win32::Foundation::HWND(parent as *mut _);
+            let have = self.auto.values().filter(|p| **p == parent).count();
+            for h in picker::windows_above(ph).into_iter().take(MAX_PER_TARGET.saturating_sub(have)) {
+                let w = h.0 as isize;
+                seen_now.push(w);
+                // 2 回続けて（250 ms 以上）見えた窓だけ
+                if !self.above_seen.contains(&w) || self.overlays.is_on(h) || picker::check(h).is_err() {
+                    continue;
+                }
+                let name = format!("{}（上に開いた窓）", picker::describe(h));
+                println!("{name} にも重ねます");
+                self.names.insert(w, name);
+                self.auto.insert(w, parent);
+                self.overlays.start(h);
+                if let Some(feeder) = self.overlays.feeder(h) {
+                    self.readers.start(h, feeder);
+                }
+            }
+        }
+        self.above_seen = seen_now;
+    }
+
     /// やり直し（右ボタンのダブルクリック）: その窓を訳していれば、その窓だけ。
     fn refresh_target(&mut self, target: isize) {
         if self.readers.targets().contains(&target) {
@@ -983,11 +1098,13 @@ impl App {
                     println!("{name} に重ねられません: {reason}");
                     self.readers.stop(target);
                     self.names.remove(&target);
+                    self.auto.remove(&target);
                 }
                 Event::Ended { target, reason } => {
                     println!("{name} から外しました（{reason}）");
                     self.readers.stop(target);
                     self.names.remove(&target);
+                    self.auto.remove(&target);
                 }
                 Event::Pong { .. } | Event::Shown { .. } => {}
             }
@@ -996,6 +1113,7 @@ impl App {
 
     /// 操作パネルとのやり取り: 設定が変わったらエンジンを切り替え、頼みごとを実行し、状態を書く。
     fn tick(&mut self) {
+        self.follow_popups();
         // 切り替え中のエンジンの準備ができたか
         if let Some((name, rx)) = &self.switching {
             match rx.try_recv() {
@@ -1028,6 +1146,7 @@ impl App {
                     || new.fit != old.fit
                     || new.style != old.style
                     || new.shape != old.shape
+                    || new.outline != old.outline
                 {
                     self.readers.restyle_all();
                 }

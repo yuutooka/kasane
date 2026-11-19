@@ -7,8 +7,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::geom;
@@ -79,6 +79,57 @@ pub fn check(h: HWND) -> Result<(), &'static str> {
         "Progman" | "WorkerW" => Err("デスクトップです"),
         "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => Err("タスクバーです"),
         _ => Ok(()),
+    }
+}
+
+/// 窓 `t` より手前（z 順で上）にある、同じプロセスの見えている窓で、`t` の枠に重なる物（上から順。`t` 自身は含まない）。
+/// 選ぶたびに開く窓・吹き出し（ツールチップ）・右クリックのメニューなど（設定 `follow`）。小さすぎる物（8 px 未満）・
+/// クリックが透ける物・最小化した物は除く。`t` が見つからなければ空。
+pub fn windows_above(t: HWND) -> Vec<HWND> {
+    struct Seek {
+        t: HWND,
+        pid: u32,
+        frame: crate::geom::Rect,
+        found: Vec<HWND>,
+        reached: bool,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(l.0 as *mut Seek) };
+        if h == s.t {
+            s.reached = true;
+            return FALSE;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid != s.pid
+            || !unsafe { IsWindowVisible(h) }.as_bool()
+            || unsafe { IsIconic(h) }.as_bool()
+            || geom::is_cloaked(h)
+        {
+            return TRUE;
+        }
+        let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        if ex & WS_EX_TRANSPARENT.0 != 0 {
+            return TRUE;
+        }
+        let Some(r) = geom::frame_bounds(h) else { return TRUE };
+        let c = geom::clip(r, s.frame);
+        if r.w >= 8 && r.h >= 8 && c.w > 0 && c.h > 0 {
+            s.found.push(h);
+        }
+        TRUE
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(t, Some(&mut pid)) };
+    let Some(frame) = geom::frame_bounds(t) else { return Vec::new() };
+    let mut seek = Seek { t, pid, frame, found: Vec::new(), reached: false };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut seek as *mut Seek as isize));
+    }
+    if seek.reached {
+        seek.found
+    } else {
+        Vec::new()
     }
 }
 

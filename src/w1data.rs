@@ -93,6 +93,11 @@ impl Collector {
     /// このフレームの判定と、続きの 3 フレームを、間が来ていれば貯める。`origin` は窓の絵の左上から窓の枠の左上まで
     /// （訳の矩形を窓の絵の座標にする）。
     pub fn save(&mut self, app: &str, window: (usize, usize), frame_offset: (i32, i32), outcomes: &[Outcome]) {
+        // プライベートの間は貯めない（取っておいた絵も捨てる: 切ったあとに、入りの間の絵を書かない）
+        if crate::panel::private() {
+            self.frames.clear();
+            return;
+        }
         let (Some(fit), 3) = (self.fit, self.frames.len()) else { return };
         let event = outcomes.iter().any(|o| o.label != Label::Stayed);
         let due = if event {

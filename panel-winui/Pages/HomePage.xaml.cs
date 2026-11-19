@@ -13,6 +13,8 @@ public sealed partial class HomePage : UserControl
     {
         InitializeComponent();
         Bind.Choice(Mode, "mode", Engines.Modes.Select(m => m.Id).ToArray(), "replace");
+        Bind.Toggle(Private, "private", false);
+        Bind.Toggle(Follow, "follow", false);
         // このウィンドウのスタイルとモード（選んだものは panel-winui.json に残る）
         foreach (var (_, label) in Look.Styles) StyleChoice.Items.Add(label);
         foreach (var (_, label) in Look.Modes) ModeChoice.Items.Add(label);

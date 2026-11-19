@@ -451,6 +451,7 @@ impl Paint {
             // （前は「復元され/たメッセージ」と字の途中で折り、1 行の訳を上の行に寄せていた）
             paragraph: if b.ocr { running_text(b) } else { b.lines.len() >= 2 && is_doc && b.role == "text" },
             ocr: b.ocr,
+            outline: i.options.outline,
             grow_right: single && target.is_none(),
             size: i.options.scale,
             shrink: Some(i.options.fit).filter(|f| f.shrink).map(|f| f.min_scale),
@@ -543,7 +544,7 @@ impl Paint {
         let spec = oriented::Spec { line, forbidden, em: approximate_em };
         let (w, h) = (region.w as usize, region.h as usize);
         let a = oriented::analyze(&pixels, w, h, &spec).ok_or_else(|| miss("tilt_background"))?;
-        let (ink, _, _, _) = crate::look::erase::residual_mask(&a.local, a.inner);
+        let (ink, _, sigma, _) = crate::look::erase::residual_mask(&a.local, a.inner);
         let st = style::estimate(&a.local, &ink, a.inner, |x, y| {
             [0, 1, 2].map(|k| a.plane[k][0] + a.plane[k][1] * x as f32 + a.plane[k][2] * y as f32)
         });
@@ -574,9 +575,13 @@ impl Paint {
         } else {
             1.0
         };
+        let (cx, cy) = ((a.inner.0 + a.inner.2) as f32 / 2.0, (a.inner.1 + a.inner.3) as f32 / 2.0);
+        let bg = [0, 1, 2].map(|k| a.plane[k][0] + a.plane[k][1] * cx + a.plane[k][2] * cy);
         let mut drawn = None;
         for step in 0..=10 {
             text_style.em = original_em * (1.0 - (1.0 - minimum) * step as f32 / 10.0);
+            let outline = crate::look::outline::plan(i.options.outline, st.fg, st.outline, bg, sigma, text_style.em)
+                .map(|(c, w)| (color(c), w));
             drawn = self
                 .painter
                 .text_on_plane(
@@ -585,7 +590,7 @@ impl Paint {
                     room,
                     basis,
                     color(st.fg),
-                    st.outline.map(|c| (color(c), i.scale.max(1.0))),
+                    outline,
                 )
                 .map_err(|_| miss("paint_error"))?;
             if drawn.is_some() {
@@ -876,8 +881,24 @@ fn extend_right(
         Some(&ink) if inks.len() >= 8 => (l - ink).abs() <= ((ink - ground).abs() * 35 / 100).max(20),
         _ => true,
     };
-    let (mut end, mut blank) = (x1, 0);
+    // 字の乗っている面の外へは広げない: 地の明るさの画素が 1 つも無い列（面の外・面の枠）が、字の線の太さより長く
+    // （語の間の半分を超えて）続いたら止める（2026-11-18 Depersonalization の地図の名札: 字の右の名札の枠の線と、
+    // その先の地図の明るい模様を字の続きとみなし、消す箱を地図の上まで広げて、建物を名札の黒で塗った）
+    // 字の縦線の列（地の画素が無い）は、短いうちは字の続きに数える。長く続いたら面の外: その手前まで戻して止める
+    let (mut end, mut blank, mut off_face, mut before_off) = (x1, 0, 0, x1);
     for x in x1..limit {
+        if (top..bottom).any(|y| (luma(x, y) - ground).abs() <= 25) {
+            off_face = 0;
+        } else {
+            if off_face == 0 {
+                before_off = end;
+            }
+            off_face += 1;
+            if off_face > (gap / 2).max(3) {
+                end = before_off;
+                break;
+            }
+        }
         if (top..bottom).any(|y| (luma(x, y) - ground).abs() > 40 && like_ink(luma(x, y))) {
             end = x + 1;
             blank = 0;
@@ -1433,7 +1454,11 @@ mod tests {
             .collect();
         let obstacles: Vec<Rect> = blocks.iter().flat_map(|b| b.lines.clone()).collect();
         let paint = Paint::new().unwrap();
-        let opts = Options::default();
+        // `outline`（auto / none / always）で縁取りの設定を試せる
+        let opts = Options {
+            outline: case["outline"].as_str().and_then(crate::panel::Outline::from_name).unwrap_or_default(),
+            ..Options::default()
+        };
         let grab = |r| img.crop(r);
         let mut out = img.bgra.clone();
         let mut occupied = Vec::new();

@@ -223,6 +223,9 @@ struct Scene {
     quad: (i64, i64, i64, i64),
     /// その四辺形から、字（飾りを含む）が上・下にはみ出す px
     over: (i64, i64),
+    /// 画布ぜんぶの絵（8 bit に丸めてある）と、文字（縁取りを含む）の外接の箱（画布の座標）。目で確かめる絵の書き出し用
+    canvas: Rgb,
+    tight: Bx,
 }
 
 fn bbox(t: &[f32], w: usize, thr: f32) -> Bx {
@@ -349,7 +352,10 @@ fn scene(p: &Painter, k: &Case) -> Scene {
         px: (0..w * h).map(|i| v[(i / w + a.1) * CW + i % w + a.0].map(|x| x.round().clamp(0.0, 255.0))).collect(),
     };
     let clean = crop(&clean);
+    let canvas = Rgb { w: CW, h: CH, px: img.iter().map(|v| v.map(|x| x.round().clamp(0.0, 255.0))).collect() };
     Scene {
+        canvas,
+        tight,
         img: crop(&img),
         clean,
         t: (0..w * h).map(|i| t[(i / w + a.1) * CW + i % w + a.0]).collect(),
@@ -622,4 +628,195 @@ fn ink_precision() {
         let area: usize = col().map(|(_, s)| s.area).sum();
         println!("| {name} | {seen} | {hit} | {near} | {tex} | {under:.1} | {area} |");
     }
+}
+
+/// 縁取りの見立て（style.rs の `detect_outline`）: 縁の無い字（ClearType・グレー、色つき、暗い地・明るい地）を縁取りと
+/// 見間違えず、本当の縁取り（白字・黒縁）は見つける。
+#[test]
+fn outline_detection_has_no_false_positive_on_clean_text() {
+    let p = Painter::new().unwrap();
+    let dark = Bg::Flat(c(31.0, 31.0, 31.0));
+    let cases = [
+        ("緑・暗い地・ClearType 13px", c(78.0, 201.0, 106.0), dark, true, 13.0),
+        ("緑・暗い地・ClearType 16px", c(78.0, 201.0, 106.0), dark, true, 16.0),
+        ("濃い緑・暗い地・ClearType 14px", c(0.0, 220.0, 0.0), dark, true, 14.0),
+        ("黄・暗い地・ClearType 14px", c(255.0, 235.0, 0.0), dark, true, 14.0),
+        ("赤・暗い地・ClearType 14px", c(255.0, 60.0, 60.0), dark, true, 14.0),
+        ("青・暗い地・ClearType 14px", c(70.0, 140.0, 255.0), dark, true, 14.0),
+        ("白・暗い地・ClearType 14px", c(240.0, 240.0, 240.0), dark, true, 14.0),
+        ("緑・暗い地・グレー 14px", c(78.0, 201.0, 106.0), dark, false, 14.0),
+        ("黒・白地・ClearType 14px", INK, Bg::Flat(WHITE), true, 14.0),
+        ("青・白地・ClearType 14px", c(0.0, 90.0, 200.0), Bg::Flat(WHITE), true, 14.0),
+        ("緑・明るい地・ClearType 14px", c(0.0, 150.0, 40.0), Bg::Flat(c(245.0, 245.0, 245.0)), true, 14.0),
+    ];
+    let mut wrong = Vec::new();
+    for (name, fg, bg, cleartype, px) in cases {
+        let k = Case { cleartype, ..case(name, "vcs.xml workspace.xml Cargo.lock", px, fg, bg) };
+        let s = scene(&p, &k);
+        let (ink, plane, _, _) = erase::residual_mask(&s.img, s.inner);
+        let st = super::style::estimate(&s.img, &ink, s.inner, |x, y| {
+            [0, 1, 2].map(|k| plane[k][0] + plane[k][1] * x as f32 + plane[k][2] * y as f32)
+        });
+        println!("{name}: outline={:?} fg={:?}", st.outline, st.fg.map(|v| v as i32));
+        if st.outline.is_some() {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "縁取りと見間違えた: {wrong:?}");
+
+    // 本当の縁取り（白字・黒縁、模様の地）は見つける
+    let k = Case {
+        bold: true,
+        outline: Some(c(0.0, 0.0, 0.0)),
+        ..case("字幕（白字・黒縁）20px", "Press E to open the gate", 20.0, WHITE, Bg::Busy)
+    };
+    let s = scene(&p, &k);
+    let (ink, plane, _, _) = erase::residual_mask(&s.img, s.inner);
+    let st = super::style::estimate(&s.img, &ink, s.inner, |x, y| {
+        [0, 1, 2].map(|k| plane[k][0] + plane[k][1] * x as f32 + plane[k][2] * y as f32)
+    });
+    let o = st.outline.expect("白字・黒縁の縁を見つけられない");
+    assert!(o.iter().all(|&v| v < 90.0) && st.fg.iter().all(|&v| v > 200.0), "outline={o:?} fg={:?}", st.fg);
+}
+
+/// 手動: 縁取りの目視用の絵と、`layout_image_case`（paint.rs）に渡す JSON を `KASANE_OUTLINE_CASES=フォルダ` に書く。
+/// 絵は合成（元の画面ではない）。JSON の `outline` に auto / none / always を入れて、描き分けを見る。
+#[test]
+#[ignore = "目視用の絵を書き出す手動検証"]
+fn write_outline_cases() {
+    let dir = std::env::var("KASANE_OUTLINE_CASES").expect("KASANE_OUTLINE_CASES");
+    let p = Painter::new().unwrap();
+    let dark = Bg::Flat(c(31.0, 31.0, 31.0));
+    let green_edge = c(120.0, 200.0, 60.0);
+    // 中間調の平らな地: 白字との比が 4.5 を下回り、縁を残す所（荒い地では、今の見立てが縁を見つけられない）
+    let mid = Bg::Flat(c(130.0, 125.0, 115.0));
+    let gate = "Press E to open the gate";
+    let cases = [
+        (
+            "ide_green",
+            "Cargo.toml",
+            "Cargo の設定ファイル",
+            Case { cleartype: true, ..case("", "Cargo.toml", 14.0, c(78.0, 201.0, 106.0), dark) },
+        ),
+        (
+            "game_mid_20",
+            gate,
+            "Eキーで門を開ける",
+            Case { bold: true, outline: Some(c(0.0, 0.0, 0.0)), ..case("", gate, 20.0, WHITE, mid) },
+        ),
+        (
+            "game_mid_40",
+            gate,
+            "Eキーで門を開ける",
+            Case { bold: true, outline: Some(c(0.0, 0.0, 0.0)), ..case("", gate, 40.0, WHITE, mid) },
+        ),
+        (
+            "game_dark_flat",
+            gate,
+            "Eキーで門を開ける",
+            Case {
+                bold: true,
+                outline: Some(c(0.0, 0.0, 0.0)),
+                ..case("", gate, 20.0, WHITE, Bg::Grain(c(74.0, 80.0, 88.0), 7.0))
+            },
+        ),
+        (
+            "yellow_green",
+            "Quest updated",
+            "クエストが更新されました",
+            Case {
+                bold: true,
+                outline: Some(green_edge),
+                ..case("", "Quest updated", 20.0, c(255.0, 235.0, 0.0), mid)
+            },
+        ),
+        (
+            "plain_mid",
+            "Inventory full",
+            "持ち物がいっぱいです",
+            Case { bold: true, ..case("", "Inventory full", 20.0, WHITE, mid) },
+        ),
+    ];
+    for (name, text, ja, k) in cases {
+        let s = scene(&p, &k);
+        let mut buf = Vec::new();
+        for px in &s.canvas.px {
+            buf.extend([px[2], px[1], px[0]].map(|v| v as u8));
+        }
+        let png_path = format!("{dir}/{name}.png");
+        let mut enc = png::Encoder::new(std::fs::File::create(&png_path).unwrap(), CW as u32, CH as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&buf).unwrap();
+        let t = s.tight;
+        let json = serde_json::json!({
+            "image": png_path,
+            "blocks": [{"text": text, "ja": ja, "lines": [[t.0, t.1, t.2 - t.0, t.3 - t.1]]}],
+        });
+        std::fs::write(format!("{dir}/{name}.json"), serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    }
+}
+
+/// 縁取りの設定が、描いた和文に効く: none は縁なし、auto は原文の縁取りがあって縁が要る所だけ、always は縁の無い字にも付く。
+/// 元の絵は合成（白字・黒縁の字幕を、中間調の平らな地と暗い平らな地に置く）。
+#[test]
+fn outline_setting_changes_the_painted_japanese() {
+    use super::ground::Shape;
+    use super::render::Source;
+    use crate::panel::Outline;
+    let p = Painter::new().unwrap();
+    let outlined = |bg: Bg, outline: Option<[f32; 3]>, fg: [f32; 3]| {
+        let k = Case { bold: true, outline, ..case("", "Press E to open the gate", 20.0, fg, bg) };
+        scene(&p, &k)
+    };
+    // 塗った和文の中の、暗くて不透明な画素の数（縁取りの黒）
+    let dark_edge = |s: &Scene, mode: Outline| -> usize {
+        let bgra: Vec<u8> = s.canvas.px.iter().flat_map(|q| [q[0] as u8, q[1] as u8, q[2] as u8, 255]).collect();
+        let t = s.tight;
+        let src = Source {
+            pixels: &bgra,
+            w: CW,
+            h: CH,
+            inner: (t.0, t.1, t.2, t.3),
+            boxes: &[],
+            analysis: (t.0.saturating_sub(12), t.1.saturating_sub(12), (t.2 + 12).min(CW), (t.3 + 12).min(CH)),
+            layout: (t.0, t.1, (t.2 + 40).min(CW), t.3),
+            source_height: t.3 - t.1,
+            placed: false,
+            match_original_size: false,
+            lines: 1,
+            font: None,
+            fg: None,
+            align: super::typeset::Align::Left,
+            scale: 1.0,
+            web: false,
+            paragraph: false,
+            ocr: true,
+            outline: mode,
+            grow_right: false,
+            size: 1.0,
+            shrink: None,
+            spill: 0,
+            spill_right: 0,
+            keep_out: &[],
+            shape: Shape::Soft,
+            seed: 1,
+            force: false,
+            family: None,
+        };
+        let painted = p.paint(&src, "Eキーで門を開ける").unwrap().expect("描けた");
+        painted.pixels.chunks_exact(4).filter(|q| q[3] > 200 && q[0].max(q[1]).max(q[2]) < 60).count()
+    };
+    let mid = outlined(Bg::Flat(c(130.0, 125.0, 115.0)), Some(c(0.0, 0.0, 0.0)), WHITE);
+    let dark = outlined(Bg::Flat(c(31.0, 31.0, 31.0)), Some(c(0.0, 0.0, 0.0)), WHITE);
+    let plain = outlined(Bg::Flat(c(130.0, 125.0, 115.0)), None, WHITE);
+    // 縁が要る（字と地の明るさが近い）原文の縁取りは、auto で付く。none では付かない
+    assert!(dark_edge(&mid, Outline::Auto) > 100, "auto: 中間調の地の白字・黒縁には縁が付く");
+    assert_eq!(dark_edge(&mid, Outline::None), 0, "none: 縁は付かない");
+    // 暗い平らな地の白字は、縁が無くても読める。auto では付けない
+    assert_eq!(dark_edge(&dark, Outline::Auto), 0, "auto: 暗い平らな地では付けない");
+    // 縁の無い字は、auto では付かず、always では付く
+    assert_eq!(dark_edge(&plain, Outline::Auto), 0, "auto: 原文に縁が無ければ付けない");
+    assert!(dark_edge(&plain, Outline::Always) > 100, "always: 縁の無い字にも付く");
+    assert!(dark_edge(&dark, Outline::Always) > 100, "always: 暗い地でも付く");
 }

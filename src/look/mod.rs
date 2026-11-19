@@ -8,6 +8,7 @@ pub mod ground;
 #[cfg(test)]
 mod inkbench;
 pub mod oriented;
+pub mod outline;
 pub mod render;
 pub mod style;
 pub mod typeset;

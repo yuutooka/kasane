@@ -78,6 +78,10 @@ impl Tm {
 
     /// 覚える（ファイルにも追記する）。
     pub fn put(&mut self, app: &str, role: &str, text: &str, ja: &str, engine: &str) {
+        // プライベートの間は覚えない（あとで記録を書き直すとき、入りの間の訳が書かれないよう、手元にも入れない）
+        if crate::panel::private() {
+            return;
+        }
         let mut rows = vec![(tmkey::exact_key(app, role, text), ja.to_string())];
         let (template, slots) = tmkey::template(text);
         if !slots.is_empty() {

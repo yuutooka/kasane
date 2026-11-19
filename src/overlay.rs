@@ -79,6 +79,8 @@ const TIMER_HOVER: usize = 2;
 /// 選んだ直後に四隅の括弧を見せる長さ（秒）: 出る・とどまる・消える
 const CORNER_TIMES: (f64, f64, f64) = (0.12, 1.0, 0.4);
 const CORNER_COLOR: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F = rgba(0.25, 1.00, 0.68, 0.90);
+/// プライベートの間、四隅に出したままにする括弧の色（濃い紺）
+const PRIVATE_CORNER_COLOR: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F = rgba(0.10, 0.16, 0.50, 0.95);
 
 /// 隠している理由（ビット）。どれか 1 つでも立っていれば見えない。
 const HIDE_DRAG: u8 = 1;
@@ -515,6 +517,9 @@ fn message_loop(t: HWND, ov: HWND, cmds: &Receiver<Cmd>, send: &dyn Fn(Event), t
             if msg.message == WM_TIMER {
                 match msg.wParam.0 {
                     TIMER_ALIVE if !IsWindow(Some(t)).as_bool() => return "対象の窓が閉じた",
+                    TIMER_ALIVE => {
+                        with_state(State::sync_private);
+                    }
                     TIMER_HOVER => {
                         with_state(|st| {
                             st.hover();
@@ -1261,6 +1266,8 @@ struct State {
     /// 入れ物（0 = 窓そのものは持たない。層に直接置く）
     containers: HashMap<u32, ContainerVisual>,
     corners: Vec<CornerVisual>,
+    /// 括弧をプライベートの色で出したままにしているか（`crate::panel::private` に合わせる）
+    private: bool,
     frame: Rect,
     scale: f32,
     hidden: u8,
@@ -1349,6 +1356,7 @@ impl State {
                 fading: Vec::new(),
                 containers: HashMap::new(),
                 corners: Vec::new(),
+                private: crate::panel::private(),
                 frame,
                 scale: 0.0,
                 hidden: 0,
@@ -1360,7 +1368,11 @@ impl State {
             };
             st.rebuild_corners(geom::scale(t)).map_err(err)?;
             st.layout_corners().map_err(err)?;
-            st.flash_corners().map_err(err)?;
+            if st.private {
+                st.corners_layer.SetOpacity2(1.0).map_err(err)?;
+            } else {
+                st.flash_corners().map_err(err)?;
+            }
             st.place_above_target().map_err(err)?;
             if geom::is_cloaked(t) {
                 st.hidden |= HIDE_CLOAKED;
@@ -1960,7 +1972,8 @@ impl State {
         self.corners.clear();
         self.scale = scale;
         for corner in [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight] {
-            let painted = self.gfx.corner(corner, scale, CORNER_COLOR)?;
+            let painted =
+                self.gfx.corner(corner, scale, if self.private { PRIVATE_CORNER_COLOR } else { CORNER_COLOR })?;
             unsafe {
                 let visual = self.gfx.dcomp.CreateVisual()?;
                 visual.SetContent(&painted.surface)?;
@@ -1987,6 +2000,22 @@ impl State {
             }
         }
         unsafe { self.gfx.dcomp.Commit() }
+    }
+
+    /// プライベートの入り切りに合わせる: 入りなら括弧を濃い紺で出したまま、切れば元の色に戻して隠す（0.5 秒ごと）。
+    fn sync_private(&mut self) {
+        let on = crate::panel::private();
+        if on == self.private {
+            return;
+        }
+        self.private = on;
+        let scale = if self.scale > 0.0 { self.scale } else { geom::scale(self.t) };
+        if self.rebuild_corners(scale).is_ok() && self.layout_corners().is_ok() {
+            unsafe {
+                let _ = self.corners_layer.SetOpacity2(if on { 1.0 } else { 0.0 });
+                let _ = self.gfx.dcomp.Commit();
+            }
+        }
     }
 
     /// 選んだ直後に括弧を一瞬見せて「この窓を訳しています」と知らせる。
@@ -2091,7 +2120,12 @@ mod tests {
         for i in 1..c.n {
             let t = c.segs[i].0;
             assert!((c.at(t - 1e-5) - c.at(t + 1e-5)).abs() < 0.05, "位置 {i}");
-            assert!((c.vel(t - 1e-5) - c.vel(t + 1e-5)).abs() < 20.0, "速さ {i}: {} {}", c.vel(t - 1e-5), c.vel(t + 1e-5));
+            assert!(
+                (c.vel(t - 1e-5) - c.vel(t + 1e-5)).abs() < 20.0,
+                "速さ {i}: {} {}",
+                c.vel(t - 1e-5),
+                c.vel(t + 1e-5)
+            );
         }
         // 先読みの量は上限まで、届かなければ実際の位置へ戻って止まる
         let most = (0..400).map(|k| c.at(k as f64 * 0.001)).fold(f32::MIN, f32::max);

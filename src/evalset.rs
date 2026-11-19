@@ -72,7 +72,8 @@ fn build(args: &[String]) -> i32 {
                 if p.extension().is_none_or(|e| e != "json") {
                     continue;
                 }
-                let Ok(v) = std::fs::read(&p).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ()))
+                let Ok(v) =
+                    std::fs::read(&p).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ()))
                 else {
                     continue;
                 };
@@ -157,7 +158,11 @@ fn build(args: &[String]) -> i32 {
         eprintln!("set.json を書けません");
         return 1;
     }
-    println!("{} 枚（うちゲーム {games}）を {} に写しました", set["items"].as_array().map_or(0, Vec::len), img.display());
+    println!(
+        "{} 枚（うちゲーム {games}）を {} に写しました",
+        set["items"].as_array().map_or(0, Vec::len),
+        img.display()
+    );
     0
 }
 
@@ -288,7 +293,11 @@ fn split_line(l: &ocr::Line) -> Vec<ocr::Word> {
         if len > 0 {
             let x0 = l.rect.x + (l.rect.w as f32 * at as f32 / n) as i32;
             let x1 = l.rect.x + (l.rect.w as f32 * (at + len) as f32 / n) as i32;
-            out.push(ocr::Word { text: part.to_string(), rect: Rect { x: x0, w: (x1 - x0).max(1), ..l.rect }, sure: false });
+            out.push(ocr::Word {
+                text: part.to_string(),
+                rect: Rect { x: x0, w: (x1 - x0).max(1), ..l.rect },
+                sure: false,
+            });
         }
         at += len + 1;
     }
@@ -361,12 +370,11 @@ fn slots(rd: &Reads) -> Vec<Value> {
             let cx = w.rect.x + w.rect.w / 2;
             cy >= top && cy < bottom && cx >= core.x - xh as i32 && cx < core.x + core.w + xh as i32
         };
-        let mut spans: Vec<(f32, f32)> = rd
-            .a
-            .iter()
-            .filter(|w| on_line(w))
-            .map(|w| (w.rect.x as f32 - PAD * xh, (w.rect.x + w.rect.w) as f32 + PAD * xh))
-            .collect();
+        let mut spans: Vec<(f32, f32)> =
+            rd.a.iter()
+                .filter(|w| on_line(w))
+                .map(|w| (w.rect.x as f32 - PAD * xh, (w.rect.x + w.rect.w) as f32 + PAD * xh))
+                .collect();
         if let Some(Some(r)) = rd.b.get(li) {
             for (s0, s1) in r1_spans(r, xh) {
                 let mid = (s0 + s1) / 2.0;
@@ -429,7 +437,8 @@ fn load_json(name: &str) -> Option<Value> {
 
 fn save_json(name: &str, v: &Value) -> bool {
     let tmp = dir().join(format!("{name}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec(v).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, dir().join(name)).is_ok()
+    std::fs::write(&tmp, serde_json::to_vec(v).unwrap_or_default()).is_ok()
+        && std::fs::rename(&tmp, dir().join(name)).is_ok()
 }
 
 fn read_all(args: &[String]) -> i32 {
@@ -629,7 +638,9 @@ fn label(args: &[String]) -> i32 {
         }
     };
     let url = format!("http://127.0.0.1:{}/", listener.local_addr().map(|a| a.port()).unwrap_or(0));
-    println!("kasane eval: {url} を開きます（この PC の中だけ）。終わるときは Ctrl+C。選んだ物はすぐ labels.json に書きます");
+    println!(
+        "kasane eval: {url} を開きます（この PC の中だけ）。終わるときは Ctrl+C。選んだ物はすぐ labels.json に書きます"
+    );
     if !args.iter().any(|a| a == "--no-open") {
         let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn();
     }
@@ -740,15 +751,18 @@ fn outcomes(item: &Value, answer: &dyn Fn(&Value, f32, f32, i32, i32) -> String)
     let game = item["game"].as_bool() == Some(true);
     let mut out = Vec::new();
     for l in item["lines"].as_array().into_iter().flatten() {
-        let r: Vec<i64> = l["rect"].as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+        let r: Vec<i64> =
+            l["rect"].as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
         if r.len() < 4 {
             continue;
         }
         let xh = l["xh"].as_f64().unwrap_or(10.0) as f32;
         let (top, bottom) = (r[1] as i32 - (0.3 * xh) as i32, (r[1] + r[3]) as i32 + (0.3 * xh) as i32);
         for s in l["slots"].as_array().into_iter().flatten() {
-            let x: Vec<f32> =
-                s["x"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect()).unwrap_or_default();
+            let x: Vec<f32> = s["x"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect())
+                .unwrap_or_default();
             if x.len() < 2 {
                 continue;
             }
@@ -759,7 +773,15 @@ fn outcomes(item: &Value, answer: &dyn Fn(&Value, f32, f32, i32, i32) -> String)
             let labeled = how != "todo";
             let (got, want) = (norm(&answer(l, x[0], x[1], top, bottom)), norm(s["label"].as_str().unwrap_or("")));
             let wrong = labeled && got != want;
-            out.push(Outcome { game, number, agreed, labeled, wrong, want_empty: want.is_empty(), got_empty: got.is_empty() });
+            out.push(Outcome {
+                game,
+                number,
+                agreed,
+                labeled,
+                wrong,
+                want_empty: want.is_empty(),
+                got_empty: got.is_empty(),
+            });
         }
     }
     out
@@ -839,8 +861,13 @@ fn score(args: &[String]) -> i32 {
                 for s in l["slots"].as_array().into_iter().flatten() {
                     let Some((_, _, got)) = shown.borrow().get(k).cloned() else { break };
                     k += 1;
-                    if s["by"] == "claude" && norm(&got) != norm(s["label"].as_str().unwrap_or("")) {
-                        println!("  ✗ {}  正解 {:?}  読み {:?}  A {:?} B {:?}", it["file"], s["label"], got, s["a"], s["b"]);
+                    let auto = matches!(s["how"].as_str(), Some("auto") | Some("auto2"))
+                        && std::env::var("KASANE_EVAL_SHOW").as_deref() == Ok("all");
+                    if (s["by"] == "claude" || auto) && norm(&got) != norm(s["label"].as_str().unwrap_or("")) {
+                        println!(
+                            "  ✗ {}  正解 {:?}  読み {:?}  A {:?} B {:?}",
+                            it["file"], s["label"], got, s["a"], s["b"]
+                        );
                     }
                 }
             }
@@ -874,7 +901,15 @@ fn score(args: &[String]) -> i32 {
         let (e_game, ..) = estimate(&pick(&|o| o.game));
         let (e_other, ..) = estimate(&pick(&|o| !o.game));
         let (e_num, ..) = estimate(&pick(&|o| o.number));
-        println!("{n:<8} {}  {}  {}    {}  |  {}     {}", f(e_all), f(e_game), f(e_other), f(e_num), f(e_agreed), f(e_sample));
+        println!(
+            "{n:<8} {}  {}  {}    {}  |  {}     {}",
+            f(e_all),
+            f(e_game),
+            f(e_other),
+            f(e_num),
+            f(e_agreed),
+            f(e_sample)
+        );
         rec_total.insert(
             n.to_string(),
             json!({ "all": e_all, "game": e_game, "other": e_other, "number": e_num, "agreed": e_agreed, "sample": e_sample }),
@@ -883,7 +918,9 @@ fn score(args: &[String]) -> i32 {
     println!("選んだ升での誤りの内訳（字でない物を読んだ・字を読み落とした・読み違えた。選んだ升の数に対する %）:");
     for (k, n) in names.iter().enumerate() {
         let sample: Vec<&Outcome> = all[k].iter().filter(|o| !o.agreed && o.labeled).collect();
-        let pct = |p: &dyn Fn(&&Outcome) -> bool| 100.0 * sample.iter().filter(|o| p(o)).count() as f64 / sample.len().max(1) as f64;
+        let pct = |p: &dyn Fn(&&Outcome) -> bool| {
+            100.0 * sample.iter().filter(|o| p(o)).count() as f64 / sample.len().max(1) as f64
+        };
         println!(
             "  {n:<8} {:5.1}  {:5.1}  {:5.1}",
             pct(&|o| o.wrong && o.want_empty),

@@ -26,6 +26,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use super::block::{self, Block};
 use super::erase::{self, Bx, Rgb};
 use super::ground::{self, Recipe, Shape};
+use super::outline;
 use super::style;
 use super::typeset::{self, Align, Style};
 use crate::uia::Font;
@@ -65,6 +66,8 @@ pub struct Source<'a> {
     pub paragraph: bool,
     /// OCR で読んだ文字（縁取りがあり得るのはこれだけ: ゲームの字幕など）
     pub ocr: bool,
+    /// 訳文の縁取りの設定（`outline`。決まりは look/outline.rs）
+    pub outline: crate::panel::Outline,
     /// 1 行の文: 右の空いている所まで和文がはみ出してよい（取り込んだ範囲の右端まで）
     pub grow_right: bool,
     /// 訳の文字の大きさ（元の文字に対する比率。操作パネルで変える。1.0 が標準）
@@ -237,7 +240,7 @@ impl Painter {
         let mut hs: Vec<usize> = boxes.iter().map(|b| b.3.saturating_sub(b.1)).collect();
         hs.sort_unstable();
         let near = (hs[hs.len() / 2] as f32 * 0.1).round().max(2.0) as usize;
-        let er = erase::erase_with(&img, inner_a, 1, erase::Hint::Lines(&boxes, near));
+        let mut er = erase::erase_with(&img, inner_a, 1, erase::Hint::Lines(&boxes, near));
         let (ink, plane, sigma, _) = erase::residual_mask_lines(&img, inner_a, &boxes);
         // 地が平らでない（絵・半透明の帯の上）: 面からの外れでは字を拾えないので、字の色から拾う
         let in_boxes = |m: &[u8]| -> (usize, usize) {
@@ -252,11 +255,16 @@ impl Painter {
             n
         };
         let (found, area) = in_boxes(&ink);
-        let ink = if sigma > 25.0 || found * 200 < area * 3 {
-            erase::text_colour_mask(&img, &boxes).unwrap_or(ink)
-        } else {
-            ink
-        };
+        let by_colour = if sigma > 25.0 || found * 200 < area * 3 { erase::text_colour_mask(&img, &boxes) } else { None };
+        // 字の色から拾った画素は、消す所にも足す（模様のある紙・むらのある地の上の字: 面からの外れでは字の一部しか
+        // 拾えず、「Remaining AP:」がほとんど消えずに訳の下に残った。Depersonalization 2026-11-18）
+        if let Some(colour) = &by_colour {
+            let more: Vec<u8> = er.mask.iter().zip(colour).map(|(a, b)| u8::from(*a != 0 || *b != 0)).collect();
+            if more.iter().filter(|&&v| v != 0).count() > er.mask.iter().filter(|&&v| v != 0).count() {
+                er = erase::erase_with(&img, inner_a, 1, erase::Hint::Only(&more));
+            }
+        }
+        let ink = by_colour.unwrap_or(ink);
         // 地の面は広い絵の座標でも使う（伸ばした先の空き具合を見るとき。面をそのまま延ばす）
         let plane_at = |x: usize, y: usize| {
             let (fx, fy) = (x as f32 - ax as f32, y as f32 - ay as f32);
@@ -558,7 +566,12 @@ impl Painter {
             // 和文の層は透明な地なので ClearType では描けない（D2D は何も描かないことがある）: どの字も灰色のにじみで
             latin_cleartype: false,
             ja_cleartype: false,
-            outline: st.outline.filter(|_| src.ocr).map(|c| (colour(c), src.scale.max(1.0))),
+            // 縁取りは OCR で読んだ字（ゲームの字幕など）だけ。見立てのままではなく、読みにくくなる組み合わせは付けず、
+            // 太さは字の大きさで決める（look/outline.rs）。always は OCR 以外（UIA で読んだ字）にも付ける
+            outline: (src.ocr || src.outline == crate::panel::Outline::Always)
+                .then(|| outline::plan(src.outline, fg, st.outline.filter(|_| src.ocr), bg, sigma, em_ja))
+                .flatten()
+                .map(|(c, w)| (colour(c), w)),
             runs: &[],
         };
         // 地の層: 消した絵を、選んだ形で切り抜く（四角なら和文の行の四角と、伸ばした訳の外接矩形も塗る）
@@ -910,28 +923,32 @@ fn fit_analysis(full: &Rgb, a: Bx, inner: Bx) -> Bx {
     if bottom <= top + 4 {
         return a;
     }
-    // 左右: 面とみなした側だけ、面の高さの中で列ごとの明るさの中央値が面と同じ間（もう一方の側は元のまま）
-    let col = |x: usize| stats((top..bottom).map(|y| luma(full.at(x, y))).collect());
-    let mut left = a.0;
-    if use_l {
-        left = x0;
-        while left > a.0 && is_face(col(left - 1)) {
-            left -= 1;
-        }
+    // 左右: 面の高さの中で列ごとの明るさの中央値が面と同じ間。面の決まらなかった側も、決まった側の面の色で見る
+    // （2026-11-18 Depersonalization の地図の名札: 字のすぐ右が名札の枠の線で、右側の面が決まらず、範囲を元のまま
+    // 地図の上まで広げていた。建物の模様を字と見て、名札の黒で塗った）。字の箱のすぐ外が面でなければ、字の箱まで
+    // 列が面の上か: 面の高さの中で 3 割以上の画素が面の明るさ（中央値で見ると、字の箱のすぐ外の字の縦線「B」「P」の
+    // 列で止まり、範囲の端が縦線を切って「]」が残った。2026-11-18）。枠の線・面の外の模様の列は当たらない
+    let col_face = |x: usize| {
+        let n = (top..bottom).filter(|&y| (luma(full.at(x, y)) - face).abs() <= FACE_DIFF).count();
+        n * 10 >= (bottom - top) * 3
+    };
+    let mut left = x0;
+    while left > a.0 && col_face(left - 1) {
+        left -= 1;
     }
-    let mut right = a.2;
-    if use_r {
-        right = x1;
-        while right < a.2 && is_face(col(right)) {
-            right += 1;
-        }
+    let mut right = x1;
+    while right < a.2 && col_face(right) {
+        right += 1;
     }
+    // 上下の面の端が文字の箱の内側に来た（面が上下でなだらかに変わる: 上ほど明るい台詞の帯。Yog-Sothoth's Yard
+    // 2026-11-16 で範囲の上の端が 1 行目の字の途中になり、字の上半分が消えずに残った）: その辺は面を当てにせず、元の範囲
+    let (top, bottom) = (if top >= y0 { a.1 } else { top }, if bottom <= y1 { a.3 } else { bottom });
     // 見つけた面の端は、枠へ移る途中の画素（ぼけた縁）なので、2 px 内側にする（文字の箱は越えない）
     const INSET: usize = 2;
     let fitted = (
-        if use_l && left > a.0 { (left + INSET).min(x0.saturating_sub(1)).max(left) } else { left },
+        if left > a.0 { (left + INSET).min(x0.saturating_sub(1)).max(left.min(x0.saturating_sub(1))) } else { left },
         if top > a.1 { (top + INSET).min(y0.saturating_sub(1)).max(top) } else { top },
-        if use_r && right < a.2 { right.saturating_sub(INSET).max(x1 + 1).min(right) } else { right },
+        if right < a.2 { right.saturating_sub(INSET).max(x1 + 1).min(a.2) } else { right },
         if bottom < a.3 { bottom.saturating_sub(INSET).max(y1 + 1).min(bottom) } else { bottom },
     );
     if fitted.0 >= fitted.2 || fitted.1 >= fitted.3 || fitted == a {
@@ -1166,6 +1183,7 @@ mod tests {
             web: false,
             paragraph: false,
             ocr: true,
+            outline: crate::panel::Outline::Auto,
             grow_right: false,
             size: 1.0,
             shrink: None,
@@ -1247,6 +1265,7 @@ mod tests {
             web: false,
             paragraph: false,
             ocr: false,
+            outline: crate::panel::Outline::Auto,
             grow_right: false,
             size: 1.0,
             shrink,
@@ -1294,6 +1313,7 @@ mod tests {
             web: false,
             paragraph: false,
             ocr: false,
+            outline: crate::panel::Outline::Auto,
             grow_right: false,
             size: 1.0,
             shrink: Some(0.7),
@@ -1411,6 +1431,7 @@ mod tests {
                 web: false,
                 paragraph: true,
                 ocr: true,
+                outline: crate::panel::Outline::Auto,
                 grow_right: false,
                 size: 1.0,
                 shrink: Some(0.7),

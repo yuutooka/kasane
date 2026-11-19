@@ -129,6 +129,7 @@ public sealed partial class DisplayPage : UserControl
             FontChoice.Items.Add(item);
         }
         Bind.Choice(FontChoice, "font", fonts.Select(f => f.Id).ToArray(), "auto");
+        Bind.Choice(OutlineChoice, "outline", ["auto", "none", "always"], "auto");
 
         Bind.Toggle(Shrink, "shrink", true, fit: true);
         Shrink.Toggled += (_, _) => MinScaleRow.IsEnabled = Shrink.IsOn;
