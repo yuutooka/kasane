@@ -14,20 +14,42 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 /// kasane のデータの置き場所（設定・翻訳メモリ・モデル・llama.cpp・FastFlowLM）。環境変数 KASANE_HOME があればそこ、
-/// 無ければ `%USERPROFILE%\.kasane`。`%LOCALAPPDATA%` は使わない: Claude アプリ（MSIX）から起動されると
+/// ポータブル版（exe の隣に `portable.txt`）なら exe の隣の `data`、どちらでもなければ `%USERPROFILE%\.kasane`。
+/// `%LOCALAPPDATA%` は使わない: Claude アプリ（MSIX）から起動されると
 /// アプリ専用の場所に振り替えられ、ほかから起動した kasane からは見えなくなる（2026-10-04 に実際に起きた）。
 pub fn dir() -> PathBuf {
     if let Ok(h) = std::env::var("KASANE_HOME") {
         return PathBuf::from(h);
     }
+    if let Some(data) = portable_data() {
+        return data;
+    }
     PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".kasane")
+}
+
+/// kasane.exe の置き場所（配った形では、同梱のモデル・ONNX Runtime・操作パネルがその隣にある）。
+pub fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(PathBuf::from)
+}
+
+/// ポータブル版のデータの置き場所: exe の隣に `portable.txt` があれば `<exe の置き場所>\data`。
+pub fn portable_data() -> Option<PathBuf> {
+    let dir = exe_dir()?;
+    dir.join("portable.txt").is_file().then(|| dir.join("data"))
+}
+
+/// 同梱の物（`k2`・`ort`・`models` など）: exe の隣にあればそのパス。開発の組み立て（target の下）には無いので、
+/// データの置き場所の物を使う。
+pub fn bundled(name: &str) -> Option<PathBuf> {
+    let path = exe_dir()?.join(name);
+    path.exists().then_some(path)
 }
 
 fn path(name: &str) -> PathBuf {
     dir().join(name)
 }
 
-fn read(name: &str) -> Option<Value> {
+pub fn read(name: &str) -> Option<Value> {
     let text = std::fs::read_to_string(path(name)).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -89,7 +111,7 @@ impl Mode {
         }
     }
 
-    fn parse(s: &str) -> Option<Mode> {
+    pub fn parse(s: &str) -> Option<Mode> {
         Mode::ALL.into_iter().find(|m| m.name() == s)
     }
 
@@ -119,6 +141,50 @@ pub struct Fit {
     pub wrap: bool,
     /// どれでも入らないときの最後の手
     pub fallback: Fallback,
+    /// 手ごとの優先度（settings.json の `priority_shrink` / `priority_wrap` / `priority_widen` / `priority_shift` /
+    /// `priority_overflow`。−2〜+2、0 が標準。上げるほど先に使う）
+    pub priority: Priority,
+}
+
+/// 割り付けの手ごとの優先度（−2〜+2。0 が標準、+1 でその手の費用が半分、−1 で 2 倍）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Priority {
+    /// 縮める
+    pub shrink: f32,
+    /// 改行する（行を増やす・下へ伸ばす）
+    pub wrap: f32,
+    /// 横に広げる（空いている所まで）
+    pub widen: f32,
+    /// 元の位置からずらす（枠の中へ寄せる）
+    pub shift: f32,
+    /// 枠の外へはみ出す（「その場に表示」のときだけ）
+    pub overflow: f32,
+}
+
+impl Priority {
+    const KEYS: [&'static str; 5] =
+        ["priority_shrink", "priority_wrap", "priority_widen", "priority_shift", "priority_overflow"];
+
+    fn from_settings(v: &Value) -> Priority {
+        let get = |k: &str| v[k].as_f64().map_or(0.0, |x| (x as f32).clamp(-2.0, 2.0));
+        let [shrink, wrap, widen, shift, overflow] = Self::KEYS.map(get);
+        Priority { shrink, wrap, widen, shift, overflow }
+    }
+}
+
+impl Fit {
+    /// 優先度を、割り付けの費用に掛ける重みに（2^(−優先度)）。
+    pub fn weights(&self) -> crate::look::typeset::Weights {
+        let w = |p: f32| 2f32.powf(-p);
+        let p = self.priority;
+        crate::look::typeset::Weights {
+            shrink: w(p.shrink),
+            wrap: w(p.wrap),
+            widen: w(p.widen),
+            shift: w(p.shift),
+            overflow: w(p.overflow),
+        }
+    }
 }
 
 /// どの手でも入らないときの最後の手（settings.json の `fallback`）。
@@ -136,7 +202,14 @@ pub enum Fallback {
 
 impl Default for Fit {
     fn default() -> Self {
-        Self { shrink: true, min_scale: 0.7, extend: true, wrap: true, fallback: Fallback::Normal }
+        Self {
+            shrink: true,
+            min_scale: 0.7,
+            extend: true,
+            wrap: true,
+            fallback: Fallback::Normal,
+            priority: Priority::default(),
+        }
     }
 }
 
@@ -209,6 +282,16 @@ impl Motion {
     }
 }
 
+/// 確かでない数を含む文の扱い（settings.json の `numbers`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Numbers {
+    /// 数だけの行だけを外し、語の入った文は数も含めて丸ごと訳す（標準。2026-11-27 から）
+    #[default]
+    Whole,
+    /// 確かでない数の語を外して残りの語を訳し、数は元の画素のまま見せる（前の作り。設計 wave3 §2）
+    Split,
+}
+
 /// 訳文の縁取り（settings.json の `outline`。見立てと決まりは look/outline.rs）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Outline {
@@ -267,6 +350,7 @@ impl Fit {
             Some("here") => f.fallback = Fallback::Here,
             _ => {}
         }
+        f.priority = Priority::from_settings(v);
         f
     }
 }
@@ -288,12 +372,16 @@ pub struct Options {
     pub scale: f32,
     /// 和文の em を小さくして、英字と見かけの高さを近づける（明示的に選んだときだけ）。
     pub match_original_size: bool,
+    /// 確認できた原文中の強調色を、対応する訳文の語に反映する。
+    pub inline_color: bool,
     /// 録画・スクリーンショット・画面共有に訳を写す（標準は写さない: 元の画面だけが写る）
     pub capture: bool,
     /// 文書の見えている所のすぐ下の段落を、スクロールする前に訳しておく（UIA で読める文書だけ。翻訳の量が増える）
     pub prefetch: bool,
     /// 訳を片付けるとき、短くフェードする（切ればすぐ消す）
     pub fade_out: bool,
+    /// カーソルが翻訳対象の上にあれば、前面の窓が変わっても右ダブルクリックで訳をやり直す（標準は切）。
+    pub right_click_without_focus: bool,
     /// 自作の検出器 K2（NPU）で、窓全体の OCR が読み落とした英語の行を見つけて読み直す（M8。NPU が無ければ何もしない）
     pub k2: bool,
     /// UI Automation で窓の文字を読む（切ると OCR だけで読む: UIA が遅いアプリや、UIA の文字の位置がずれるアプリ用。
@@ -302,8 +390,22 @@ pub struct Options {
     /// 小さな動きも追う: 字が変わって見えた訳ごとに、縦横 ±4 px の中で、描いたときの画素といちばん合う所（動いていない
     /// 所も含む）を選んで、そこへずらす（端数の位置で揺れるメニュー・ゲームの字を、隠さずに 1 px 単位で追う）。標準は入
     pub fine_motion: bool,
+    /// 手前の物を見分ける: 字の一部が手前の物（人影・ツールチップ・固定の見出しの帯など）に隠れたら、訳のその所だけを
+    /// 切り抜いて出し続け、全部隠れたら隠すが覚えておき、どいたら読み直さずに戻す（pipeline/occlusion.rs）。標準は入
+    pub occlusion: bool,
     /// W1（見る係）を本物の画面で学び直す材料を、端末の中に貯める（w1data.rs。標準は切）
     pub w1_collect: bool,
+    /// 杭を影で動かし、判定と「その後」を記録に残す（stake_shadow.rs。ふるまいは変えない。文と画面の絵は残さない。
+    /// チャットのアプリ・`learn_exclude` のアプリ・プライベートの間は動かさない）
+    pub stake_shadow: bool,
+    /// 杭の段2。原文の形が同じ場所に残った訳を保つ（標準は切）。
+    pub stake_keep: bool,
+    /// 動いている間も読んで訳す（標準は切）。切: 画面が動いている間は OCR を 1.5 秒おきに控え、動いている所で新しく
+    /// 読めた文は止まってから描く。入: 動いている間も 0.6 秒（か OCR の時間の 3 倍）おきに読み、止まるのを待たずに描く
+    /// （読んだあとに訳の位置がずれて読んだ位置が古いときだけ待つ）
+    pub read_while_moving: bool,
+    /// 表示時刻を OCR の領域ごとに決める。読み取りの頻度は別の設定。
+    pub auto_display_timing: bool,
     /// 翻訳器に文脈を添える（窓の題名・アプリ・画面のほかの文、訳し済みの文。標準は入）。切ると訳す文だけを送る
     pub context: bool,
     /// 見せ方が「常に重ねる」のとき、訳にマウスを乗せて `peek_after_ms` 待つと、地を薄くして原文をうっすら見せる
@@ -322,13 +424,21 @@ pub struct Options {
     pub font: String,
     /// 訳文の縁取り（`outline`: auto / none / always。標準は auto）
     pub outline: Outline,
+    /// 確かでない数を含む文の扱い（`numbers`: whole / split。標準は whole）
+    pub numbers: Numbers,
     /// 開発用: K2 の形状を使って単行の傾斜描画を試す。
     pub tilted_text: bool,
+    /// 固定された原文の背後で動く背景を、前の取り込みに見えていた画素から復元する。
+    pub temporal_ground: bool,
     /// 開発用の審判（judge.rs）: 訳を重ねた画面を K2 で見て、おかしそうな画面を残す（標準は切ってある。`capture` も要る）
     pub judge: bool,
     /// 全力（lag.rs）: ほかのプロセスを気にせず、見張り・読み直しの間隔を詰め、取り込みは毎フレーム、タイマー 1 ms・
     /// 優先度「高」（標準は切ってある）
     pub all_out: bool,
+    /// 低遅延（lag.rs。標準は切）: 全力のうえに、文字が出てから訳を出すまでの遅れを縮めるために、さらに力を使う
+    /// （早めに読む間を倍にしていかない・OCR を続けて回す・翻訳器の返事を待つ間に CPU の小さな翻訳で下訳を出す）。
+    /// 入りなら全力も入る。訳の質は落とさない（下訳は確定の訳で差し替わる）
+    pub low_latency: bool,
     /// 学習の組を貯める（learn.rs。標準は切ってある）
     pub learn: Learn,
     /// プライベート（`private`。一時的な入り切り。標準は切）: 入りの間は、端末に何も書き残さない。学習の組・W1 の材料・
@@ -338,6 +448,9 @@ pub struct Options {
     /// 上に開いた窓も訳す（`follow`。標準は切）: 訳している窓の手前に、同じアプリの窓（選ぶたびに開く窓・ツールチップ・
     /// メニュー）が開いたら、その窓にも自動で重ね、閉じたら外す（main.rs の `follow_popups`）
     pub follow: bool,
+    /// 読む言語（`source_lang`: en / ko / zh-Hans / zh-Hant / auto。標準は en。試験的。lang.rs）。OCR の言語と、翻訳器に
+    /// 渡す元の言語。英語のほかは K2・R1 を使わず OCR だけで読む
+    pub source_lang: crate::lang::SourceLang,
 }
 
 /// 学習の組（窓の絵と読み取りの答え）を、端末の中に貯めるか（M3.5）。
@@ -365,18 +478,34 @@ impl Learn {
         Learn {
             on: v["learn"].as_bool().unwrap_or(d.on),
             cap_mb: v["learn_cap_mb"].as_u64().unwrap_or(d.cap_mb).max(64),
-            exclude: v["learn_exclude"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_lowercase)).collect())
-                .unwrap_or(d.exclude),
+            exclude: process_list(&v["learn_exclude"]),
             chat: v["learn_chat"].as_bool().unwrap_or(d.chat),
         }
     }
 
     /// このアプリ（プロセス名、小文字）は貯めないか。
     pub fn excludes(&self, app: &str) -> bool {
-        self.exclude.iter().any(|e| e == app) || (!self.chat && crate::pipeline::kind_of(app) == "chat")
+        matches_process(&self.exclude, app) || (!self.chat && crate::pipeline::kind_of(app) == "chat")
     }
+}
+
+fn process_list(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|text| {
+            let name = text.trim().trim_matches('"').trim().rsplit(['/', '\\']).next()?;
+            (!name.is_empty()).then(|| name.to_lowercase())
+        })
+        .collect()
+}
+
+/// 実際のファイル名に加え、末尾の .exe だけを省いた指定も受け付ける。両方とも小文字。
+pub fn matches_process(list: &[String], app: &str) -> bool {
+    let stem = app.strip_suffix(".exe");
+    list.iter().any(|name| name == app || (!name.ends_with(".exe") && Some(name.as_str()) == stem))
 }
 
 /// 今日の日付（UTC、`YYYY-MM-DD`。学習の組のフォルダの名前）。
@@ -407,12 +536,18 @@ impl Default for Options {
             pending: true,
             scale: 1.0,
             match_original_size: false,
+            inline_color: false,
             capture: false,
             prefetch: true,
             k2: true,
             uia: true,
             fine_motion: true,
+            occlusion: true,
             w1_collect: false,
+            stake_shadow: true,
+            stake_keep: false,
+            read_while_moving: false,
+            auto_display_timing: false,
             context: true,
             peek: false,
             peek_after_ms: 600,
@@ -420,13 +555,18 @@ impl Default for Options {
             pick_skip: Vec::new(),
             font: String::new(),
             outline: Outline::Auto,
+            numbers: Numbers::Whole,
             tilted_text: false,
+            temporal_ground: false,
             judge: false,
             all_out: false,
+            low_latency: false,
             fade_out: true,
+            right_click_without_focus: false,
             learn: Learn::default(),
             private: false,
             follow: false,
+            source_lang: crate::lang::SourceLang::default(),
         }
     }
 }
@@ -452,6 +592,22 @@ pub fn mode() -> Mode {
     OPTIONS.read().map(|o| o.mode).unwrap_or(Mode::Replace)
 }
 
+pub fn temporal_ground() -> bool {
+    OPTIONS.read().is_ok_and(|o| o.temporal_ground)
+}
+
+pub fn stake_keep() -> bool {
+    OPTIONS.read().is_ok_and(|o| o.stake_keep)
+}
+
+pub fn right_click_without_focus() -> bool {
+    OPTIONS.read().is_ok_and(|o| o.right_click_without_focus)
+}
+
+pub fn inline_color() -> bool {
+    OPTIONS.read().is_ok_and(|o| o.inline_color)
+}
+
 pub fn set_options(o: Options) {
     PRIVATE.store(o.private, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut cur) = OPTIONS.write() {
@@ -461,9 +617,15 @@ pub fn set_options(o: Options) {
 
 /// settings.json から読む（無い項目は標準のまま）。
 pub fn load_options() -> Options {
+    options_from(read("settings.json").as_ref())
+}
+
+/// 設定の値（settings.json の中身）から読む（無い項目は標準のまま。None なら全部標準）。`kasane render --settings`
+/// もこれで読む。
+pub fn options_from(v: Option<&Value>) -> Options {
     let mut d = Options::default();
     d.tilted_text = std::env::var("KASANE_TILTED_TEXT").as_deref() == Ok("rotate");
-    let Some(v) = read("settings.json") else { return d };
+    let Some(v) = v else { return d };
     let modes: Vec<Mode> = v["modes"]
         .as_array()
         .map(|a| a.iter().filter_map(|m| m.as_str().and_then(Mode::parse)).collect())
@@ -489,17 +651,21 @@ pub fn load_options() -> Options {
         capture: v["capture"].as_bool().unwrap_or(d.capture),
         prefetch: v["prefetch"].as_bool().unwrap_or(d.prefetch),
         fade_out: v["fade_out"].as_bool().unwrap_or(d.fade_out),
+        right_click_without_focus: v["right_click_without_focus"].as_bool().unwrap_or(d.right_click_without_focus),
+        inline_color: v["inline_color"].as_bool().unwrap_or(d.inline_color),
         k2: v["k2"].as_bool().unwrap_or(d.k2),
         uia: v["uia"].as_bool().unwrap_or(d.uia),
         fine_motion: v["fine_motion"].as_bool().unwrap_or(d.fine_motion),
+        occlusion: v["occlusion"].as_bool().unwrap_or(d.occlusion),
         w1_collect: v["w1_collect"].as_bool().unwrap_or(d.w1_collect),
+        stake_shadow: v["stake_shadow"].as_bool().unwrap_or(d.stake_shadow),
+        stake_keep: v["stake_keep"].as_bool().unwrap_or(d.stake_keep),
+        read_while_moving: v["read_while_moving"].as_bool().unwrap_or(d.read_while_moving),
+        auto_display_timing: v["auto_display_timing"].as_bool().unwrap_or(d.auto_display_timing),
         context: v["context"].as_bool().unwrap_or(d.context),
         peek: v["peek"].as_bool().unwrap_or(d.peek),
         peek_after_ms: v["peek_after_ms"].as_u64().unwrap_or(d.peek_after_ms).clamp(100, 5000),
-        pick_skip: v["pick_skip"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_lowercase)).collect())
-            .unwrap_or(d.pick_skip),
+        pick_skip: process_list(&v["pick_skip"]),
         w1_veto: match v["w1_veto"].as_str() {
             Some("off") => W1Veto::Off,
             Some("major") => W1Veto::Major,
@@ -511,12 +677,20 @@ pub fn load_options() -> Options {
             _ => d.font,
         },
         outline: v["outline"].as_str().and_then(Outline::from_name).unwrap_or(d.outline),
+        numbers: match v["numbers"].as_str() {
+            Some("split") => Numbers::Split,
+            Some("whole") => Numbers::Whole,
+            _ => d.numbers,
+        },
         tilted_text: v["tilted_text"].as_bool().unwrap_or(d.tilted_text),
+        temporal_ground: v["temporal_ground"].as_bool().unwrap_or(d.temporal_ground),
         judge: v["judge"].as_bool().unwrap_or(d.judge) || std::env::var_os("KASANE_JUDGE").is_some(),
         all_out: v["all_out"].as_bool().unwrap_or(d.all_out),
+        low_latency: v["low_latency"].as_bool().unwrap_or(d.low_latency),
         learn: Learn::from_settings(&v),
         private: v["private"].as_bool().unwrap_or(d.private),
         follow: v["follow"].as_bool().unwrap_or(d.follow),
+        source_lang: v["source_lang"].as_str().and_then(crate::lang::SourceLang::parse).unwrap_or(d.source_lang),
     }
 }
 
@@ -531,6 +705,34 @@ pub fn save_mode(mode: Mode) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn inline_color_is_opt_in_and_accepts_the_panel_setting() {
+        assert!(!options_from(None).inline_color);
+        assert!(!options_from(Some(&json!({}))).inline_color);
+        assert!(!options_from(Some(&json!({"inline_color": false}))).inline_color);
+        assert!(options_from(Some(&json!({"inline_color": true}))).inline_color);
+    }
+
+    #[test]
+    fn process_exclusions_accept_dotted_stems_and_literal_filenames() {
+        let items =
+            json!(["Game.Client", "Helper.EXE", "screensaver.scr", r#""C:\Program Files\App\Another.Tool.exe""#]);
+        let list = process_list(&items);
+        let learn = Learn::from_settings(&json!({"learn_exclude": items, "learn_chat": true}));
+        for (app, excluded) in [
+            ("game.client.exe", true),
+            ("game.client", true),
+            ("helper.exe", true),
+            ("helper.exe.exe", false),
+            ("screensaver.scr", true),
+            ("another.tool.exe", true),
+            ("client.exe", false),
+        ] {
+            assert_eq!(matches_process(&list, app), excluded, "{app}");
+            assert_eq!(learn.excludes(app), excluded, "{app}");
+        }
+    }
 
     #[test]
     fn fit_defaults_use_everything_at_once() {

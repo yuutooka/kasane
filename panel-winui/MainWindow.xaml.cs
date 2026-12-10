@@ -2,6 +2,8 @@ using Kasane.Panel.Services;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics;
 
@@ -28,6 +30,7 @@ public sealed partial class MainWindow : Window
         Look.Applied += ShowDeepWater;
         ShowDeepWater();
         Live.Changed += ShowStatus;
+        Prefs.Changed += ShapeDrawer;
 
         // 確かめる用: --style standard|paper|acrylic、--mode system|light|dark（指定すると、選んだものとして残る）
         if (Arg("--style") is { } style && Enum.TryParse<LookStyle>(style, true, out var st)) Look.Set(st);
@@ -37,12 +40,20 @@ public sealed partial class MainWindow : Window
         // 読み込みが済んでから戻し、それまでの開け閉めは残さない
         Nav.Loaded += (_, _) => DispatcherQueue.TryEnqueue(() =>
         {
-            Nav.IsPaneOpen = Prefs.PaneOpen;
-            ShowPane(Nav.IsPaneOpen);
+            _narrow = Narrow;
+            if (_narrow) Nav.PaneDisplayMode = NavigationViewPaneDisplayMode.LeftCompact;
+            Nav.IsPaneOpen = Prefs.PaneOpen && !_narrow;
             _paneReady = true;
         });
+        Root.SizeChanged += (_, _) => FitPane();
+        // 確かめる用: --hover-text 字。その字の行を見える所へ出し、マウスを乗せたときと同じ見せ方をする（画像を撮るため。
+        // 本物のカーソルは動かさない）
+        if (Arg("--hover-text") is { } hover) HoverLater(hover);
+        FitPagePadding();
 
         Live.Start(DispatcherQueue);
+        // 配った形のスタートメニュー・インストールの終わりから: 本体が動いていなければ、いっしょに起動する
+        if (_args.Contains("--start")) HomePage.StartIfStopped();
         Root.Loaded += (_, _) =>
         {
             if (Nav.SelectedItem is NavigationViewItem item) item.Focus(FocusState.Programmatic);
@@ -74,8 +85,29 @@ public sealed partial class MainWindow : Window
         if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
             var scale = DisplayScale();
-            presenter.PreferredMinimumWidth = (int)(760 * scale);
-            presenter.PreferredMinimumHeight = (int)(560 * scale);
+            presenter.PreferredMinimumWidth = (int)(MinWidthDip * scale);
+            presenter.PreferredMinimumHeight = (int)(MinHeightDip * scale);
+        }
+        // 確かめる用: 試しの画面（tools/with-test-screen.ps1 が KASANE_TEST_AT に左上を入れる）があれば、最初からそこに開く。
+        // 主画面に開いてから動かすと、その間ユーザーの画面に見えてしまう（2026-12-10）
+        var test = TestScreenAt();
+        // 確かめる用: --size 幅x高さ（DIP）。前の位置と大きさは使わない
+        if (Arg("--size") is { } size && size.Split('x') is [var sw, var sh]
+            && int.TryParse(sw, out var tw) && int.TryParse(sh, out var th))
+        {
+            if (test is { } t) AppWindow.Move(t);
+            var sc = DisplayScale();
+            var a = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+            var at = test ?? new PointInt32(a.X + 40, a.Y + 40);
+            AppWindow.MoveAndResize(new RectInt32(at.X, at.Y, (int)(tw * sc), (int)(th * sc)));
+            return;
+        }
+        if (test is { } point)
+        {
+            AppWindow.Move(point);
+            var ts = DisplayScale();
+            AppWindow.MoveAndResize(new RectInt32(point.X, point.Y, (int)(1040 * ts), (int)(720 * ts)));
+            return;
         }
         if (Prefs.Bounds is { } saved && OnSomeScreen(saved))
         {
@@ -88,6 +120,17 @@ public sealed partial class MainWindow : Window
         var h = (int)(720 * s);
         AppWindow.MoveAndResize(new RectInt32(area.X + (area.Width - w) / 2, area.Y + (area.Height - h) / 2, w, h));
     }
+
+    /// <summary>試しの画面の左上（環境変数 KASANE_TEST_AT の "x,y"、画面の画素）。試しのときだけ入っている。</summary>
+    static PointInt32? TestScreenAt() =>
+        Environment.GetEnvironmentVariable("KASANE_TEST_AT")?.Split(',') is [var x, var y]
+        && int.TryParse(x, out var px) && int.TryParse(y, out var py) ? new PointInt32(px, py) : null;
+
+    /// <summary>
+    /// 窓の最小の大きさ（DIP）。kasane はゲームの横に小さく置いて使うことが多いので、狭くできるようにする
+    /// （狭いときは左の列をアイコンだけにし、設定の行は操作を説明の下に回す: SettingRow）。
+    /// </summary>
+    public const int MinWidthDip = 420, MinHeightDip = 400;
 
     double DisplayScale()
     {
@@ -119,32 +162,200 @@ public sealed partial class MainWindow : Window
         DeepWater.Visibility = deep ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    bool? _shownRunning;
+
+    /// <summary>
+    /// 左下の状態。点は動いているとき濃く、止まっているとき薄い。状態が変わったときだけ動かす
+    /// （動き続けると、窓が休まず描き直すため）。動かすのは Storyboard だけ（暗黙のアニメーションは使わない。Fade の注を参照）。
+    /// </summary>
     void ShowStatus()
     {
-        StatusText.Text = Live.Running ? "実行中" : "停止中";
-        StatusDot.Opacity = Live.Running ? 1 : 0.3;
-        ToolTipService.SetToolTip(StatusLine, StatusText.Text);
+        var running = Live.Running;
+        StatusText.Text = running ? "実行中" : "停止中";
+        Tip.Set(StatusItem, StatusText.Text);
+        if (_shownRunning == running) return;
+        var first = _shownRunning is null;
+        _shownRunning = running;
+        Fade.To(StatusDot, running ? 1 : 0.3, first ? 0 : 300);
+        if (first) return;
+        // 動き出したら一度ふくらみ、止まったら一度すぼむ
+        var peak = running ? 1.6 : 0.6;
+        var board = new Storyboard();
+        foreach (var axis in new[] { "ScaleX", "ScaleY" })
+        {
+            var pulse = new DoubleAnimationUsingKeyFrames();
+            pulse.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(160), Value = peak, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            pulse.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(520), Value = 1, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut } });
+            Storyboard.SetTarget(pulse, StatusDotScale);
+            Storyboard.SetTargetProperty(pulse, axis);
+            board.Children.Add(pulse);
+        }
+        board.Begin();
     }
 
     bool _paneReady;
+    bool _narrow;
+    bool _autoPane;
+
+    /// <summary>窓の幅がこれより狭いと、左の列を本文の上に重ねる形にする（DIP。開いた列 236 と、読める頁の幅）。</summary>
+    const double NarrowWidth = 720;
+
+    bool Narrow => Root.ActualWidth > 0 && Root.ActualWidth < NarrowWidth;
+
+    /// <summary>
+    /// 頁の余白は、頁が狭いときだけ詰める（36・40 のままだと、狭い窓では中身の幅の 2 割が余白になる）。
+    /// </summary>
+    void FitPagePadding()
+    {
+        var wide = new Thickness(36, 22, 40, 40);
+        var narrow = new Thickness(16, 16, 16, 32);
+        foreach (var page in PageElements.OfType<UserControl>())
+        {
+            if (page.Content is not ScrollViewer { Content: Grid grid }) continue;
+            if (grid.Children.OfType<StackPanel>().FirstOrDefault() is not { } stack) continue;
+            page.SizeChanged += (_, e) => stack.Padding = e.NewSize.Width < 600 ? narrow : wide;
+        }
+    }
+
+    /// <summary>確かめる用（full-shots の sizes.txt）。</summary>
+    public string PaneState => $"{Nav.PaneDisplayMode} open={Nav.IsPaneOpen} root={Root.ActualWidth:0}";
+
+    /// <summary>
+    /// 狭いときは、左の列をアイコンだけにして、本文を左端まで使う。列は自分で開け閉めでき、開くと本文の上に重なる
+    /// （本文は押されない。頁を選ぶと閉じる）。広くなったら、前に選んでいた形（並べて開く・アイコンだけ）に戻す。
+    /// 狭いときの開け閉めは、選んだ形として残さない。
+    /// </summary>
+    void FitPane()
+    {
+        if (!_paneReady) return;
+        var narrow = Narrow;
+        if (narrow == _narrow) return;
+        _narrow = narrow;
+        _autoPane = true;
+        try
+        {
+            Nav.PaneDisplayMode = narrow ? NavigationViewPaneDisplayMode.LeftCompact : NavigationViewPaneDisplayMode.Left;
+            Nav.IsPaneOpen = !narrow && Prefs.PaneOpen;
+            ShowDrawer(false);
+        }
+        finally
+        {
+            _autoPane = false;
+        }
+    }
 
     void OnPaneOpening(NavigationView sender, object args)
     {
-        ShowPane(true);
-        if (_paneReady) Prefs.PaneOpen = true;
+        ShowDrawer(_narrow);
+        if (_paneReady && !_autoPane && !_narrow) Prefs.PaneOpen = true;
     }
 
     void OnPaneClosing(NavigationView sender, NavigationViewPaneClosingEventArgs args)
     {
-        ShowPane(false);
-        if (_paneReady) Prefs.PaneOpen = false;
+        if (_paneReady && !_autoPane && !_narrow) Prefs.PaneOpen = false;
     }
 
-    /// <summary>アイコンだけのときは、下の状態も点だけにする（点は列の真ん中に）。</summary>
-    void ShowPane(bool open)
+    void OnPaneClosed(NavigationView sender, object args) => ShowDrawer(false);
+
+    Border? _drawer;
+
+    /// <summary>
+    /// 狭い窓で本文の上に開いた左の列の地。列の地ではなく、列の一番奥に置いた板で塗る（閉じ終わるまで残す）。
+    /// "rail" では、アイコンの列は窓の地のまま残し、本文に重なる所だけを、本文の面と同じ角（左上）と縁の板にする。
+    /// 板の色と透け方は NavDrawerBrush（Look が外観と、開発者向けの頁の選択に合わせる）。
+    /// </summary>
+    void ShowDrawer(bool show)
     {
-        StatusText.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        StatusLine.Padding = open ? new Thickness(20, 10, 10, 14) : new Thickness(20, 10, 0, 14);
+        if (!show)
+        {
+            if (_drawer is not null) _drawer.Visibility = Visibility.Collapsed;
+            PlaceLabels(false);
+            return;
+        }
+        if (_drawer?.Parent is null)
+        {
+            if (Find(Nav, "PaneRoot") is not Grid paneRoot) return;
+            _drawer = new Border { IsHitTestVisible = false };
+            paneRoot.Children.Insert(0, _drawer);
+        }
+        _drawer.Visibility = Visibility.Visible;
+        ShapeDrawer();
+    }
+
+    void ShapeDrawer()
+    {
+        if (_drawer is null) return;
+        var rail = Prefs.PaneShape == "rail";
+        PlaceLabels(rail && _drawer.Visibility == Visibility.Visible);
+        _drawer.Background = Look.Brush("NavDrawerBrush");
+        _drawer.BorderBrush = Look.Brush("NavigationViewContentGridBorderBrush");
+        _drawer.Margin = new Thickness(rail ? Nav.CompactPaneLength : 0, 0, 0, 0);
+        _drawer.CornerRadius = rail ? new CornerRadius(8, 8, 8, 0) : new CornerRadius(0, 8, 8, 0);
+        _drawer.BorderThickness = rail ? new Thickness(1, 1, 0, 0) : new Thickness(0);
+    }
+
+    /// <summary>
+    /// 板の形（"rail"）のとき、項目の字が板の左の縁にくっつかないように、字を板の中へ寄せる:
+    /// "inset" は縁から少し離し（標準）、"center" は板の真ん中にそろえる。閉じたら元に戻す。
+    /// 字の置き場は WinUI の型の中の ContentPresenter（余白は NavigationViewItemContentPresenterMargin の 4,-1,8,-1）。
+    /// </summary>
+    void PlaceLabels(bool inDrawer)
+    {
+        var center = inDrawer && Prefs.PaneLabels == "center";
+        var inset = inDrawer && !center;
+        foreach (var item in Nav.MenuItems.Concat(Nav.FooterMenuItems).OfType<NavigationViewItem>())
+        {
+            if (Find(item, "ContentPresenter") is not ContentPresenter label) continue;
+            label.Margin = new Thickness(inset ? LabelInset : 4, -1, 8, -1);
+            label.HorizontalAlignment = center ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+        }
+    }
+
+    /// <summary>板の縁から字までの間（DIP）。</summary>
+    const double LabelInset = 16;
+
+    void HoverLater(string text)
+    {
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(3);
+        var step = 0;
+        TextBlock? found = null;
+        timer.Tick += (_, _) =>
+        {
+            if (step++ == 0)
+            {
+                found = FindText(Root, text);
+                found?.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0.5, AnimationDesired = false });
+                timer.Interval = TimeSpan.FromMilliseconds(600);
+                return;
+            }
+            timer.Stop();
+            if (found is not null) RowLink.Preview(found);
+        };
+        timer.Start();
+    }
+
+    static TextBlock? FindText(DependencyObject root, string text)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is TextBlock { Text: var t } tb && t == text && tb.ActualWidth > 0) return tb;
+            if (FindText(child, text) is { } found) return found;
+        }
+        return null;
+    }
+
+    /// <summary>部品の中から、名前で探す（WinUI の型の中の部品）。</summary>
+    static FrameworkElement? Find(DependencyObject root, string name)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is FrameworkElement { Name: var n } fe && n == name) return fe;
+            if (Find(child, name) is { } found) return found;
+        }
+        return null;
     }
 
     void OnNavigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
@@ -169,7 +380,17 @@ public sealed partial class MainWindow : Window
     {
         foreach (var page in Pages.Children.OfType<FrameworkElement>())
             page.Visibility = (string)page.Tag == tag ? Visibility.Visible : Visibility.Collapsed;
+        // 落ちたら Windows に開き直してもらう（同じページで）。WinUI 自身がポインターの処理の中で落ちることがあり
+        // （2026-12-10 までの 30 日で 51 回、Microsoft.UI.Xaml.dll）、パネルの側では止められないため。
+        // 起動から 60 秒たつまでは Windows は開き直さない（すぐ落ち続けるのを防ぐ）。試験の起動では登録しない。
+        if (!_args.Any(a => a is "--layout-check" or "--full-shots" or "--engine-check"))
+            RegisterApplicationRestart($"--page {tag}", RestartNoPatch | RestartNoReboot);
     }
+
+    const int RestartNoPatch = 4, RestartNoReboot = 8;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int RegisterApplicationRestart(string commandLine, int flags);
 
     public IEnumerable<FrameworkElement> PageElements => Pages.Children.OfType<FrameworkElement>();
 

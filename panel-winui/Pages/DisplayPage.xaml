@@ -57,11 +57,25 @@
                 <c:SettingRow Header="小さな動きも追う" Description="文字がわずかに揺れたり動いたりしても、訳文を合わせ続けます。">
                     <ToggleSwitch x:Name="FineMotion" />
                 </c:SettingRow>
+                <c:SettingRow Header="訳を出すタイミングを自動調整（試験的）" Description="文字送り中のセリフは少し待ち、読み終わった項目から訳を表示します。動いている間の読み取りと併用できます。">
+                    <ToggleSwitch x:Name="AutoDisplayTiming" />
+                </c:SettingRow>
+                <c:SettingRow Header="過去のフレームを使って背景を復元（試験的）" Description="固定された原文の後ろで景色が動くとき、少し前に見えていた背景で文字の消し跡を埋めます。">
+                    <ToggleSwitch x:Name="TemporalGround" />
+                </c:SettingRow>
                 <c:SettingRow Header="訳文をフェードアウトする" Description="訳文を消すとき、短くフェードします。">
                     <ToggleSwitch x:Name="FadeOut" />
                 </c:SettingRow>
+                <c:SettingRow Header="原文の強調色を訳文に反映する（試験的）"
+                              Description="原文と訳文の対応を確認できた語に、原文の色を反映します。">
+                    <ToggleSwitch x:Name="InlineColor" />
+                </c:SettingRow>
                 <c:SettingRow Header="翻訳待ちの下線を表示する" Description="翻訳を待っている文の下に、細い線を表示します。">
                     <ToggleSwitch x:Name="Pending" />
+                </c:SettingRow>
+                <c:SettingRow Header="別の窓が前面でも右ダブルクリックで訳し直す"
+                              Description="ポインターの下にある翻訳対象に反応します。右クリックはアプリにもそのまま届きます。">
+                    <ToggleSwitch x:Name="RightClickWithoutFocus" />
                 </c:SettingRow>
             </c:SettingGroup>
 
@@ -69,30 +83,14 @@
             <TextBlock x:Name="SampleNote" Style="{StaticResource Caption}" Margin="0,-2,0,10"
                        Text="原文を隠す背景の形です。見本にポイントすると、字を消して作り直した所と、背景を重ねた広さ（薄く）を表示します。" />
             <!-- 見本: 高さは一定。訳した後・訳す前・ポイントしたときの絵（重ねた広さ・作り直した所）・訳文を描く前の背景を重ね、
-                 不透明度だけをゆっくり変える -->
+                 不透明度だけをゆっくり変える（Storyboard: Services/Fade.cs） -->
             <Grid Height="210">
               <Grid x:Name="Sample" HorizontalAlignment="Center" VerticalAlignment="Center" CornerRadius="4">
                 <Image x:Name="SampleAfter" Stretch="Uniform" />
-                <Image x:Name="SampleBefore" Stretch="Uniform" Opacity="0">
-                    <Image.OpacityTransition>
-                        <ScalarTransition Duration="0:0:0.3" />
-                    </Image.OpacityTransition>
-                </Image>
-                <Image x:Name="SampleHover" Stretch="Uniform" Opacity="0">
-                    <Image.OpacityTransition>
-                        <ScalarTransition Duration="0:0:0.45" />
-                    </Image.OpacityTransition>
-                </Image>
-                <Image x:Name="SamplePixels" Stretch="Uniform" Opacity="0">
-                    <Image.OpacityTransition>
-                        <ScalarTransition Duration="0:0:0.45" />
-                    </Image.OpacityTransition>
-                </Image>
-                <Image x:Name="SampleErased" Stretch="Uniform" Opacity="0">
-                    <Image.OpacityTransition>
-                        <ScalarTransition Duration="0:0:0.35" />
-                    </Image.OpacityTransition>
-                </Image>
+                <Image x:Name="SampleBefore" Stretch="Uniform" Opacity="0" />
+                <Image x:Name="SampleHover" Stretch="Uniform" Opacity="0" />
+                <Image x:Name="SamplePixels" Stretch="Uniform" Opacity="0" />
+                <Image x:Name="SampleErased" Stretch="Uniform" Opacity="0" />
                 <ToggleButton x:Name="Compare" Content="訳す前" HorizontalAlignment="Right" VerticalAlignment="Top"
                               Margin="0,10,10,0" Padding="12,4,12,5" FontSize="12.5"
                               ToolTipService.ToolTip="訳す前の画面と比べます" />
@@ -158,7 +156,7 @@
                         <TextBlock x:Name="MinScaleText" Width="56" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
                     </StackPanel>
                 </c:SettingRow>
-                <c:SettingRow Header="右の余白まで広げる" Description="右隣の文字や線の手前まで広げます。">
+                <c:SettingRow Header="余白まで広げる" Description="右隣の文字や欄の縁の手前まで広げます。欄の真ん中にある文は左右へ広げ、収まらなければ欄の中でずらします。">
                     <ToggleSwitch x:Name="Extend" />
                 </c:SettingRow>
                 <c:SettingRow Header="下の余白で折り返す" Description="下の文字の手前まで、行を増やします。">
@@ -171,6 +169,41 @@
                         <x:String>原文のまま</x:String>
                         <x:String>その場に表示（はみ出しても表示）</x:String>
                     </ComboBox>
+                </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="収め方の優先度" Style="{StaticResource GroupTitle}" />
+            <TextBlock Text="訳文が収まらないとき、どの手から使うかの好みです。右へ動かすほど先に使い、左へ動かすほど後に回します。真ん中が標準です。" TextWrapping="Wrap" Margin="0,0,0,8" Foreground="{ThemeResource Text2Brush}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="縮める" Description="訳文を小さくして収めます。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="PriorityShrink" Width="240" Minimum="-20" Maximum="20" StepFrequency="1" VerticalAlignment="Center" />
+                        <TextBlock x:Name="PriorityShrinkText" Width="72" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow Header="改行する" Description="行を増やして収めます（下の余白へ伸ばすことも含みます）。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="PriorityWrap" Width="240" Minimum="-20" Maximum="20" StepFrequency="1" VerticalAlignment="Center" />
+                        <TextBlock x:Name="PriorityWrapText" Width="72" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow Header="横に広げる" Description="空いている余白まで、元の枠より広く使います。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="PriorityWiden" Width="240" Minimum="-20" Maximum="20" StepFrequency="1" VerticalAlignment="Center" />
+                        <TextBlock x:Name="PriorityWidenText" Width="72" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow Header="枠の中でずらす" Description="元の位置（左端や中心）から、欄の中へ寄せます。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="PriorityShift" Width="240" Minimum="-20" Maximum="20" StepFrequency="1" VerticalAlignment="Center" />
+                        <TextBlock x:Name="PriorityShiftText" Width="72" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow Header="枠の外へはみ出す" Description="「その場に表示」で、欄の中にどうしても収まらないときだけ使います。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="PriorityOverflow" Width="240" Minimum="-20" Maximum="20" StepFrequency="1" VerticalAlignment="Center" />
+                        <TextBlock x:Name="PriorityOverflowText" Width="72" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                    </StackPanel>
                 </c:SettingRow>
             </c:SettingGroup>
         </StackPanel>

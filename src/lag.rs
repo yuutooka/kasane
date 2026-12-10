@@ -11,6 +11,9 @@
 //! 全力（設定 `all_out`）: この PC の
 //! 力を使い切ってよいときの設定。見張り・読み直しの間隔を詰め、取り込みは毎フレーム、タイマーの刻みを 1 ms にし、
 //! プロセスの優先度を上げる。
+//!
+//! 低遅延（設定 `low_latency`）: 全力のうえの段。文字が出てから訳が出るまでの遅れを縮めるためなら、CPU・GPU・NPU を
+//! もっと使う。質を落とす近道（出きる前の文を読む・落ち着く前に描く）はしない。入りなら全力も入る。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -33,6 +36,20 @@ pub fn now_100ns() -> i64 {
 }
 
 static ALL_OUT: AtomicBool = AtomicBool::new(false);
+static LOW_LATENCY: AtomicBool = AtomicBool::new(false);
+
+/// 設定の速さを当てる（全力と低遅延。低遅延なら全力も入る）。
+pub fn apply(o: &crate::panel::Options) {
+    apply_all_out(o.all_out || o.low_latency);
+    if LOW_LATENCY.swap(o.low_latency, Ordering::AcqRel) != o.low_latency {
+        println!("低遅延の設定を{}", if o.low_latency { "入れました（遅れを縮めるために力を使います）" } else { "切りました" });
+    }
+}
+
+/// 低遅延の設定が入っているか。
+pub fn low_latency() -> bool {
+    LOW_LATENCY.load(Ordering::Acquire)
+}
 
 /// 全力の設定を、プロセス全体に当てる（タイマーの刻み 1 ms・優先度「高」）。切れば戻す。変わったときだけ何かする。
 pub fn apply_all_out(on: bool) {
@@ -95,6 +112,8 @@ pub struct Lag {
     /// 新しい絵を見た見張り 1 回にかかった時間（ms）と、見張りに使った時間の合計（ms。絵が無かった回も含む）
     work: Vec<f32>,
     busy_ms: f32,
+    /// 描き手が頼みを残したまま描き終わらず、優先度を上げた回数（CPU が全部の論理コアで埋まっている）
+    raised: u32,
     since: Instant,
 }
 
@@ -126,8 +145,14 @@ impl Lag {
             shows: Vec::new(),
             work: Vec::new(),
             busy_ms: 0.0,
+            raised: 0,
             since: Instant::now(),
         }
+    }
+
+    /// 描き手が待たされたので、優先度を上げた。
+    pub fn painter_raised(&mut self) {
+        self.raised += 1;
     }
 
     /// 見張りを 1 回終えた（かかった時間 `d`、新しい絵を見た回か）。読み取りのスレッドが、訳を字に付けていく仕事に
@@ -238,8 +263,14 @@ impl Lag {
         format!(
             "mode={} ticks={} tick_ms={} stalled_ms={stalled:.0} age_ms={} wgc_ms={} readback_ms={} move_age_ms={} \
              uia={} uia_ms={} ocr={} ocr_ms={} ocr_gap_ms={} moves={} hides={} shows={} show_ms={} frames={frames} \
-             work_ms={} busy={busy:.1}%",
-            if all_out() { "all_out" } else { "normal" },
+             work_ms={} busy={busy:.1}% painter_raised={}",
+            if low_latency() {
+                "low_latency"
+            } else if all_out() {
+                "all_out"
+            } else {
+                "normal"
+            },
             self.ticks.len() + 1,
             q(&mut self.ticks),
             q(&mut self.ages),
@@ -255,7 +286,8 @@ impl Lag {
             self.hides,
             self.shows.len(),
             q(&mut self.shows),
-            q(&mut self.work)
+            q(&mut self.work),
+            self.raised
         )
     }
 }

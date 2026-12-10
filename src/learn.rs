@@ -345,6 +345,7 @@ mod tests {
             clip: None,
             guard: Vec::new(),
             words: Vec::new(),
+            inline_color: None,
             hints: Vec::new(),
         }
     }

@@ -77,6 +77,7 @@ public static class Look
         {
             if (Mode == LookMode.System) Apply();
         });
+        Prefs.Changed += ApplyPane;
         Apply();
     }
 
@@ -124,6 +125,7 @@ public static class Look
                 if (Find(dict, key) is SolidColorBrush brush) brush.Color = color;
             }
         }
+        ApplyPane();
 
         _window.SystemBackdrop = Flat ? null : Style switch
         {
@@ -159,6 +161,26 @@ public static class Look
         var t = layer.A / 255.0;
         byte Mix(byte a, byte b) => (byte)Math.Round(a * (1 - t) + b * t);
         return Color.FromArgb(255, Mix(page.R, layer.R), Mix(page.G, layer.G), Mix(page.B, layer.B));
+    }
+
+    /// <summary>
+    /// 狭い窓で本文の上に重ねて開いた左の列の地。色は本文の面と同じで、浮いて見えるのは WinUI が付ける影による。
+    /// 開発者向けの頁で選ぶ（<see cref="Prefs.PaneOverlay"/>）: 単色でほんの少し透ける（標準。後ろは字として読めず、気配だけ）、
+    /// 単色でもう少し透ける、薄いすりガラス。2026-12-10 にユーザーが、濃いぼかしより単色の半透明を選び、どれも選べる形にした。
+    /// </summary>
+    static void ApplyPane()
+    {
+        if (Application.Current.Resources.MergedDictionaries.Count < 2) return;
+        var c = ContentColor();
+        var kind = Prefs.PaneOverlay;
+        foreach (var theme in new[] { "Dark", "Light" })
+        {
+            var dict = Application.Current.Resources.MergedDictionaries[1].ThemeDictionaries[theme] as ResourceDictionary;
+            if (dict is null || Find(dict, "NavDrawerBrush") is not AcrylicBrush pane) continue;
+            pane.FallbackColor = Color.FromArgb(kind == "clear" ? (byte)0xD8 : (byte)0xF0, c.R, c.G, c.B);
+            pane.TintColor = c;
+            pane.AlwaysUseFallback = kind != "frost";
+        }
     }
 
     /// <summary>辞書とその中の辞書から、項目を探す。</summary>
@@ -208,6 +230,11 @@ public static class Look
             ["FrameLineBrush"] = C(frame),
             ["RingBrush"] = C(ring),
             ["CautionBrush"] = C(caution),
+            // 行に乗せたとき、字から離れた操作へ伸びる線: ほんのり暖かい色（ダークは淡い琥珀、ライトは明るい橙）
+            ["RowLinkBrush"] = C(text1).R > 0x80 ? Color.FromArgb(0x8C, 0xE8, 0xB0, 0x70) : Color.FromArgb(0x99, 0xE0, 0x8A, 0x2E),
+            // 普段も線を出しておく形の、ごく薄い灰色
+            ["RowRestBrush"] = Color.FromArgb(0x24, C(text1).R, C(text1).G, C(text1).B),
+            ["RowGlowBrush"] = C(text1).R > 0x80 ? Color.FromArgb(0x16, 0xE8, 0xB0, 0x70) : Color.FromArgb(0x1C, 0xF0, 0x9A, 0x3C),
             ["SampleSurfaceBrush"] = C(sampleSurface),
             ["AccentFillColorDefaultBrush"] = accentColor,
             ["AccentFillColorSecondaryBrush"] = Alpha(accentColor, 0xE6),
@@ -221,7 +248,6 @@ public static class Look
             ["TextFillColorSecondaryBrush"] = C(text2),
             ["TextFillColorTertiaryBrush"] = C(text3),
             ["NavigationViewExpandedPaneBackground"] = C(navPane),
-            ["NavigationViewDefaultPaneBackground"] = C(navPane),
             ["NavigationViewItemBackgroundSelected"] = C(navSelected),
             ["NavigationViewItemBackgroundSelectedPointerOver"] = C(navSelected),
             ["NavigationViewItemBackgroundSelectedPressed"] = C(navHover),
@@ -489,6 +515,165 @@ public static class Prefs
         set
         {
             Change(p => p["sample_color"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// 狭い窓で本文の上に重ねて開いた左の列の地: "solid"（単色でほんの少し透ける。標準）、"clear"（単色でもう少し透ける）、
+    /// "frost"（薄いすりガラス）。
+    /// </summary>
+    public static string PaneOverlay
+    {
+        get => Live.Str(Read(), "pane_overlay", "solid") switch { "clear" => "clear", "frost" => "frost", _ => "solid" };
+        set
+        {
+            Change(p => p["pane_overlay"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// 狭い窓で本文の上に重ねて開いた左の列の形: "rail"（アイコンの列は窓の地のまま、本文に重なる所だけを、
+    /// 本文の面と同じ角と縁の板にする。標準）か "full"（列全体を塗る）。
+    /// </summary>
+    public static string PaneShape
+    {
+        get => Live.Str(Read(), "pane_shape", "rail") == "full" ? "full" : "rail";
+        set
+        {
+            Change(p => p["pane_shape"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>板の形（"rail"）で開いた左の列の字: "inset"（板の縁から少し離す。標準）か "center"（板の真ん中）。</summary>
+    public static string PaneLabels
+    {
+        get => Live.Str(Read(), "pane_labels", "inset") == "center" ? "center" : "inset";
+        set
+        {
+            Change(p => p["pane_labels"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// 設定の行にマウスを乗せたとき: "line"（字から離れた操作へ線を引く。標準）、"rest"（線に加えて、普段も全部の行に
+    /// 灰色の線をうっすら）、"glow"（行全体をうっすら照らす）、"both"（線と照らす）、"off"。
+    /// </summary>
+    public static string RowHover
+    {
+        get => Live.Str(Read(), "row_hover", "line") switch
+        {
+            "rest" => "rest",
+            "glow" => "glow",
+            "both" => "both",
+            "off" => "off",
+            _ => "line",
+        };
+        set
+        {
+            Change(p => p["row_hover"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// 行に乗せたときの線の伸び方: "both"（両端から同時に。標準）、"near"（マウスに近い端から遠い端へ）、
+    /// "text"（項目の字の側から操作へ）、"fade"（引かずに、線全体がうっすら浮かぶ）。
+    /// </summary>
+    public static string RowLineFrom
+    {
+        get => Live.Str(Read(), "row_line_from", "both") switch
+        {
+            "near" => "near",
+            "text" => "text",
+            "fade" => "fade",
+            _ => "both",
+        };
+        set
+        {
+            Change(p => p["row_line_from"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>行にマウスを乗せてから、線（や照らす光）が出始めるまでの待ち（ミリ秒。標準は 0）。</summary>
+    public static int RowLineDelay
+    {
+        get => int.TryParse(Live.Str(Read(), "row_line_delay", "0"), out var ms) ? Math.Clamp(ms, 0, 3000) : 0;
+        set
+        {
+            Change(p => p["row_line_delay"] = value.ToString());
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>開発者向けの頁で、どちらを見ているか: "kasane"（kasane の動き）か "panel"（このパネルの見た目・配置）。</summary>
+    public static string DevPart
+    {
+        get => Live.Str(Read(), "dev_part", "kasane") == "panel" ? "panel" : "kasane";
+        set => Change(p => p["dev_part"] = value);
+    }
+
+    /// <summary>
+    /// 帯（スライダー）へ引く線の終わり: "bracket"（帯の手前で「[」の形に止める。標準）、"tick"（「|」で止める）、
+    /// "gap"（帯の手前で少し空ける）、
+    /// "touch"（帯の端まで）。帯の線とつなぐ線が同じ高さなので、続いて見えて、どこからが帯か分からなくならないように。
+    /// </summary>
+    public static string RowLineBar
+    {
+        get => Live.Str(Read(), "row_line_bar", "bracket") switch
+        {
+            "tick" => "tick",
+            "gap" => "gap",
+            "touch" => "touch",
+            _ => "bracket",
+        };
+        set
+        {
+            Change(p => p["row_line_bar"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// 帯（スライダー）と、手前の「[」の腕の先との間（DIP。0〜12、標準は 2: 腕（3）より短いと、「[」が帯の端をつかんで
+    /// 見え、どれへの線か分かる。6 以上だと離れた印に見える。0 だと腕が帯の丸い端に付きそうで窮屈）。空けるだけの
+    /// 形では、線の先と帯の間がこれ + 4。
+    /// </summary>
+    public static int RowLineBarGap
+    {
+        get => int.TryParse(Live.Str(Read(), "row_line_bar_gap", "2"), out var gap) ? Math.Clamp(gap, 0, 12) : 2;
+        set
+        {
+            Change(p => p["row_line_bar_gap"] = value.ToString());
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>行に乗せたときの線の両端に、小さな四角い印を付けるか（標準は付ける）。</summary>
+    public static bool RowLineMarks
+    {
+        get => Live.Bool(Read(), "row_line_marks", true);
+        set
+        {
+            Change(p => p["row_line_marks"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// 操作が一つだけの行にも線を引くか（標準は引かない: 行が一つの面に分かれていて、操作が一つなら、どれの操作か
+    /// 迷わない）。
+    /// </summary>
+    public static bool RowLineAll
+    {
+        get => Live.Bool(Read(), "row_line_all", false);
+        set
+        {
+            Change(p => p["row_line_all"] = value);
             Changed?.Invoke();
         }
     }

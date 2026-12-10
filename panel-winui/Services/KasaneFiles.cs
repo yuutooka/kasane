@@ -24,7 +24,8 @@ public static class KasaneFiles
     };
 
     /// <summary>
-    /// データの置き場所。環境変数 KASANE_HOME があればそこ、無ければ %USERPROFILE%\.kasane
+    /// データの置き場所。環境変数 KASANE_HOME があればそこ、ポータブル版（本体の隣に portable.txt）なら本体の隣の data、
+    /// どちらでもなければ %USERPROFILE%\.kasane
     /// （%LOCALAPPDATA% は使わない: MSIX のアプリから起動すると振り替えられる。本体の panel::dir と同じ）。
     /// </summary>
     public static string Dir
@@ -33,9 +34,24 @@ public static class KasaneFiles
         {
             var home = Environment.GetEnvironmentVariable("KASANE_HOME");
             if (!string.IsNullOrEmpty(home)) return home;
+            if (AppRoot is { } root && File.Exists(Path.Combine(root, "portable.txt"))) return Path.Combine(root, "data");
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".kasane");
         }
     }
+
+    /// <summary>
+    /// 配った形のフォルダー（kasane.exe があり、このパネルはその panel\ の中）。開発の組み立て（panel-winui\bin\…）では null。
+    /// </summary>
+    public static string? AppRoot { get; } = FindAppRoot();
+
+    static string? FindAppRoot()
+    {
+        var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory));
+        return parent is not null && File.Exists(Path.Combine(parent, "kasane.exe")) ? parent : null;
+    }
+
+    /// <summary>配った形の本体（panel\ の 1 つ上の kasane.exe）。無ければ null。</summary>
+    public static string? BundledExe => AppRoot is { } root ? Path.Combine(root, "kasane.exe") : null;
 
     public static string PathOf(string name) => Path.Combine(Dir, name);
 

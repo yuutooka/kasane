@@ -9,6 +9,13 @@ public sealed partial class HomePage : UserControl
     /// <summary>起動を頼んでから、本体が動き出すまでの知らせ（失敗したときの理由）。</summary>
     string? _launchNote;
 
+    /// <summary>
+    /// 起動を頼んだ kasane の pid。動き出す（status.json が実行中になる）か、そのプロセスが終わるまでは、もう一度は起動しない
+    /// （2026-11-20、動き出すまでの 1 秒ほどの間に「起動」が 2 回届き、kasane が 2 つ起動した）。
+    /// </summary>
+    int? _starting;
+    readonly DispatcherTimer _startWatch = new() { Interval = TimeSpan.FromSeconds(1) };
+
     public HomePage()
     {
         InitializeComponent();
@@ -36,6 +43,7 @@ public sealed partial class HomePage : UserControl
             if (i >= 0 && Look.Modes[i].Mode != Look.Mode) Look.Set(Look.Modes[i].Mode);
         };
         Live.Changed += Show;
+        _startWatch.Tick += (_, _) => WatchStart();
     }
 
     string? _windowsKey;
@@ -46,7 +54,12 @@ public sealed partial class HomePage : UserControl
         var running = status is not null;
         var engine = Live.Str(status, "engine", Live.Str(Live.Settings, "engine", "deepl"));
         var loading = Live.Str(status, "loading", "");
-        if (running) _launchNote = null;
+        if (running)
+        {
+            _launchNote = null;
+            _starting = null;
+            _startWatch.Stop();
+        }
 
         StateTitle.Text = running ? "実行中" : "停止中";
         StateDetail.Text = _launchNote ?? (running
@@ -54,7 +67,7 @@ public sealed partial class HomePage : UserControl
                 ? $"{Engines.Label(loading)} を読み込んでいます。その間は {Engines.Label(engine)} で翻訳します。"
                 : $"翻訳エンジン：{Engines.Label(engine)}")
             : "kasane は動いていません。");
-        StartStop.Content = running ? "停止" : "起動";
+        StartStop.Content = running ? "停止" : _starting is not null ? "起動中…" : "起動";
         // 止まっているときの主な操作は起動なので、差し色のボタンにする
         StartStop.Style = (Style)Application.Current.Resources[running ? "DefaultButtonStyle" : "AccentButtonStyle"];
 
@@ -89,8 +102,62 @@ public sealed partial class HomePage : UserControl
             Live.Send("quit");
             return;
         }
-        _launchNote = Launcher.Start() ?? "起動しています…";
+        Start();
+    }
+
+    /// <summary>
+    /// 本体が動いていなければ起動する（`--start`: 配った形のスタートメニューとインストールの終わりから開いたとき）。
+    /// 状態は裏で読む前なので、status.json をここで 1 回読んで確かめる。
+    /// </summary>
+    public void StartIfStopped()
+    {
+        var raw = KasaneFiles.ReadObject("status.json");
+        var running = raw is not null
+            && raw["running"]?.GetValueKind() == System.Text.Json.JsonValueKind.True
+            && KasaneFiles.Now() - (Live.Long(raw["updated"]) ?? 0) <= KasaneFiles.StaleSeconds;
+        if (!running) Start();
+    }
+
+    void Start()
+    {
+        // 起動を頼んだ kasane がまだ動き出していない間は、続けて押されても起動しない
+        if (_starting is not null) return;
+        var error = Launcher.Start(out var pid);
+        if (error is null)
+        {
+            _starting = pid;
+            _startWatch.Start();
+        }
+        _launchNote = error ?? "起動しています…";
         Show();
+    }
+
+    /// <summary>起動を頼んだ kasane が、動き出す前に終わっていないか（終わっていれば、また起動できるようにする）。</summary>
+    void WatchStart()
+    {
+        if (_starting is not int pid)
+        {
+            _startWatch.Stop();
+            return;
+        }
+        if (Alive(pid)) return;
+        _starting = null;
+        _startWatch.Stop();
+        _launchNote = "kasane が起動の途中で終わりました。理由は開発者向けの頁の kasane.log にあります。";
+        Show();
+    }
+
+    static bool Alive(int pid)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return !process.HasExited;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
     }
 
     void OnRefresh(object sender, RoutedEventArgs e) => Live.Send("refresh");

@@ -227,6 +227,12 @@ impl Paint {
     fn block_at(&self, i: &Input, target: Option<Rect>, force: bool) -> Result<Rendered, Missed> {
         let (spill, right) =
             if target.is_some() { (0, 0) } else { room(i.block, i.frame, i.scale, i.obstacles, i.options) };
+        let left = if target.is_some() { 0 } else { room_left(i.block, i.frame, i.scale, i.obstacles, i.options) };
+        if std::env::var_os("KASANE_DEBUG").is_some() && target.is_none() {
+            let b = i.block.bounds();
+            let near: Vec<_> = i.obstacles.iter().filter(|o| o.y < b.y + b.h && b.y < o.y + o.h).map(|o| (o.x, o.y, o.w, o.h)).collect();
+            eprintln!("    （余地: 左 {left} 右 {right} 下 {spill}、箱 {:?}、clip {:?}、同じ高さの物 {near:?}）", (b.x, b.y, b.w, b.h), i.block.clip.map(|c| (c.x, c.y, c.w, c.h)));
+        }
         let b = i.block;
         let (frame, scale) = (i.frame, i.scale);
         // 文書の段落と OCR の行は、行の矩形がそのまま文字の箱
@@ -293,7 +299,9 @@ impl Paint {
         } else {
             let r = Rect { x: own.x - pad, y: own.y - up, w: own.w + 2 * pad, h: own.h + up + down };
             let wide_down = if spill > 0 { pad + spill } else { down };
-            (clip(r, area), clip(Rect { w: r.w + right, h: own.h + up + wide_down, ..r }, area))
+            // 左は、枠を見つけて中央揃えか確かめ、訳を枠の中へずらして収めるための分（room_left）
+            let wide = Rect { x: r.x - left, w: r.w + right + left, h: own.h + up + wide_down, ..r };
+            (clip(r, area), clip(wide, area))
         };
         if let Some(target) = target {
             // 原文を消す分析範囲と、訳を置く候補を同じ一枚の取り込みに含める。
@@ -370,6 +378,8 @@ impl Paint {
         layout.3 += spill_px;
         let right_px = if right > 0 { (right as usize).min(w.saturating_sub(layout.2)) } else { 0 };
         layout.2 += right_px;
+        let left_px = if left > 0 && !face { (left as usize).min(layout.0) } else { 0 };
+        layout.0 -= left_px;
         if let Some(target) = target {
             layout = rel(expand(target, -4));
         }
@@ -438,7 +448,9 @@ impl Paint {
             analysis: rel(standard),
             layout,
             source_height,
-            match_original_size: i.options.match_original_size,
+            // 英字と見かけの高さを近づけるのは英字の文だけ（ハングル・漢字は、もとから和文と同じ高さで見立てる）
+            match_original_size: i.options.match_original_size && !crate::lang::mostly_wide(&b.text),
+            ink_em: crate::lang::ink_em(&b.text),
             lines: if is_doc { b.lines.len().max(1) } else { 1 },
             font: b.font.as_ref(),
             fg: b.fg,
@@ -457,6 +469,9 @@ impl Paint {
             shrink: Some(i.options.fit).filter(|f| f.shrink).map(|f| f.min_scale),
             spill: spill_px,
             spill_right: right_px,
+            spill_left: left_px,
+            weights: i.options.fit.weights(),
+            align_known: b.lines.len() >= 2 || matches!(b.role, "button" | "tab") || left_siblings(b, i.obstacles),
             scale,
             web: i.web,
             keep_out: &keep_out,
@@ -467,7 +482,13 @@ impl Paint {
             family: i.family,
         };
         // 描画の不具合で読み取りのスレッドごと止まらないように、この 1 ブロックだけ諦める
-        let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.painter.paint(&src, i.ja)))
+        let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let accent = b
+                .inline_color
+                .filter(|_| crate::inline_color::enabled_for(i.options.inline_color))
+                .and_then(|c| c.translation(&b.text, b.role, i.ja));
+            self.painter.paint_with_color(&src, i.ja, accent)
+        }))
             .unwrap_or_else(|_| {
                 Err(windows::core::Error::new(windows::core::HRESULT(0x8000FFFFu32 as i32), "描画の途中で落ちた"))
             });
@@ -570,11 +591,9 @@ impl Paint {
         let color = |c: [f32; 3]| D2D1_COLOR_F { r: c[2] / 255.0, g: c[1] / 255.0, b: c[0] / 255.0, a: 1.0 };
         let room = [size[0], size[1] + 0.6 * em];
         let original_em = text_style.em;
-        let minimum = if i.options.fit.shrink {
-            (i.options.fit.min_scale / i.options.scale.max(0.1)).clamp(0.4, 1.0)
-        } else {
-            1.0
-        };
+        let minimum = crate::look::render::fit_floor(
+            em, original_em, i.options.fit.shrink.then_some(i.options.fit.min_scale),
+        );
         let (cx, cy) = ((a.inner.0 + a.inner.2) as f32 / 2.0, (a.inner.1 + a.inner.3) as f32 / 2.0);
         let bg = [0, 1, 2].map(|k| a.plane[k][0] + a.plane[k][1] * cx + a.plane[k][2] * cy);
         let mut drawn = None;
@@ -813,6 +832,28 @@ pub fn room(b: &UiaBlock, frame: Rect, scale: f32, obstacles: &[Rect], options: 
     (down.max(0), right)
 }
 
+/// 和文を左へ広げてよい量（px）: 見えている範囲の中で、読めている左隣の文字の手前まで。左揃えの文は、ふつうは左へ
+/// 広げない（描く係が、枠の真ん中にある 1 行を中央揃えとみなしたとき・枠の中へずらすときに使う）。取り込みを広げ
+/// すぎないよう、文字の幅か 6 em の大きい方まで。ボタン・タブは枠の外へ出さない。
+pub fn room_left(b: &UiaBlock, frame: Rect, scale: f32, obstacles: &[Rect], options: &Options) -> i32 {
+    if !options.fit.extend || matches!(b.role, "button" | "tab") {
+        return 0;
+    }
+    let area = b.clip.map_or(frame, |c| clip(c, frame));
+    let bounds = b.bounds();
+    let em = em_px(b, scale);
+    let gap = (0.5 * em) as i32;
+    let (bx1, by1) = (bounds.x + bounds.w, bounds.y + bounds.h);
+    let mut left = bounds.x - area.x;
+    for o in obstacles.iter().filter(|o| {
+        let mine = o.x < bx1 && bounds.x < o.x + o.w && o.y < by1 && bounds.y < o.y + o.h;
+        !mine && o.x + o.w <= bounds.x && o.y < by1 && bounds.y < o.y + o.h
+    }) {
+        left = left.min(bounds.x - (o.x + o.w) - gap);
+    }
+    left.clamp(0, bounds.w.max((6.0 * em) as i32))
+}
+
 /// OCR で読んだブロックが本文（行いっぱいに詰めて組む文章）か: 3 行以上、または 2 行で 48 字以上。
 /// 2 行で短い物は、幅で折れた見出し・項目の名前。
 fn running_text(b: &UiaBlock) -> bool {
@@ -944,17 +985,58 @@ pub fn align_of(b: &UiaBlock, obstacles: &[Rect]) -> Align {
     let h = me.h.max(1) as f32;
     let beside = |o: &&Rect| {
         let gap = if o.y > me.y { o.y - (me.y + me.h) } else { me.y - (o.y + o.h) };
-        **o != me && (gap as f32) <= 1.6 * h && (o.h - me.h).abs() as f32 <= 0.5 * h
+        gap >= 0 && (gap as f32) <= 1.6 * h && (o.h - me.h).abs() as f32 <= 0.5 * h
     };
     let centred = obstacles.iter().filter(beside).any(|o| {
-        let (l, c, _) = edges(&[me, *o]);
-        c <= 1.2 * h && l > 1.2 * h
+        let (l, c, r) = edges(&[me, *o]);
+        c <= 1.2 * h && l > 1.2 * h && r > 1.2 * h
     });
     if centred {
+        return Align::Center;
+    }
+    // Spaced menu buttons have a shared axis even when their OCR boxes are far apart.
+    // Require distinct rows and different widths to distinguish a left-aligned list.
+    let mut rows = (me.y, me.y);
+    let mut widths = (me.w, me.w);
+    let mut nearest = i32::MAX;
+    for o in obstacles {
+        let dy = (o.y - me.y).abs();
+        let centre_error = (2 * (o.x - me.x) + o.w - me.w).abs();
+        if (dy as f32) < h || dy as f32 > 9.0 * h || (o.h - me.h).abs() as f32 > 0.5 * h
+            || centre_error as f32 > 0.55 * h {
+            continue;
+        }
+        if rows == (me.y, me.y) {
+            rows = (o.y, o.y);
+        } else {
+            rows = (rows.0.min(o.y), rows.1.max(o.y));
+        }
+        widths = (widths.0.min(o.w), widths.1.max(o.w));
+        nearest = nearest.min(dy);
+    }
+    if nearest as f32 <= 4.5 * h && (rows.1 - rows.0) as f32 >= h && (widths.1 - widths.0) as f32 >= h {
         Align::Center
     } else {
         Align::Left
     }
+}
+
+/// 1 行のブロックの左端が、上か下の近い行（ほかのブロック）の左端とそろっているか（一覧の項目・ステータスの行）。
+/// そろっていれば左揃えと分かるので、描く係は枠の真ん中にあっても中央揃えとみなさない（2026-11-27 手がかりの一覧:
+/// 欄の左の縁と右のアイコンのちょうど真ん中に来た短い項目だけが中央に寄り、一覧の揃えがばらばらになった）。
+/// 幅も同じ行は数えない（中央揃えでも左端がそろう）。高さは 2.2 倍まで違ってよい（2 行の項目を、OCR が背の高い
+/// 1 行として読むことがある）
+pub fn left_siblings(b: &UiaBlock, obstacles: &[Rect]) -> bool {
+    let Some(&me) = b.lines.first().filter(|_| b.lines.len() == 1) else { return false };
+    obstacles.iter().any(|o| {
+        let (lo, hi) = (o.h.min(me.h).max(1) as f32, o.h.max(me.h) as f32);
+        let dy = (o.y - me.y).abs() as f32;
+        hi <= 2.2 * lo
+            && dy >= 0.5 * lo
+            && dy <= 6.0 * hi
+            && (o.x - me.x).abs() as f32 <= 0.3 * lo
+            && (o.w - me.w).abs() as f32 > 0.5 * lo
+    })
 }
 
 /// UI の書体の x 高さ（em に対して）。Segoe UI 0.54・Arial 0.52・Roboto 0.53・Verdana 0.55
@@ -1027,6 +1109,10 @@ pub fn dump(dir: &std::path::Path, b: &UiaBlock, r: &Rendered) {
 }
 
 #[cfg(test)]
+#[path = "paint/inline_color_test.rs"]
+mod inline_color_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::panel::Fit;
@@ -1044,6 +1130,7 @@ mod tests {
             clip: None,
             guard: Vec::new(),
             words: Vec::new(),
+            inline_color: None,
             hints: Vec::new(),
         }
     }
@@ -1417,6 +1504,7 @@ mod tests {
                 clip: Some(img.bounds()),
                 guard: Vec::new(),
                 words: Vec::new(),
+                inline_color: None,
                 hints: row["hints"]
                     .as_array()
                     .map(|hints| {
@@ -1645,6 +1733,12 @@ mod tests {
         // UIA の 1 行は左のまま
         let uia = UiaBlock { lines: vec![at(960, 150, 880)], ..line("x", Rect::default()) };
         assert_eq!(align_of(&uia, &dialogue.lines), Align::Left);
+        let achievements = ocr(vec![at(959, 308, 610)]);
+        let neighbours = [at(958, 162, 507), at(960, 165, 713)];
+        assert_eq!(align_of(&achievements, &neighbours), Align::Center);
+        let left_list = neighbours.map(|r| Rect { x: 805, ..r });
+        assert_eq!(align_of(&achievements, &left_list), Align::Left);
+        assert_eq!(align_of(&achievements, &[neighbours[0]; 2]), Align::Left);
     }
 
     #[test]
@@ -1808,7 +1902,7 @@ mod tests {
         assert!(r.painted.pixels.chunks(4).any(|p| p[3] != 0), "何も描いていない");
         // 短い訳は元の箱の中に収まる: 伸ばしていない（手前の層にも置かない）
         assert!(!r.top, "{}", r.painted.fit);
-        assert!(r.painted.fit.ends_with("down=false"), "{}", r.painted.fit);
+        assert!(r.painted.fit.contains("down=false"), "{}", r.painted.fit);
     }
 
 }

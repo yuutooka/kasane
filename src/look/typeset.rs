@@ -286,6 +286,28 @@ fn best_breaks(
     Some((dp[k][p - 1], br))
 }
 
+/// 割り付けの手ごとの重み（その手の費用に掛ける。1 が標準、小さいほど先に使い、大きいほど後に回す）。
+/// 設定の優先度（`priority_*`、−2〜+2）から 2^(−優先度)（panel::Fit::weights）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Weights {
+    /// 縮める（12 x (1 − 倍率)）
+    pub shrink: f32,
+    /// 行を増やす（元より増えた行・下へはみ出した行）
+    pub wrap: f32,
+    /// 元の箱より横に広げる（広げた em ごと）
+    pub widen: f32,
+    /// 元の位置（揃えの基準: 左揃えは左端、中央揃えは中心）からずらす（ずらした em ごと）
+    pub shift: f32,
+    /// 枠の外へはみ出す（「その場に表示」で、枠の中にどうしても入らないときだけ）
+    pub overflow: f32,
+}
+
+impl Default for Weights {
+    fn default() -> Self {
+        Self { shrink: 1.0, wrap: 1.0, widen: 1.0, shift: 1.0, overflow: 1.0 }
+    }
+}
+
 /// Pick scale / palt / line count for `text` inside a `maxw` x `maxh` area.
 /// `n0` = original line count. Scale floor `min_scale` (0.8 by default).
 pub fn fit(
@@ -297,7 +319,23 @@ pub fn fit(
     n0: usize,
     min_scale: f32,
 ) -> Result<Fit> {
-    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, false)
+    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, false, &Weights::default())
+}
+
+/// `fit`・`fit_bounded` の重み付き（縮める・行を増やすの費用に `weights` を掛ける）。
+#[allow(clippy::too_many_arguments)]
+pub fn fit_weighted(
+    dw: &IDWriteFactory,
+    text: &str,
+    st: &Style,
+    maxw: f32,
+    maxh: f32,
+    n0: usize,
+    min_scale: f32,
+    bounded: bool,
+    weights: &Weights,
+) -> Result<Fit> {
+    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, bounded, weights)
 }
 
 /// 移設先の箱では、字面だけでなく DirectWrite の行送り全体が収まる候補を選ぶ。
@@ -310,9 +348,10 @@ pub fn fit_bounded(
     n0: usize,
     min_scale: f32,
 ) -> Result<Fit> {
-    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, true)
+    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, true, &Weights::default())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fit_impl(
     dw: &IDWriteFactory,
     text: &str,
@@ -322,6 +361,7 @@ fn fit_impl(
     n0: usize,
     min_scale: f32,
     bounded: bool,
+    weights: &Weights,
 ) -> Result<Fit> {
     let u = utf16(text);
     let n = u.len();
@@ -345,7 +385,8 @@ fn fit_impl(
     let mut best: Option<(f32, f32, bool, usize, Vec<usize>)> = None;
     let scales: Vec<f32> = [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4]
         .into_iter()
-        .filter(|s| *s >= min_scale - 1e-3)
+        .filter(|s| *s > min_scale)
+        .chain(std::iter::once(min_scale))
         .collect();
     let base: Vec<Measure> = [false, true]
         .iter()
@@ -368,16 +409,16 @@ fn fit_impl(
                 // balance only centred blocks (headings, buttons); left/right-aligned text fills lines (user feedback c13, c20)
                 let balanced = st.align == Align::Center && !st.fill;
                 if let Some((c, br)) = best_breaks(&m, &bps, n, k, maxw, balanced, st.fill, &char_count, &prio) {
-                    let mut cost = 12.0 * (1.0 - s) + c;
+                    let mut cost = weights.shrink * 12.0 * (1.0 - s) + c;
                     if palt {
                         cost += 0.4;
                     }
                     if k > n0 {
-                        cost += 1.5 * (k - n0) as f32;
+                        cost += weights.wrap * 1.5 * (k - n0) as f32;
                     }
                     if !st.fill {
                         // 見出し・項目の名前は、少し縮めれば 1 行に収まるなら 1 行にする（0.95 倍の 1 行 > 等倍の 2 行）
-                        cost += 0.5 * (k - 1) as f32;
+                        cost += weights.wrap * 0.5 * (k - 1) as f32;
                     }
                     // fewer lines than the original is fine (the caller centres the block vertically)
                     if best.as_ref().is_none_or(|b| cost < b.0) {
@@ -446,8 +487,62 @@ pub fn pitch_for(st: &Style, em_ja: f32) -> f32 {
 /// Font mapping table: original family -> Japanese family. Weight is passed through (DirectWrite picks the
 /// nearest face; Noto Sans JP is variable 100–900).
 pub fn map_family(latin: &str, web: bool) -> &'static str {
-    let l = latin.to_ascii_lowercase();
+    let l = latin.to_lowercase();
     let has = |k: &str| l.contains(k);
+    // 中国語・韓国語の書体（試験的。UIA は書体の名前をその言語で返すこともある: 宋体・맑은 고딕）: 明朝の仲間（宋体・
+    // 明體・바탕・명조・楷書）は明朝、等幅（～체・NSimSun）は等幅、ほかはゴシック
+    let cjk_mono = [
+        "gulimche",
+        "dotumche",
+        "batangche",
+        "gungsuhche",
+        "nsimsun",
+        "mingliu_hkscs",
+        "굴림체",
+        "돋움체",
+        "바탕체",
+        "新宋体",
+    ];
+    let cjk_serif = [
+        "simsun", "songti", "mingliu", "pmingliu", "kaiti", "dfkai", "fangsong", "batang", "gungsuh", "myeongjo",
+        "宋体", "宋體", "明體", "明体", "楷体", "楷體", "仿宋", "바탕", "궁서", "명조",
+    ];
+    let cjk_sans = [
+        "yahei",
+        "jhenghei",
+        "simhei",
+        "heiti",
+        "dengxian",
+        "malgun",
+        "gulim",
+        "dotum",
+        "nanumgothic",
+        "nanum gothic",
+        "nanumbarun",
+        "noto sans cjk",
+        "noto sans sc",
+        "noto sans tc",
+        "noto sans kr",
+        "source han sans",
+        "微软雅黑",
+        "微軟正黑體",
+        "黑体",
+        "黑體",
+        "等线",
+        "맑은 고딕",
+        "굴림",
+        "돋움",
+        "나눔고딕",
+    ];
+    if cjk_mono.iter().any(|k| has(k)) {
+        return "BIZ UDGothic";
+    }
+    if cjk_serif.iter().any(|k| has(k)) && !has("sans") {
+        return if web { "Noto Serif JP" } else { "Yu Mincho" };
+    }
+    if cjk_sans.iter().any(|k| has(k)) {
+        return if web { "Noto Sans JP" } else { "Yu Gothic UI" };
+    }
     if has("consolas") || has("courier") || has("mono") || has("cascadia") || has("menlo") {
         "BIZ UDGothic"
     } else if has("georgia")

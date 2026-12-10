@@ -29,6 +29,11 @@
         <SolidColorBrush x:Key="FrameLineBrush" Color="Transparent" />
         <SolidColorBrush x:Key="RingBrush" Color="#99FFFFFF" />
         <SolidColorBrush x:Key="CautionBrush" Color="#E3B27A" />
+        <!-- 行にマウスを乗せたとき、字から離れた操作へ伸びる線の色（RowLink。色は Look） -->
+        <SolidColorBrush x:Key="RowLinkBrush" Color="#99E8B070" />
+        <!-- 行全体をうっすら照らす形（開発者向けの頁で選ぶ）の色 -->
+        <SolidColorBrush x:Key="RowGlowBrush" Color="#16E8B070" />
+        <SolidColorBrush x:Key="RowRestBrush" Color="#24FFFFFF" />
         <SolidColorBrush x:Key="SampleSurfaceBrush" Color="#F4F3EF" />
         <SolidColorBrush x:Key="SampleInkBrush" Color="#1D1E22" />
 
@@ -45,7 +50,12 @@
         <SolidColorBrush x:Key="TextFillColorSecondaryBrush" Color="#ADFFFFFF" />
         <SolidColorBrush x:Key="TextFillColorTertiaryBrush" Color="#8CFFFFFF" />
         <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent" />
+        <!-- 左の列そのものの地は、重ねたときも透明のまま（列の地を変えると、WinUI の型の中の色の移り変わりが動く）。
+             狭い窓で本文の上に重ねて開いたときは、MainWindow が列の一番奥に置く板を NavDrawerBrush で塗る -->
         <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="Transparent" />
+        <!-- その板の地（標準は単色で、うっすら透ける。単色のときは FallbackColor で塗る。色と、単色かすりガラスかは Look が決める） -->
+        <AcrylicBrush x:Key="NavDrawerBrush" AlwaysUseFallback="True" FallbackColor="#F0272727"
+                      TintColor="#272727" TintOpacity="0.3" TintLuminosityOpacity="0.55" />
         <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />
         <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="Transparent" />
         <SolidColorBrush x:Key="NavigationViewItemBackgroundSelected" Color="#0FFFFFFF" />
@@ -124,6 +134,11 @@
         <SolidColorBrush x:Key="FrameLineBrush" Color="Transparent" />
         <SolidColorBrush x:Key="RingBrush" Color="#99FFFFFF" />
         <SolidColorBrush x:Key="CautionBrush" Color="#E3B27A" />
+        <!-- 行にマウスを乗せたとき、字から離れた操作へ伸びる線の色（RowLink。色は Look） -->
+        <SolidColorBrush x:Key="RowLinkBrush" Color="#99E8B070" />
+        <!-- 行全体をうっすら照らす形（開発者向けの頁で選ぶ）の色 -->
+        <SolidColorBrush x:Key="RowGlowBrush" Color="#16E8B070" />
+        <SolidColorBrush x:Key="RowRestBrush" Color="#24FFFFFF" />
         <SolidColorBrush x:Key="SampleSurfaceBrush" Color="#F4F3EF" />
         <SolidColorBrush x:Key="SampleInkBrush" Color="#1D1E22" />
 
@@ -140,7 +155,12 @@
         <SolidColorBrush x:Key="TextFillColorSecondaryBrush" Color="#ADFFFFFF" />
         <SolidColorBrush x:Key="TextFillColorTertiaryBrush" Color="#8CFFFFFF" />
         <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent" />
+        <!-- 左の列そのものの地は、重ねたときも透明のまま（列の地を変えると、WinUI の型の中の色の移り変わりが動く）。
+             狭い窓で本文の上に重ねて開いたときは、MainWindow が列の一番奥に置く板を NavDrawerBrush で塗る -->
         <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="Transparent" />
+        <!-- その板の地（標準は単色で、うっすら透ける。単色のときは FallbackColor で塗る。色と、単色かすりガラスかは Look が決める） -->
+        <AcrylicBrush x:Key="NavDrawerBrush" AlwaysUseFallback="True" FallbackColor="#F0272727"
+                      TintColor="#272727" TintOpacity="0.3" TintLuminosityOpacity="0.55" />
         <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />
         <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="Transparent" />
         <SolidColorBrush x:Key="NavigationViewItemBackgroundSelected" Color="#0FFFFFFF" />
@@ -202,6 +222,10 @@
         <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#111111" />
         </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>
+
+    <!-- 本文の上に重ねて開いた左の列に、WinUI が付ける 1 px の縁を消す（アイコンの列を窓の地のまま残す形では、
+         アイコンの列の上に浮いた線に見える）。縁は、列の奥に置いた板が自分で描く（MainWindow.ShapeDrawer） -->
+    <Thickness x:Key="NavigationViewBorderThickness">0</Thickness>
 
     <FontFamily x:Key="UiFont">Segoe UI Variable Text, Yu Gothic UI</FontFamily>
     <FontFamily x:Key="DisplayFont">Segoe UI Variable Display, Yu Gothic UI</FontFamily>
@@ -687,19 +711,24 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="local:SettingRow">
-                    <Grid Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    <!-- 狭いときは、操作を説明の下（2 段目）に回す（SettingRow.Fit） -->
+                    <Grid x:Name="RowGrid" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
                           BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="{TemplateBinding CornerRadius}"
                           Padding="{TemplateBinding Padding}" ColumnSpacing="24">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
                         <StackPanel VerticalAlignment="Center" Spacing="2">
                             <TextBlock Text="{TemplateBinding Header}" Foreground="{ThemeResource Text1Brush}" TextWrapping="Wrap" />
                             <TextBlock x:Name="DescriptionText" Text="{TemplateBinding Description}" FontSize="12"
                                        Foreground="{ThemeResource Text2Brush}" TextWrapping="Wrap" />
                         </StackPanel>
-                        <ContentPresenter Grid.Column="1" VerticalAlignment="Center"
+                        <ContentPresenter x:Name="ContentPart" Grid.Column="1" VerticalAlignment="Center"
                                           HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                           Content="{TemplateBinding Content}" />
                     </Grid>
@@ -723,18 +752,13 @@
                     <Grid x:Name="Root" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"
                           BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
                           Padding="{TemplateBinding Padding}" ColumnSpacing="12">
-                        <Grid.BackgroundTransition>
-                            <BrushTransition Duration="0:0:0.12" />
-                        </Grid.BackgroundTransition>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="20" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <Grid x:Name="Hover" Grid.ColumnSpan="2" Margin="-16,0,-16,0" Background="{ThemeResource RowHoverBrush}" Opacity="0">
-                            <Grid.OpacityTransition>
-                                <ScalarTransition Duration="0:0:0.12" />
-                            </Grid.OpacityTransition>
-                        </Grid>
+                        <!-- ポインターを乗せたときの面。濃さは Storyboard で変える（暗黙のアニメーションは、スクロールと重なると
+                             WinUI が落ちる: Services/Fade.cs） -->
+                        <Grid x:Name="Hover" Grid.ColumnSpan="2" Margin="-16,0,-16,0" Background="{ThemeResource RowHoverBrush}" Opacity="0" />
                         <Grid Width="20" Height="20" VerticalAlignment="Center">
                             <Ellipse x:Name="Ring" Stroke="{ThemeResource RingBrush}" StrokeThickness="1" />
                             <Ellipse x:Name="Fill" Fill="{ThemeResource AccentBrush}" Opacity="0" />
@@ -744,16 +768,19 @@
                                           Foreground="{TemplateBinding Foreground}" />
                         <VisualStateManager.VisualStateGroups>
                             <VisualStateGroup x:Name="CommonStates">
+                                <VisualStateGroup.Transitions>
+                                    <VisualTransition GeneratedDuration="0:0:0.12" />
+                                </VisualStateGroup.Transitions>
                                 <VisualState x:Name="Normal" />
                                 <VisualState x:Name="PointerOver">
-                                    <VisualState.Setters>
-                                        <Setter Target="Hover.Opacity" Value="1" />
-                                    </VisualState.Setters>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0" />
+                                    </Storyboard>
                                 </VisualState>
                                 <VisualState x:Name="Pressed">
-                                    <VisualState.Setters>
-                                        <Setter Target="Hover.Opacity" Value="0.6" />
-                                    </VisualState.Setters>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0.6" Duration="0" />
+                                    </Storyboard>
                                 </VisualState>
                                 <VisualState x:Name="Disabled">
                                     <VisualState.Setters>

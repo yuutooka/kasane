@@ -49,9 +49,30 @@ pub struct Request {
     /// 文脈を添える（設定 `context`）: 窓の題名・アプリ・画面のほかの文を、翻訳器に背景として渡す。切ると、訳す文だけを
     /// 渡す（画面の種類による丁寧さの選び方は残す）
     pub context: bool,
+    /// 窓の読む言語（設定 `source_lang`。lang.rs）。中国語・韓国語の窓でも、ハングル・漢字の無いブロックは英語として
+    /// 訳す（`Request::source_of`）
+    pub source: crate::lang::Source,
 }
 
 impl Request {
+    /// ブロックの元の言語（`lang::of_text`）
+    pub fn source_of(&self, text: &str) -> crate::lang::Source {
+        crate::lang::of_text(text, self.source)
+    }
+
+    /// 訳すブロックを、元の言語ごとに分ける（言語を 1 つしか渡せない翻訳器: Azure・DeepL・Sarashina）。順は保つ
+    fn by_source(&self) -> Vec<(crate::lang::Source, Vec<&ReqBlock>)> {
+        let mut out: Vec<(crate::lang::Source, Vec<&ReqBlock>)> = Vec::new();
+        for b in self.blocks.iter().filter(|b| !b.ctx) {
+            let s = self.source_of(&b.text);
+            match out.iter_mut().find(|(k, _)| *k == s) {
+                Some((_, v)) => v.push(b),
+                None => out.push((s, vec![b])),
+            }
+        }
+        out
+    }
+
     /// 翻訳器に渡す JSON（調査 B の schema_in.json の形）。
     pub fn screen_json(&self) -> String {
         let blocks: Vec<Value> = self
@@ -71,12 +92,17 @@ impl Request {
                 o
             })
             .collect();
-        if !self.context {
+        let mut app = if self.context {
+            json!({ "process": self.process, "title": self.title, "kind": self.kind })
+        } else {
             // 文脈を添えない: アプリと窓の題名は渡さない（画面の種類だけ）
-            return json!({ "app": { "kind": self.kind }, "blocks": blocks }).to_string();
+            json!({ "kind": self.kind })
+        };
+        // 英語のほかの画面（試験的）: 指示文は英語の画面のための物なので、元の言語を添える
+        if !self.source.latin() {
+            app["language"] = json!(self.source.english_name());
         }
-        json!({ "app": { "process": self.process, "title": self.title, "kind": self.kind }, "blocks": blocks })
-            .to_string()
+        json!({ "app": app, "blocks": blocks }).to_string()
     }
 }
 
@@ -99,6 +125,22 @@ pub fn create(name: &str) -> Result<Box<dyn Engine>, String> {
         other => Err(format!(
             "知らないエンジンです: {other}（claude / deepl / sarashina / azure / local / local-npu / local-quality / local-light / mock）"
         )),
+    }
+}
+
+// ---- 使える翻訳器が無いとき ----
+
+/// 使える翻訳器が無いとき（鍵が無い・モデルが無い）の代わり。訳さずに理由を返す。本体は動き続け、操作パネルで
+/// 翻訳器を選び直すか鍵を入れれば切り替わる（配った PC で、鍵が無いまま起動して、すぐ終わっていた）。
+pub struct Unavailable(pub String);
+
+impl Engine for Unavailable {
+    fn name(&self) -> &'static str {
+        "none"
+    }
+
+    fn translate(&mut self, _req: &Request, _on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+        Err(self.0.clone())
     }
 }
 
@@ -132,8 +174,23 @@ impl Engine for Mock {
         }
         // 再生の試し（replay.rs）用: 知らない文は、決まった和文もどきにする（`KASANE_MOCK=pseudo`）
         let pseudo = std::env::var("KASANE_MOCK").is_ok_and(|v| v == "pseudo");
+        // 再生の試し用: 場面の本物の訳（`KASANE_MOCK_DICT=JSON ファイル`、{"英文": "和文"}）。英数字だけを小文字で比べる
+        // （OCR の読みの空白・記号の揺れは見ない）。実機で出た訳と同じ長さで割り付けを確かめる
+        let dict: Vec<(String, String)> = std::env::var_os("KASANE_MOCK_DICT")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+            .map(|m| m.into_iter().filter_map(|(k, v)| Some((mock_key(&k), v.as_str()?.to_string()))).collect())
+            .unwrap_or_default();
         for b in req.blocks.iter().filter(|b| !b.ctx) {
-            let ja = MOCK_DICTIONARY.iter().find(|(en, _)| *en == b.text).map(|(_, ja)| ja.to_string()).unwrap_or_else(
+            let key = mock_key(&b.text);
+            // OCR の 1〜2 字の読み違い（thrust → trust）は、近い見出しを使う（字数の 1/8 まで）
+            let found = dict
+                .iter()
+                .map(|(en, ja)| (edit_distance(en, &key), ja))
+                .filter(|(d, _)| *d <= (key.chars().count() / 8).max(1))
+                .min_by_key(|(d, _)| *d)
+                .map(|(_, ja)| ja.clone());
+            let ja = found.or_else(|| MOCK_DICTIONARY.iter().find(|(en, _)| *en == b.text).map(|(_, ja)| ja.to_string())).unwrap_or_else(
                 || {
                     if pseudo {
                         pseudo_ja(&b.text)
@@ -146,6 +203,27 @@ impl Engine for Mock {
         }
         Ok(())
     }
+}
+
+/// 字の置き換え・足し・抜きの最少の数（レーベンシュタイン距離）。
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != b[j])).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// `KASANE_MOCK_DICT` の見出し: 英数字だけを小文字で。
+fn mock_key(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 /// 試し用の、決まった「和文もどき」: 英字の並びごとに、その並びの指紋で決めたかなを（字数の半分ほど）並べる。数字と
@@ -219,12 +297,29 @@ impl Engine for DeepL {
     }
 
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
-        let todo: Vec<&ReqBlock> = req.blocks.iter().filter(|b| !b.ctx).collect();
+        for (source, todo) in req.by_source() {
+            self.translate_from(req, source, &todo, on)?;
+        }
+        Ok(())
+    }
+}
+
+impl DeepL {
+    /// 元の言語 `source` のブロック `todo` を 1 回で訳す。
+    fn translate_from(
+        &mut self,
+        req: &Request,
+        source: crate::lang::Source,
+        todo: &[&ReqBlock],
+        on: &mut dyn FnMut(&[u32], &str, bool),
+    ) -> Result<(), String> {
         if todo.is_empty() {
             return Ok(());
         }
+        // 文脈は、ふつうの文の並びで渡す（1 行に 1 つ）。前は `役割 "文"; ` の形で並べていて、DeepL がその終わりの
+        // 「";」を訳文の末尾に写すことがあった（2026-12-07 の Web ページ: 「…提供しています。」;」）
         let mut context = format!(
-            "Text shown in the window \"{}\" of {} ({}). The window shows: ",
+            "Text shown in the window \"{}\" of {} ({}). Other text in the window, one item per line:\n",
             req.title,
             kind_phrase(req.kind),
             req.process
@@ -233,7 +328,8 @@ impl Engine for DeepL {
             if context.len() > 3500 {
                 break;
             }
-            context.push_str(&format!("{} \"{}\"; ", b.role, b.text));
+            context.push_str(b.text.trim());
+            context.push('\n');
         }
         // 丁寧さは画面の種類で（調査 B: デスクトップは prefer_more、チャットは prefer_less）
         let formality = match req.kind {
@@ -243,7 +339,7 @@ impl Engine for DeepL {
         };
         let mut body = json!({
             "text": todo.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
-            "source_lang": "EN",
+            "source_lang": source.deepl(),
             "target_lang": "JA",
             "context": context,
             "formality": formality,
@@ -265,11 +361,28 @@ impl Engine for DeepL {
         let list = v["translations"].as_array().ok_or("DeepL の応答に translations がありません")?;
         for (b, t) in todo.iter().zip(list) {
             if let Some(ja) = t["text"].as_str() {
-                on(&[b.id], ja, false);
+                on(&[b.id], strip_stray_tail(&b.text, ja), false);
             }
         }
         Ok(())
     }
+}
+
+/// 原文に無い、訳の末尾の「」;」「";」（文脈の書き方を訳が写したもの）を外す。
+fn strip_stray_tail<'a>(src: &str, ja: &'a str) -> &'a str {
+    let src = src.trim_end();
+    if src.ends_with([';', '\u{ff1b}']) {
+        return ja;
+    }
+    let mut t = ja.trim_end();
+    for tail in ["\u{300d};", "\u{300d}\u{ff1b}", "\";", "\"\u{ff1b}", "\u{201d};"] {
+        if let Some(rest) = t.strip_suffix(tail) {
+            // 原文が引用符で終わっていなければ、閉じかっこも一緒に外す
+            t = if src.ends_with(['"', '\u{201d}', '\u{300d}']) { &ja[..rest.len() + tail.len() - 1] } else { rest };
+            return t.trim_end();
+        }
+    }
+    ja
 }
 
 // ---- Sarashina ----
@@ -310,8 +423,8 @@ impl Sarashina {
         self.sent.push_back(Instant::now());
     }
 
-    fn post(&mut self, text: &str) -> Result<String, String> {
-        let body = json!({ "text": text, "source_lang": "en", "target_lang": "ja" }).to_string();
+    fn post(&mut self, text: &str, source: crate::lang::Source) -> Result<String, String> {
+        let body = json!({ "text": text, "source_lang": source.code(), "target_lang": "ja" }).to_string();
         for _ in 0..3 {
             self.wait_turn();
             let auth = self.auth.clone();
@@ -343,10 +456,11 @@ impl Sarashina {
     fn translate_items(
         &mut self,
         items: &[(u32, String)],
+        source: crate::lang::Source,
         on: &mut dyn FnMut(&[u32], &str, bool),
     ) -> Result<(), String> {
         let joined = items.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
-        let ja = self.post(&joined)?;
+        let ja = self.post(&joined, source)?;
         if let [(id, _)] = items {
             on(&[*id], ja.trim(), false);
             return Ok(());
@@ -359,8 +473,8 @@ impl Sarashina {
             return Ok(());
         }
         let (a, b) = items.split_at(items.len() / 2);
-        self.translate_items(a, on)?;
-        self.translate_items(b, on)
+        self.translate_items(a, source, on)?;
+        self.translate_items(b, source, on)
     }
 }
 
@@ -370,17 +484,17 @@ impl Engine for Sarashina {
     }
 
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
-        let items: Vec<(u32, String)> = req
-            .blocks
-            .iter()
-            .filter(|b| !b.ctx)
-            .map(|b| (b.id, one_line(&b.text).chars().take(SARASHINA_MAX_CHARS).collect::<String>()))
-            .filter(|(_, t)| !t.is_empty())
-            .collect();
-        // 文字数の上限に収まるように分けて送る（届いた分から出す）
-        let lens: Vec<usize> = items.iter().map(|(_, t)| t.chars().count()).collect();
-        for range in batches(&lens, SARASHINA_MAX_CHARS) {
-            self.translate_items(&items[range], on)?;
+        for (source, todo) in req.by_source() {
+            let items: Vec<(u32, String)> = todo
+                .iter()
+                .map(|b| (b.id, one_line(&b.text).chars().take(SARASHINA_MAX_CHARS).collect::<String>()))
+                .filter(|(_, t)| !t.is_empty())
+                .collect();
+            // 文字数の上限に収まるように分けて送る（届いた分から出す）
+            let lens: Vec<usize> = items.iter().map(|(_, t)| t.chars().count()).collect();
+            for range in batches(&lens, SARASHINA_MAX_CHARS) {
+                self.translate_items(&items[range], source, on)?;
+            }
         }
         Ok(())
     }
@@ -420,7 +534,8 @@ pub struct Azure {
 }
 
 const AZURE_HOST: &str = "api.cognitive.microsofttranslator.com";
-const AZURE_PATH: &str = "/translate?api-version=3.0&from=en&to=ja";
+/// 元の言語（`from`）は依頼ごとに足す（`Azure::post`）
+const AZURE_PATH: &str = "/translate?api-version=3.0&to=ja";
 /// 1 回に送る文字数（上限 5 万字）と件数（上限 1,000 件）
 const AZURE_MAX_CHARS: usize = 45_000;
 const AZURE_MAX_ITEMS: usize = 1000;
@@ -432,12 +547,13 @@ impl Azure {
         Ok(Self { key, region })
     }
 
-    fn post(&self, texts: &[&str]) -> Result<Vec<String>, String> {
+    fn post(&self, texts: &[&str], source: crate::lang::Source) -> Result<Vec<String>, String> {
         let body = Value::Array(texts.iter().map(|t| json!({ "Text": t })).collect()).to_string();
         let headers =
             [("Ocp-Apim-Subscription-Key", self.key.as_str()), ("Ocp-Apim-Subscription-Region", self.region.as_str())];
+        let path = format!("{AZURE_PATH}&from={}", source.azure());
         for _ in 0..3 {
-            let (status, resp) = net::post_json(AZURE_HOST, AZURE_PATH, &headers, &body)?;
+            let (status, resp) = net::post_json(AZURE_HOST, &path, &headers, &body)?;
             match status {
                 200 => {
                     let v: Value = serde_json::from_str(&resp).map_err(|e| format!("Azure の応答を読めません: {e}"))?;
@@ -468,21 +584,18 @@ impl Engine for Azure {
 
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
         // ブロックの中の改行は空白にする（改行のまま送ると、行ごとに訳してつなぐので語順が崩れる:
-        // 「設定を同期するにはサインインしてくださいデバイス間で。」）
-        let todo: Vec<(u32, String)> = req
-            .blocks
-            .iter()
-            .filter(|b| !b.ctx)
-            .map(|b| (b.id, one_line(&b.text)))
-            .filter(|(_, t)| !t.is_empty())
-            .collect();
-        let lens: Vec<usize> = todo.iter().map(|(_, t)| t.chars().count()).collect();
-        for range in batches(&lens, AZURE_MAX_CHARS) {
-            for chunk in todo[range].chunks(AZURE_MAX_ITEMS) {
-                let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
-                for ((id, _), ja) in chunk.iter().zip(self.post(&texts)?) {
-                    if !ja.is_empty() {
-                        on(&[*id], &ja, false);
+        // 「設定を同期するにはサインインしてくださいデバイス間で。」）。元の言語ごとに送る（中国語の窓の英語のメニュー）
+        for (source, blocks) in req.by_source() {
+            let todo: Vec<(u32, String)> =
+                blocks.iter().map(|b| (b.id, one_line(&b.text))).filter(|(_, t)| !t.is_empty()).collect();
+            let lens: Vec<usize> = todo.iter().map(|(_, t)| t.chars().count()).collect();
+            for range in batches(&lens, AZURE_MAX_CHARS) {
+                for chunk in todo[range].chunks(AZURE_MAX_ITEMS) {
+                    let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
+                    for ((id, _), ja) in chunk.iter().zip(self.post(&texts, source)?) {
+                        if !ja.is_empty() {
+                            on(&[*id], &ja, false);
+                        }
                     }
                 }
             }
@@ -645,6 +758,14 @@ impl Drop for Claude {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn deepl_stray_tail_is_removed() {
+        assert_eq!(strip_stray_tail("They have their own version.", "独自版を提供しています。」;"), "独自版を提供しています。");
+        assert_eq!(strip_stray_tail("Done", "完了\";"), "完了");
+        assert_eq!(strip_stray_tail("a; b;", "a、b;"), "a、b;");
+        assert_eq!(strip_stray_tail("Plain", "普通の訳"), "普通の訳");
+    }
+
+    #[test]
     fn without_context_the_window_title_is_not_sent() {
         let block = ReqBlock { id: 1, role: "button", text: "Save".into(), max: None, ctx: false, ja: None };
         let mut req = Request {
@@ -653,6 +774,7 @@ mod tests {
             kind: "game",
             blocks: vec![block],
             context: true,
+            source: crate::lang::Source::En,
         };
         assert!(req.screen_json().contains("Secret project"));
         req.context = false;
@@ -662,6 +784,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn blocks_are_split_by_their_language_and_the_language_is_told() {
+        let b = |id: u32, text: &str| ReqBlock { id, role: "text", text: text.into(), max: None, ctx: false, ja: None };
+        let req = Request {
+            process: "Game.exe".into(),
+            title: "".into(),
+            kind: "game",
+            blocks: vec![b(1, "开始游戏"), b(2, "OPTIONS"), b(3, "退出")],
+            context: false,
+            source: crate::lang::Source::ZhHans,
+        };
+        let groups: Vec<(crate::lang::Source, Vec<u32>)> =
+            req.by_source().into_iter().map(|(s, v)| (s, v.iter().map(|b| b.id).collect())).collect();
+        assert_eq!(groups, vec![(crate::lang::Source::ZhHans, vec![1, 3]), (crate::lang::Source::En, vec![2])]);
+        assert!(req.screen_json().contains("\"language\":\"Simplified Chinese\""), "{}", req.screen_json());
+    }
 
     #[test]
     fn sarashina_sends_each_block_on_one_line() {

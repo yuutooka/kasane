@@ -189,7 +189,8 @@ pub fn model_paths() -> Vec<PathBuf> {
     if let Some(p) = std::env::var_os("KASANE_K2_MODEL") {
         return vec![PathBuf::from(p)];
     }
-    let dir = crate::panel::dir().join("k2");
+    // 配った形では exe の隣の k2 にある（無ければデータの置き場所の k2）
+    let dirs: Vec<PathBuf> = crate::panel::bundled("k2").into_iter().chain([crate::panel::dir().join("k2")]).collect();
     // KASANE_R1: 読む R1 のファイルの名前（k2 のフォルダの中）。版を比べるとき（kasane eval score）に使う
     let env_reader = std::env::var("KASANE_R1").ok();
     let reader: Vec<&str> = match &env_reader {
@@ -198,7 +199,7 @@ pub fn model_paths() -> Vec<PathBuf> {
     };
     [&SMALL[..], &LARGE[..], &reader[..], &WATCHER[..]]
         .iter()
-        .filter_map(|names| names.iter().map(|n| dir.join(n)).find(|p| p.exists()))
+        .filter_map(|names| names.iter().flat_map(|n| dirs.iter().map(move |d| d.join(n))).find(|p| p.exists()))
         .collect()
 }
 

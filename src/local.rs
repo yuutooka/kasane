@@ -307,9 +307,22 @@ impl Engine for Local {
     }
 
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
-        let todo: Vec<&ReqBlock> = req.blocks.iter().filter(|b| !b.ctx).collect();
+        let mut todo: Vec<&ReqBlock> = req.blocks.iter().filter(|b| !b.ctx).collect();
+        // local-light（英語から日本語の Marian）は英語しか訳せない: 韓国語・中国語のブロックは訳さずに知らせる
+        // （ほかのローカルのエンジン Hy-MT2・LFM2 は、元の言語を書かない指示文のまま中国語・韓国語も訳す）
+        let mut refused = None;
+        if self.name == "local-light" && !req.source.latin() {
+            let before = todo.len();
+            todo.retain(|b| req.source_of(&b.text).latin());
+            if todo.len() < before {
+                refused = Some(format!(
+                    "local-light は英語しか訳せません（{}は azure・deepl・local などで）",
+                    req.source.label()
+                ));
+            }
+        }
         if todo.is_empty() {
-            return Ok(());
+            return refused.map_or(Ok(()), Err);
         }
         let (tx, rx) = mpsc::channel::<Done>();
         // 確定の訳が届いたブロック（下訳はもう要らない）
@@ -407,7 +420,7 @@ impl Engine for Local {
                 }
             }
         });
-        first_error.map_or(Ok(()), Err)
+        first_error.or(refused).map_or(Ok(()), Err)
     }
 }
 
@@ -459,14 +472,26 @@ fn style(kind: &str) -> &'static str {
 
 /// GPU のモデルの置き場所（環境変数 KASANE_MODELS があればそこ）。
 fn models_dir() -> PathBuf {
-    std::env::var("KASANE_MODELS").map(PathBuf::from).unwrap_or_else(|_| crate::panel::dir().join("models"))
+    std::env::var("KASANE_MODELS")
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| crate::panel::bundled("models"))
+        .unwrap_or_else(|| crate::panel::dir().join("models"))
 }
 
-/// llama-server の場所（環境変数 KASANE_LLAMA があればそれ）。
+/// `local-light` のモデル（文章のほう）があるか（初めて起動したときに、鍵が無くても訳せるエンジンを選ぶため）。
+pub fn light_ready() -> bool {
+    models_dir().join(LIGHT_TEXT).is_dir()
+}
+
+/// llama-server の場所（環境変数 KASANE_LLAMA があればそれ）。配った形に足すモデルの束（exe の隣の `llama`）が
+/// あればそれ、無ければデータの置き場所の物。
 fn server_exe() -> PathBuf {
-    std::env::var("KASANE_LLAMA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| crate::panel::dir().join("llama").join("llama-server.exe"))
+    std::env::var("KASANE_LLAMA").map(PathBuf::from).unwrap_or_else(|_| {
+        crate::panel::bundled("llama")
+            .unwrap_or_else(|| crate::panel::dir().join("llama"))
+            .join("llama-server.exe")
+    })
 }
 
 /// 裏で動かすプロセス 1 つ。drop で終わらせる。
@@ -570,12 +595,15 @@ struct Npu {
 }
 
 impl Npu {
+    /// FastFlowLM とそのモデル: 配った形に足す束（exe の隣の `flm`・`flm_models`）があればそれ、無ければデータの置き場所の物。
     fn exe() -> PathBuf {
-        crate::panel::dir().join("flm").join("flm.exe")
+        crate::panel::bundled("flm")
+            .unwrap_or_else(|| crate::panel::dir().join("flm"))
+            .join("flm.exe")
     }
 
     fn models() -> PathBuf {
-        crate::panel::dir().join("flm_models")
+        crate::panel::bundled("flm_models").unwrap_or_else(|| crate::panel::dir().join("flm_models"))
     }
 
     /// FastFlowLM とモデルがあるか（NPU のドライバーは起動してみて確かめる）。
@@ -720,6 +748,7 @@ mod tests {
                 kind: "desktop",
                 blocks,
                 context: false,
+                source: crate::lang::Source::En,
             };
             let t = Instant::now();
             let mut first = None;

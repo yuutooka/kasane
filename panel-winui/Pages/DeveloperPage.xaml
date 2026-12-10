@@ -12,7 +12,14 @@
         </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="開発者向け" Style="{StaticResource PageTitle}" />
-            <TextBlock Text="確認用の機能と、kasane の設定ファイル（settings.json）のすべての項目です。" Style="{StaticResource PageLead}" />
+            <TextBlock Text="確認用の機能と、kasane の設定ファイル（settings.json）のすべての項目、このパネル自身の見た目と配置の設定です。" Style="{StaticResource PageLead}" />
+            <!-- kasane の動きに関わるものと、このパネルの見た目・配置だけに関わるもの（kasane には効かない）を分ける -->
+            <SelectorBar x:Name="Part" Margin="-12,10,0,0" SelectionChanged="OnPart">
+                <SelectorBarItem x:Name="KasanePartItem" Text="kasane の動き" />
+                <SelectorBarItem x:Name="PanelPartItem" Text="このパネルの見た目・配置" />
+            </SelectorBar>
+
+            <StackPanel x:Name="KasanePart">
 
             <c:SettingGroup>
                 <c:SettingRow Header="表示の自己チェック（問題のある画面を保存）" Description="訳文を重ねた画面を NPU で調べ、おかしそうな画面を保存します。「画面キャプチャに翻訳を含める」もオンになります。">
@@ -21,36 +28,23 @@
                 <c:SettingRow Header="傾いた文字の翻訳（試験的）" Description="開発途中の機能です。NPU での文字検出と「ぼかし」の背景が必要です。">
                     <ToggleSwitch x:Name="Tilted" />
                 </c:SettingRow>
-            </c:SettingGroup>
-
-            <TextBlock Text="このウィンドウの詳しい設定" Style="{StaticResource GroupTitle}" />
-            <c:SettingGroup>
-                <c:SettingRow Header="背景の形の見本にポイントしたとき" Description="塗った範囲の見せ方です。">
-                    <ComboBox x:Name="SampleHover" Width="300">
-                        <x:String>範囲を薄く強調（訳文のまま）</x:String>
-                        <x:String>原文の上に縞で表示</x:String>
-                    </ComboBox>
-                </c:SettingRow>
-                <c:SettingRow Header="作り直した所の色" Description="見本にポイントしたときの、kasane が字を消して作り直した所の色です。">
-                    <ComboBox x:Name="SampleColor" Width="300">
-                        <x:String>水色（標準）</x:String>
-                        <x:String>青</x:String>
-                    </ComboBox>
+                <c:SettingRow Header="原文の明暗が変わっても訳を保つ" Description="文字の形を杭で確かめます。スクロール中や翻訳を待っている間も、原文を追って訳を表示する試験機能です。">
+                    <ToggleSwitch x:Name="StakeKeep" />
                 </c:SettingRow>
             </c:SettingGroup>
 
             <TextBlock Text="kasane の情報" Style="{StaticResource GroupTitle}" />
             <c:SettingGroup>
                 <c:SettingRow Header="プロセス ID" MinHeight="48" Padding="16,8,16,8">
-                    <TextBlock x:Name="Pid" Width="460" TextAlignment="Right" FontFamily="{StaticResource CodeFont}" Foreground="{ThemeResource Text2Brush}" />
+                    <TextBlock x:Name="Pid" MaxWidth="460" TextAlignment="Right" FontFamily="{StaticResource CodeFont}" Foreground="{ThemeResource Text2Brush}" />
                 </c:SettingRow>
                 <c:SettingRow Header="状態" MinHeight="48" Padding="16,8,16,8">
                     <TextBlock x:Name="State" FontFamily="{StaticResource CodeFont}" Foreground="{ThemeResource Text2Brush}"
-                               Width="460" TextAlignment="Right" TextTrimming="CharacterEllipsis" />
+                               MaxWidth="460" TextAlignment="Right" TextTrimming="CharacterEllipsis" />
                 </c:SettingRow>
                 <c:SettingRow Header="起動するファイル" MinHeight="48" Padding="16,8,16,8">
                     <TextBlock x:Name="Exe" FontFamily="{StaticResource CodeFont}" Foreground="{ThemeResource Text2Brush}"
-                               Width="460" TextAlignment="Right" IsTextSelectionEnabled="True" />
+                               MaxWidth="460" TextAlignment="Right" IsTextSelectionEnabled="True" />
                 </c:SettingRow>
                 <c:SettingRow Header="データのフォルダー" MinHeight="48" Padding="16,8,16,8">
                     <StackPanel Orientation="Horizontal" Spacing="8">
@@ -58,6 +52,22 @@
                         <Button Content="kasane clips を開く" Click="OnClips" />
                     </StackPanel>
                 </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="動きの様子" Style="{StaticResource GroupTitle}" />
+            <TextBlock Style="{StaticResource Caption}" Margin="0,-2,0,10" TextWrapping="Wrap"
+                       Text="翻訳中のアプリごとの、最近 15 秒の処理時間です。ふつうのときの値で、かっこは遅いとき（10 回に 1 回）の値です。15 秒ごとに更新される記録から読みます。同じアプリに複数のウィンドウがあるときは、最後の 1 件を表示します。" />
+            <c:SettingGroup>
+                <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">
+                    <!-- 高さは一定（窓の数が変わっても、下のログは動かない） -->
+                    <Grid Height="168" Tag="area">
+                        <ScrollViewer Padding="0,4,0,4">
+                            <StackPanel x:Name="LagList" />
+                        </ScrollViewer>
+                        <TextBlock x:Name="LagEmpty" Margin="16,0,16,0" VerticalAlignment="Center" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource Text2Brush}" />
+                    </Grid>
+                </ContentControl>
             </c:SettingGroup>
 
             <TextBlock Text="kasane.log" Style="{StaticResource GroupTitle}" />
@@ -78,6 +88,91 @@
             <TextBlock Style="{StaticResource Caption}" Margin="0,-2,0,10"
                        Text="変更はすぐに書き込まれます。「既定」を押すと項目を削除し、既定値に戻します。このパネルが知らない項目も、ここで変更できます。" />
             <c:SettingGroup x:Name="Items" />
+            </StackPanel>
+
+            <StackPanel x:Name="PanelPart" Visibility="Collapsed">
+            <TextBlock Style="{StaticResource Caption}" Margin="0,14,0,10"
+                       Text="このパネルのウィンドウだけの見た目と配置です。kasane の動きや訳の表示には効きません。" />
+            <c:SettingGroup>
+                <c:SettingRow Header="背景の形の見本にポイントしたとき" Description="塗った範囲の見せ方です。">
+                    <ComboBox x:Name="SampleHover" Width="300">
+                        <x:String>範囲を薄く強調（訳文のまま）</x:String>
+                        <x:String>原文の上に縞で表示</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="作り直した所の色" Description="見本にポイントしたときの、kasane が字を消して作り直した所の色です。">
+                    <ComboBox x:Name="SampleColor" Width="300">
+                        <x:String>水色（標準）</x:String>
+                        <x:String>青</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="狭いときに開く左の列の地" Description="窓が狭いとき、本文の上に重ねて開く左の列の見え方です。">
+                    <ComboBox x:Name="PaneOverlay" Width="300">
+                        <x:String>単色・ほんの少し透ける（標準）</x:String>
+                        <x:String>単色・もう少し透ける</x:String>
+                        <x:String>薄いすりガラス</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="狭いときに開く左の列の形" Description="アイコンの列を窓の地のまま残すか、列全体を塗るかです。">
+                    <ComboBox x:Name="PaneShape" Width="300">
+                        <x:String>アイコンの列は窓の地のまま（標準）</x:String>
+                        <x:String>列全体を塗る</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="狭いときに開く左の列の字" Description="アイコンの列を窓の地のまま残すときの、項目の字の位置です。">
+                    <ComboBox x:Name="PaneLabels" Width="300">
+                        <x:String>板の縁から少し離す（標準）</x:String>
+                        <x:String>板の真ん中にそろえる</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="設定の行にマウスを乗せたとき" Description="項目と、横に離れた操作がつながって見えるようにします。">
+                    <ComboBox x:Name="RowHover" Width="300">
+                        <x:String>項目から操作へ線を引く（標準）</x:String>
+                        <x:String>線を引く＋普段も全部の行に灰色の線をうっすら</x:String>
+                        <x:String>行全体をうっすら照らす</x:String>
+                        <x:String>線と照らすの両方</x:String>
+                        <x:String>何もしない</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="乗せてから出るまでの待ち" Description="マウスを乗せてから、線（や照らす光）が出始めるまでの時間です。">
+                    <ComboBox x:Name="RowLineDelay" Width="300">
+                        <x:String>すぐ（標準）</x:String>
+                        <x:String>0.15 秒</x:String>
+                        <x:String>0.3 秒</x:String>
+                        <x:String>0.5 秒</x:String>
+                        <x:String>1 秒</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="線の伸び方" Description="マウスを乗せたときに、線がどこから伸びるか（または、伸ばさずに浮かぶか）です。">
+                    <ComboBox x:Name="RowLineFrom" Width="300">
+                        <x:String>両端から同時に（標準）</x:String>
+                        <x:String>マウスに近い方から遠い方へ</x:String>
+                        <x:String>項目の字の側から操作へ</x:String>
+                        <x:String>引かずに、線全体がうっすら浮かぶ</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="線の両端の小さな四角" Description="線の始まりと終わりに、小さな四角い印を付けます。">
+                    <ToggleSwitch x:Name="RowLineMarks" />
+                </c:SettingRow>
+                <c:SettingRow Header="帯（スライダー）へ引く線の終わり" Description="帯の線と、つなぐ線が続いて見えないようにします。">
+                    <ComboBox x:Name="RowLineBar" Width="300">
+                        <x:String>帯の手前で「[」の形に止める（標準）</x:String>
+                        <x:String>帯の手前で「|」で止める</x:String>
+                        <x:String>帯の手前で少し空ける</x:String>
+                        <x:String>帯の端まで引く</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="帯と「[」の間" Description="「[」の腕の先（「|」なら縦の棒）から、帯の端までの幅です。空けるだけの形では、線の先から帯までがこれより 4 広くなります。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="RowLineBarGap" Width="200" Minimum="0" Maximum="12" StepFrequency="1" VerticalAlignment="Center" />
+                        <TextBlock x:Name="RowLineBarGapText" Width="56" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow Header="操作が一つだけの行にも線を引く" Description="ふだんは、操作が一つだけの行には引きません（どれの操作か迷わないため）。">
+                    <ToggleSwitch x:Name="RowLineAll" />
+                </c:SettingRow>
+            </c:SettingGroup>
+            </StackPanel>
 
         </StackPanel>
       </Grid>

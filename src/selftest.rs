@@ -31,6 +31,74 @@ use crate::uia::Uia;
 
 pub(crate) mod capture_check;
 
+#[cfg(test)]
+#[test]
+#[ignore = "opens a private Windows test window; build the release executable first"]
+fn ground_replacement_preserves_coverage() {
+    use crate::look::render::Painted;
+    use crate::overlay::Cmd;
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    crate::overlay::register_class().unwrap();
+    crate::panel::set_options(crate::panel::Options {
+        capture: true, peek: false, mode: crate::panel::Mode::Always, ..Default::default()
+    });
+    let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("kasane.exe");
+    let child = KillOnDrop(std::process::Command::new(exe).arg("selftest-target").spawn().unwrap());
+    let mut target = HWND::default();
+    assert!(pump_until(5000, || { target = window_of(child.id()); !target.is_invalid() }));
+    let mut ovs = Overlays::new();
+    ovs.start(target);
+    let overlay = wait_event(&mut ovs, 5000, |ev| match ev {
+        Event::Ready { overlay, .. } => Some(HWND(*overlay as *mut _)),
+        _ => None,
+    }).expect("overlay did not become ready");
+    ovs.set_excluded_from_capture(target, false);
+    ovs.set_fake_cursor(target, Some((-1000, -1000)));
+    let feed = ovs.feeder(target).unwrap();
+    let tile = |channel: usize| {
+        let mut pixels = vec![0; 64 * 32 * 4];
+        for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+            let alpha = if i % 64 < 32 { 255 } else { 128 };
+            p[channel] = alpha;
+            p[3] = alpha;
+        }
+        pixels
+    };
+    let painted = Painted { w: 64, h: 32, pixels: vec![0; 64 * 32 * 4], ground: tile(2),
+        recipe: None, spilled: false, fit: String::new(), look: None, ink: Vec::new() };
+    let at = Rect { x: 64, y: 64, w: 64, h: 32 };
+    assert!(feed.send(Cmd::Show { key: 1, x: at.x, y: at.y, painted, hover: at, top: false, container: 0 }));
+    let mut cap = crate::wgc::WindowCapture::new(overlay).unwrap();
+    let origin = geom::frame_bounds(target).unwrap();
+    let sample = |img: &crate::wgc::Frame| {
+        let px = img.crop(Rect { x: origin.x + at.x + 16, y: origin.y + at.y + 16, w: 33, h: 1 }).unwrap();
+        [<[u8; 4]>::try_from(&px[..4]).unwrap(), px[128..132].try_into().unwrap()]
+    };
+    assert!(pump_until(4000, || {
+        cap.poll() && cap.last().is_some_and(|img| sample(img)[0][2] >= 253)
+    }), "the opaque red ground was never visible");
+    assert!(feed.send(Cmd::Ground { key: 1, w: 64, h: 32, pixels: tile(0) }));
+    let mut lowest = [255u8; 2];
+    let mut highest_edge = 0;
+    let mut saw_blue = false;
+    pump_until(600, || {
+        if cap.poll() {
+            let [core, edge] = sample(cap.last().unwrap());
+            lowest = [lowest[0].min(core[3]), lowest[1].min(edge[3])];
+            highest_edge = highest_edge.max(edge[3]);
+            saw_blue |= core[0] >= 253 && edge[0] >= 126;
+        }
+        false
+    });
+    ovs.stop(target);
+    println!("ground replacement: core alpha min {}, edge alpha {}..{}, new colour seen {saw_blue}", lowest[0], lowest[1], highest_edge);
+    assert!(saw_blue && lowest[0] >= 253 && lowest[1] >= 126 && highest_edge <= 130);
+}
+
 const TARGET_CLASS: PCWSTR = w!("kasane_selftest_target");
 const COVER_CLASS: PCWSTR = w!("kasane_selftest_cover");
 const EV_HANG: PCWSTR = w!("Local\\kasane_selftest_hang");
@@ -441,13 +509,20 @@ pub fn target() -> i32 {
             ..Default::default()
         };
         RegisterClassExW(&wc);
+        // 試し用の仮想の画面があれば、その上に出す（KASANE_TEST_AT。無ければ主画面の 260,220）
+        let origin = crate::replay::test_screen_at()
+            .and_then(|v| {
+                let xy: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                (xy.len() == 2).then(|| (xy[0] + 60, xy[1] + 60))
+            })
+            .unwrap_or((260, 220));
         let Ok(h) = CreateWindowExW(
             WS_EX_LEFT,
             TARGET_CLASS,
             w!("kasane selftest target"),
             WS_OVERLAPPEDWINDOW,
-            260,
-            220,
+            origin.0,
+            origin.1,
             900,
             560,
             None,
@@ -1049,7 +1124,7 @@ fn save_failure_pixels(stage: &str, area: Rect, images: &[(&str, &[u8])]) {
 /// オーバーレイが画面の矩形 `r` に描いている割合。オーバーレイの窓そのものを窓の取り込みで撮って、
 /// 透明でない画素を数える（画面がロック中でも、ほかの窓が重なっていても確かめられる）。
 /// 対象の窓とオーバーレイをそれぞれ窓の取り込みで撮って重ね、BMP で保存する（見た目の確認用）。
-pub(crate) fn snapshot(ovs: &Overlays, t: HWND, ov: HWND, path: &std::path::Path) {
+pub(crate) fn snapshot(ovs: &Overlays, t: HWND, ov: HWND, path: &std::path::Path) -> bool {
     ovs.set_excluded_from_capture(t, false);
     pump(220);
     let (th, ovh) = (t.0 as isize, ov.0 as isize);
@@ -1057,12 +1132,13 @@ pub(crate) fn snapshot(ovs: &Overlays, t: HWND, ov: HWND, path: &std::path::Path
         let _ = unsafe {
             windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
         };
-        let mut base = crate::wgc::WindowCapture::new(HWND(th as *mut _)).ok()?;
-        let mut top = crate::wgc::WindowCapture::new(HWND(ovh as *mut _)).ok()?;
-        let b = base.latest()?;
+        let why = |what: &str| eprintln!("表示画像: {what}");
+        let mut base = crate::wgc::WindowCapture::new(HWND(th as *mut _)).inspect_err(|e| why(&format!("窓を取り込めない {e}"))).ok()?;
+        let mut top = crate::wgc::WindowCapture::new(HWND(ovh as *mut _)).inspect_err(|e| why(&format!("訳の層を取り込めない {e}"))).ok()?;
+        let b = base.latest().or_else(|| { why("窓の絵が届かない"); None })?;
         let (w, h, origin) = (b.w, b.h, b.origin);
         let mut px = b.bgra.clone();
-        let o = top.latest()?;
+        let o = top.latest().or_else(|| { why("訳の層の絵が届かない"); None })?;
         let bounds = Rect { x: origin.0, y: origin.1, w: w as i32, h: h as i32 };
         if let Some(over) = o.crop(bounds) {
             // オーバーレイは premultiplied: 下 × (1 − a) + 上
@@ -1092,8 +1168,9 @@ pub(crate) fn snapshot(ovs: &Overlays, t: HWND, ov: HWND, path: &std::path::Path
         f.extend_from_slice(&32u16.to_le_bytes());
         f.extend_from_slice(&[0u8; 24]);
         f.extend_from_slice(&px);
-        let _ = std::fs::write(path, f);
+        return std::fs::write(path, f).is_ok();
     }
+    false
 }
 
 fn overlay_coverage(ovs: &Overlays, t: HWND, ov: HWND, r: Rect) -> f32 {
@@ -1875,11 +1952,16 @@ pub fn run() -> i32 {
 
 /// 動きの試し（開発用）: 試験用の窓の英文を決まった速さで上下にスクロールさせ、本番と同じ経路で訳を重ね、訳が字に
 /// どれだけ遅れて付いていくかを測る。窓が描いた位置（記録）と、オーバーレイが動かした記録から計算した訳の位置を、窓が
-/// 描いた時刻ごとに比べる。
-/// `kasane bench motion [--motion smooth|predict|jump] [--all-out] [--speed 160] [--cycles 4]`
+/// 描いた時刻ごとに比べる。2 行目の「見え方」は、目に付く所の数（`follow_score`: 等速の間の訳の速さの揺れと、
+/// 止まった後の行き過ぎの分け方・戻り方）。
+/// `kasane bench motion [--motion smooth|predict|flow|jump] [--profile triangle|steps|wheel|jerky] [--all-out]
+/// [--speed 160] [--cycles 4] [--runs N]（N 回流して中央値） [--json]（数を 1 行の JSON でも出す）`
 pub fn motion_bench(args: &[String]) -> i32 {
     use crate::overlay::MotionEvent;
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    if let Some(n) = arg("--runs").and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 1) {
+        return motion_runs(args, n);
+    }
     let motion =
         arg("--motion").as_deref().and_then(crate::panel::Motion::from_name).unwrap_or(crate::panel::Motion::Smooth);
     let all_out = args.iter().any(|a| a == "--all-out");
@@ -2017,9 +2099,11 @@ pub fn motion_bench(args: &[String]) -> i32 {
     }
     type G = (i64, crate::overlay::Curve, crate::overlay::Curve);
     // 時刻 `at` に見えていた訳の位置（隠している・片付けたなら None）= 入れ物の位置 + 入れ物の中の位置
-    let pos = |key: u64, container: u32, rel: (f32, f32), origin: (f32, f32), at: i64| -> Option<(f32, f32)> {
+    // 時刻 `cut` までの記録で決まっていた動きの、時刻 `at` の位置。`at` をずっと先にすると、そのときに訳を止めるつもり
+    // だった所（kasane がそのときに知っていた字の行き先）
+    let pos_by = |key: u64, container: u32, rel: (f32, f32), origin: (f32, f32), cut: i64, at: i64| {
         let (mut glide, mut cglide, mut hidden): (Option<G>, Option<G>, bool) = (None, None, false);
-        for e in events.iter().filter(|e| time_of(e) <= at) {
+        for e in events.iter().filter(|e| time_of(e) <= cut) {
             match *e {
                 MotionEvent::Container { t, id, x, y } if id == container => cglide = Some((t, x, y)),
                 _ if key_of(e) != Some(key) => {}
@@ -2039,6 +2123,9 @@ pub fn motion_bench(args: &[String]) -> i32 {
         let (bx, by) = glide.map_or(rel, at_glide);
         let (cx, cy) = cglide.map_or(origin, at_glide);
         Some((cx + bx, cy + by))
+    };
+    let pos = |key: u64, container: u32, rel: (f32, f32), origin: (f32, f32), at: i64| -> Option<(f32, f32)> {
+        pos_by(key, container, rel, origin, at, at)
     };
     let (mut moving, mut stopped, mut overshoot, mut seen, mut all) = (Vec::new(), Vec::new(), 0f32, 0usize, 0usize);
     // 訳ごとの、見えていた回数と見た回数（上から順）
@@ -2136,6 +2223,176 @@ pub fn motion_bench(args: &[String]) -> i32 {
         originals.len(),
         per.iter().map(|(s, a)| format!("{:.0}", *s as f32 / (*a).max(1) as f32 * 100.0)).collect::<Vec<_>>().join("/")
     );
+    // 見え方（`follow_score`）: 1/240 秒ごとに字と訳の位置を並べて、等速の間の速さの揺れと、止まった後の訳の動きを見る
+    let fine = 166_667 / 4;
+    let (mut judder, mut stops) = (crate::follow_score::Judder::default(), Vec::new());
+    for (rank, &(key, show_t, container, rel, origin)) in originals.iter().enumerate() {
+        let j = rank.min(SCROLL_LINES - 1);
+        let base = sub((rel.0 + origin.0, rel.1 + origin.1), offset(j, show_t));
+        let mut tr = crate::follow_score::Track {
+            step_s: fine as f32 / 1e7,
+            per_frame: 4,
+            src: vec![],
+            ovl: vec![],
+            aim: vec![],
+        };
+        for at in (start..end).step_by(fine as usize) {
+            tr.src.push(offset(j, at));
+            tr.ovl.push(pos(key, container, rel, origin, at).map(|p| sub(p, base)));
+            tr.aim.push(pos_by(key, container, rel, origin, at, at + 100_000_000).map(|p| sub(p, base)));
+        }
+        judder.add(crate::follow_score::judder(&tr));
+        stops.extend(crate::follow_score::stops(&tr));
+    }
+    let pct = |v: &[f32], p: f32| -> f32 {
+        let mut s: Vec<f32> = v.iter().copied().filter(|x| x.is_finite()).collect();
+        s.sort_by(f32::total_cmp);
+        s.get(((s.len().max(1) - 1) as f32 * p).round() as usize).copied().unwrap_or(f32::NAN)
+    };
+    let of = |f: fn(&crate::follow_score::Stop) -> f32| stops.iter().map(f).collect::<Vec<f32>>();
+    let over = of(|s| s.overshoot);
+    let after = of(|s| s.after_know);
+    let know: Vec<f32> = stops.iter().filter_map(|s| s.know_s).collect();
+    let settle: Vec<f32> = stops.iter().filter_map(|s| s.settle_s).collect();
+    let rev = of(|s| s.reversals as f32);
+    let m = serde_json::json!({
+        "motion": motion.name(),
+        "profile": profile,
+        "speed": speed,
+        "seen_pct": seen as f32 / all.max(1) as f32 * 100.0,
+        "moving_p90": pct(&moving, 0.9),
+        "stopped_p90": pct(&stopped, 0.9),
+        "overshoot_max": overshoot,
+        "lag_ms": lag_ms,
+        "jerk_p90": pct(&jerks, 0.9),
+        "jerk_max": pct(&jerks, 1.0),
+        "glides": glides,
+        "reshows": reshows,
+        "judder_p50_pct": pct(&judder.changes, 0.5) * 100.0,
+        "judder_p90_pct": pct(&judder.changes, 0.9) * 100.0,
+        "judder_max_pct": pct(&judder.changes, 1.0) * 100.0,
+        "judder_over_pct": judder.over_s / judder.steady_s.max(1e-3) * 100.0,
+        "steady_s": judder.steady_s,
+        "stops": stops.len(),
+        "stop_lead_p50": pct(&of(|s| s.lead), 0.5),
+        "stop_overshoot_p50": pct(&over, 0.5),
+        "stop_overshoot_max": pct(&over, 1.0),
+        "know_ms_p50": pct(&know, 0.5) * 1000.0,
+        "unknown": stops.len() - know.len(),
+        "before_know_p50": pct(&of(|s| s.before_know), 0.5),
+        "after_know_p50": pct(&after, 0.5),
+        "after_know_max": pct(&after, 1.0),
+        "settle_ms_p50": pct(&settle, 0.5) * 1000.0,
+        "settle_ms_p90": pct(&settle, 0.9) * 1000.0,
+        "unsettled": stops.len() - settle.len(),
+        "reversals_mean": rev.iter().sum::<f32>() / rev.len().max(1) as f32,
+        "reversals_max": pct(&rev, 1.0),
+        "return_speed_max": pct(&of(|s| s.return_speed), 1.0),
+    });
+    println!("{}", view_line(&m));
+    if args.iter().any(|a| a == "--json") {
+        println!("motion_json={m}");
+    }
+    0
+}
+
+/// 「見え方」の行（`follow_score` の数。回の中央値にも使う）。
+fn view_line(m: &serde_json::Value) -> String {
+    let g = |k: &str| m[k].as_f64().unwrap_or(f64::NAN);
+    format!(
+        "  見え方: 等速の間の速さの揺れ（字の速さに対して）{:.0}/{:.0}/{:.0}%・半分を超えた時間 {:.0}%（等速 {:.1} 秒） | \
+         止まり {:.0} 回: 止まった時の先 {:+.0} px・行き過ぎ {:.0}/{:.0} px（知るまで {:.0} ms〔知らない {:.0}〕・\
+         知った時に越えていた {:.1} px・知った後に越えた {:.1}/{:.1} px）・落ち着くまで {:.0}/{:.0} ms\
+         （落ち着かない {:.0}）・行き来 平均 {:.1} 回（最大 {:.0}）・戻る速さ 最大 {:.0} px/秒",
+        g("judder_p50_pct"),
+        g("judder_p90_pct"),
+        g("judder_max_pct"),
+        g("judder_over_pct"),
+        g("steady_s"),
+        g("stops"),
+        g("stop_lead_p50"),
+        g("stop_overshoot_p50"),
+        g("stop_overshoot_max"),
+        g("know_ms_p50"),
+        g("unknown"),
+        g("before_know_p50"),
+        g("after_know_p50"),
+        g("after_know_max"),
+        g("settle_ms_p50"),
+        g("settle_ms_p90"),
+        g("unsettled"),
+        g("reversals_mean"),
+        g("reversals_max"),
+        g("return_speed_max"),
+    )
+}
+
+/// `kasane bench motion --runs N`: 同じ試しを N 回、別々のプロセスで流し、回ごとの行と、数ごとの中央値を出す
+/// （同じ版でも、最大の数は回ごとに 9 と 13 のように揺れる）。
+fn motion_runs(args: &[String], n: usize) -> i32 {
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--runs" {
+            it.next();
+        } else if a != "--json" {
+            rest.push(a.clone());
+        }
+    }
+    let mut runs: Vec<serde_json::Value> = Vec::new();
+    for i in 1..=n {
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["bench", "motion"])
+            .args(&rest)
+            .arg("--json")
+            .output();
+        let Ok(out) = out else {
+            eprintln!("{i} 回目の試しを始められません");
+            return 1;
+        };
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(j) = l.strip_prefix("motion_json=") {
+                if let Ok(v) = serde_json::from_str(j) {
+                    runs.push(v);
+                }
+            } else if l.starts_with("motion=") || l.starts_with("  見え方") {
+                println!("[{i}/{n}] {l}");
+            }
+        }
+    }
+    let Some(first) = runs.first().and_then(|r| r.as_object()) else {
+        eprintln!("どの回も結果が出ませんでした");
+        return 1;
+    };
+    let mut med = serde_json::Map::new();
+    for (k, v) in first {
+        if !(v.is_number() || v.is_null()) {
+            med.insert(k.clone(), v.clone());
+            continue;
+        }
+        let mut xs: Vec<f64> = runs.iter().filter_map(|r| r[k].as_f64()).collect();
+        xs.sort_by(f64::total_cmp);
+        let mid = match xs.len() {
+            0 => serde_json::Value::Null,
+            l if l % 2 == 1 => xs[l / 2].into(),
+            l => ((xs[l / 2 - 1] + xs[l / 2]) / 2.0).into(),
+        };
+        med.insert(k.clone(), mid);
+    }
+    let med = serde_json::Value::Object(med);
+    let g = |k: &str| med[k].as_f64().unwrap_or(f64::NAN);
+    println!(
+        "中央値（{} 回）: 動いている間の差 p90 {:.0} px・止まった後の差 p90 {:.0} px・行き過ぎ {:.0} px・遅れ {:.0} ms・\
+         がくつき p90/最大 {:.0}/{:.0} px/コマ",
+        runs.len(),
+        g("moving_p90"),
+        g("stopped_p90"),
+        g("overshoot_max"),
+        g("lag_ms"),
+        g("jerk_p90"),
+        g("jerk_max"),
+    );
+    println!("{}", view_line(&med));
     0
 }
 

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetDC, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC,
-    PAINTSTRUCT,
+    BeginPaint, EndPaint, GetDC, IntersectClipRect, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER,
+    DIB_RGB_COLORS, HDC, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -40,12 +40,107 @@ struct FrameFile {
     t_ms: i64,
 }
 
+/// 試し用の仮想の画面の左上（環境変数 `KASANE_TEST_AT`、"x,y"）。仮想の画面が無い・つないでいないときは None
+/// （試しは今までどおり主画面で流れる。docs/testing-screen.md）。
+pub fn test_screen_at() -> Option<String> {
+    let v = std::env::var("KASANE_TEST_AT").ok()?;
+    let xy: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    (xy.len() == 2).then(|| format!("{},{}", xy[0], xy[1]))
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
 fn num<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     arg(args, name).and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// 録画（mp4 など）をそのまま再生する（ffmpeg でコマにする。コマを絵のファイルに書き出さない: 1920x1200 の 30 fps を
+/// PNG にすると 1 分で数 GB になる）。`--from 秒`・`--to 秒` で区切り、`--fps` の間でコマにする。
+struct VideoSrc {
+    path: PathBuf,
+    from: f64,
+    to: f64,
+    fps: f64,
+    w: i32,
+    h: i32,
+}
+
+fn ffmpeg_tool(name: &str) -> String {
+    let var = if name == "ffmpeg" { "KASANE_FFMPEG" } else { "KASANE_FFPROBE" };
+    std::env::var(var).unwrap_or_else(|_| name.to_string())
+}
+
+impl VideoSrc {
+    fn open(path: &Path, args: &[String]) -> Option<Result<Self, String>> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !path.is_file() || !matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm" | "avi") {
+            return None;
+        }
+        Some((|| {
+            let out = std::process::Command::new(ffmpeg_tool("ffprobe"))
+                .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration"])
+                .args(["-of", "json"])
+                .arg(path)
+                .output()
+                .map_err(|e| format!("ffprobe を起動できません（PATH か KASANE_FFPROBE）: {e}"))?;
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe の出力を読めません: {e}"))?;
+            let w = v["streams"][0]["width"].as_i64().ok_or("録画の幅が分かりません")? as i32;
+            let h = v["streams"][0]["height"].as_i64().ok_or("録画の高さが分かりません")? as i32;
+            let duration: f64 = v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0);
+            let from = num(args, "--from", 0.0f64).max(0.0);
+            let to = arg(args, "--to").and_then(|t| t.parse::<f64>().ok()).unwrap_or(duration).min(duration.max(from));
+            let fps = num(args, "--fps", 30.0f64).clamp(1.0, 60.0);
+            // --size 幅x高さ: 縮めて映す（試し画面 1920x1080 に 1920x1200 の録画を収めるときなど）。偶数にそろえる
+            let (w, h) = match arg(args, "--size").and_then(|v| v.split_once('x').map(|(a, b)| (a.parse::<i32>(), b.parse::<i32>()))) {
+                Some((Ok(a), Ok(b))) if a > 0 && b > 0 => (a & !1, b & !1),
+                _ => (w, h),
+            };
+            if to <= from {
+                return Err(format!("{}: 区切りが空です（--from {from} --to {to}）", path.display()));
+            }
+            Ok(Self { path: path.to_path_buf(), from, to, fps, w, h })
+        })())
+    }
+
+    /// コマの並び（時刻だけ。絵は `frames` で ffmpeg から読む）。
+    fn list(&self) -> Vec<FrameFile> {
+        let n = ((self.to - self.from) * self.fps).floor().max(1.0) as usize;
+        (0..n).map(|i| FrameFile { path: self.path.clone(), t_ms: (i as f64 * 1000.0 / self.fps).round() as i64 }).collect()
+    }
+
+    /// 1 回り分のコマ（ffmpeg の生の BGRA を 1 コマずつ読む）。
+    fn frames(&self) -> Result<impl Iterator<Item = Result<Dib, String>>, String> {
+        use std::io::Read;
+        let mut child = std::process::Command::new(ffmpeg_tool("ffmpeg"))
+            .args(["-v", "error", "-ss", &format!("{:.3}", self.from), "-to", &format!("{:.3}", self.to), "-i"])
+            .arg(&self.path)
+            .args(["-vf", &format!("fps={},scale={}:{}", self.fps, self.w, self.h), "-pix_fmt", "bgra", "-f", "rawvideo", "-"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("ffmpeg を起動できません（PATH か KASANE_FFMPEG）: {e}"))?;
+        let mut out = child.stdout.take().ok_or("ffmpeg の出力を受け取れません")?;
+        let (w, h) = (self.w, self.h);
+        let size = (w * h * 4) as usize;
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let mut data = vec![0u8; size];
+            match out.read_exact(&mut data) {
+                Ok(()) => Some(Ok(Dib { w, h, bpp: 32, top_down: true, data, off: 0 })),
+                Err(_) => {
+                    done = true;
+                    let _ = child.wait();
+                    None
+                }
+            }
+        }))
+    }
 }
 
 /// フォルダのコマの並び。`clip.json` があればその `raw` のコマ、無ければ名前の順の BMP・PNG を `fps` で。
@@ -153,6 +248,29 @@ unsafe fn blit(dc: HDC, d: &Dib) {
     );
 }
 
+/// 前のコマと違う所の外接矩形（窓の座標、上から下。x0, y0, x1, y1）。比べられない（大きさ・形が違う）なら None、
+/// 同じなら Some(None)。
+fn changed_box(a: &Dib, b: &Dib) -> Option<Option<(i32, i32, i32, i32)>> {
+    if (a.w, a.h, a.bpp, a.top_down) != (b.w, b.h, b.bpp, b.top_down) {
+        return None;
+    }
+    let bytes = (a.bpp / 8) as usize;
+    let row = ((a.w as usize * a.bpp as usize).div_ceil(32)) * 4;
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, -1, -1);
+    for r in 0..a.h as usize {
+        let (ra, rb) =
+            (&a.data[a.off + r * row..][..a.w as usize * bytes], &b.data[b.off + r * row..][..b.w as usize * bytes]);
+        if ra == rb {
+            continue;
+        }
+        let first = ra.iter().zip(rb).position(|(p, q)| p != q).unwrap_or(0) / bytes;
+        let last = ra.iter().zip(rb).rposition(|(p, q)| p != q).unwrap_or(0) / bytes;
+        let y = if a.top_down { r as i32 } else { a.h - 1 - r as i32 };
+        (x0, x1, y0, y1) = (x0.min(first as i32), x1.max(last as i32), y0.min(y), y1.max(y));
+    }
+    Some((x1 >= 0).then_some((x0, y0, x1 + 1, y1 + 1)))
+}
+
 /// いま映しているコマ（描き直しの知らせが来たら、これを描く）。
 static CURRENT: Mutex<Option<Arc<Dib>>> = Mutex::new(None);
 
@@ -185,7 +303,15 @@ pub fn target(args: &[String]) -> i32 {
         eprintln!("使い方: kasane replay-target <フォルダ> [--fps 30] [--hold-ms 3000] [--loops 1]");
         return 2;
     };
-    let frames = match list_frames(Path::new(dir), num(args, "--fps", 30.0)) {
+    let video = match VideoSrc::open(Path::new(dir), args) {
+        Some(Ok(v)) => Some(Arc::new(v)),
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            return 1;
+        }
+        None => None,
+    };
+    let frames = match video.as_ref().map(|v| Ok(v.list())).unwrap_or_else(|| list_frames(Path::new(dir), num(args, "--fps", 30.0))) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{e}");
@@ -195,7 +321,10 @@ pub fn target(args: &[String]) -> i32 {
     let (hold, gap, tail) = (num(args, "--hold-ms", 3000i64), num(args, "--gap-ms", 0i64), num(args, "--tail-ms", 1500i64));
     let loops = num(args, "--loops", 1usize).max(1);
     let at: Vec<i32> = arg(args, "--at").map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
-    let first = match load(&frames[0].path) {
+    let first = match video.as_ref().map_or_else(
+        || load(&frames[0].path),
+        |v| v.frames().and_then(|mut f| f.next().unwrap_or_else(|| Err("録画のコマを読めません".into()))),
+    ) {
         Ok(d) => Arc::new(d),
         Err(e) => {
             eprintln!("{e}");
@@ -206,8 +335,25 @@ pub fn target(args: &[String]) -> i32 {
     // (何回り目, コマの番号) の順に、先読みして渡す（読み込みで映す時刻を遅らせない）
     let (tx, rx) = sync_channel::<(i64, Result<Dib, String>)>(3);
     let files: Vec<(PathBuf, i64)> = frames.iter().map(|f| (f.path.clone(), f.t_ms)).collect();
+    let video_feed = video.clone();
     std::thread::spawn(move || {
         for l in 0..loops as i64 {
+            if let Some(v) = &video_feed {
+                // 録画: 回りごとに ffmpeg で頭から読み直す（1 回り目の 1 コマ目は上で読んで映してある）
+                let decoded = match v.frames() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = tx.send((hold + l * (span + gap), Err(e)));
+                        return;
+                    }
+                };
+                for ((_, t), d) in files.iter().zip(decoded).skip(usize::from(l == 0)) {
+                    if tx.send((hold + l * (span + gap) + t, d)).is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
             for (path, t) in files.iter().skip(usize::from(l == 0)) {
                 if tx.send((hold + l * (span + gap) + t, load(path))).is_err() {
                     return;
@@ -249,10 +395,16 @@ pub fn target(args: &[String]) -> i32 {
         let after = if args.iter().any(|a| a == "--top") { HWND_TOP } else { HWND_BOTTOM };
         let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let start = Instant::now();
+        // 測りの道具のため: 再生を始める時刻（はじめのコマを `hold` 映したあと。QPC の 100 ns）を、読み手の側
+        // （`kasane bench replay`）が渡したファイルに書く。読み手が判定の記録の時計に直して残す（`replay_clock`）
+        if let Some(path) = std::env::var_os("KASANE_REPLAY_CLOCK") {
+            let _ = std::fs::write(path, (crate::lag::now_100ns() + hold * 10_000).to_string());
+        }
         let at_ms = |ms: i64| start + Duration::from_millis(ms.max(0) as u64);
         let mut next = next_frame(&rx);
         let mut end = None;
         let mut msg = MSG::default();
+        let dirty_only = std::env::var_os("KASANE_REPLAY_DIRTY").is_some();
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
@@ -264,9 +416,21 @@ pub fn target(args: &[String]) -> i32 {
             let now = Instant::now();
             match &next {
                 Some((t, d)) if now >= at_ms(*t) => {
-                    let dc = GetDC(Some(h));
-                    blit(dc, d);
-                    ReleaseDC(Some(h), dc);
+                    // KASANE_REPLAY_DIRTY: 前のコマと違う所だけを描き直す（本物のアプリのように、取り込みの変わった所
+                    // = WGC の DirtyRegions が狭くなる。標準は毎コマ窓全体を描き、変わった所は毎コマ窓全体になる）
+                    let prev = CURRENT.lock().ok().and_then(|c| c.clone());
+                    let part = match (dirty_only, prev) {
+                        (true, Some(p)) => changed_box(&p, d),
+                        _ => None,
+                    };
+                    if part != Some(None) {
+                        let dc = GetDC(Some(h));
+                        if let Some(Some((x0, y0, x1, y1))) = part {
+                            IntersectClipRect(dc, x0, y0, x1, y1);
+                        }
+                        blit(dc, d);
+                        ReleaseDC(Some(h), dc);
+                    }
                     if let Ok(mut c) = CURRENT.lock() {
                         *c = Some(d.clone());
                     }
@@ -362,7 +526,46 @@ fn quantile(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
-/// 判定の記録から数えた、落ち着き・遅れ・手間の数字（docs/review-speed-quality-model-2026-11-12.md §1 と同じ数え方）。
+/// オーバーレイが受け付けた表示状態と、再生終了時まで観測した連続非表示時間。
+#[derive(Default)]
+struct Visibility {
+    hidden_since: HashMap<u64, i64>,
+    longest: i64,
+    returned: usize,
+    removed: usize,
+}
+
+impl Visibility {
+    fn observe(&mut self, event: crate::overlay::MotionEvent) {
+        use crate::overlay::MotionEvent::*;
+        let (key, t, removed) = match event {
+            Pause { key, t, paused: true } => {
+                self.hidden_since.entry(key).or_insert(t);
+                return;
+            }
+            Show { key, t, .. } | Pause { key, t, paused: false } => (key, t, false),
+            Remove { key, t } => (key, t, true),
+            _ => return,
+        };
+        if let Some(start) = self.hidden_since.remove(&key) {
+            self.longest = self.longest.max(t - start);
+            if removed {
+                self.removed += 1;
+            } else {
+                self.returned += 1;
+            }
+        }
+    }
+
+    fn report(&self, end: i64) -> serde_json::Value {
+        let longest = self.hidden_since.values().map(|start| end - start).max().unwrap_or(0).max(self.longest);
+        serde_json::json!({
+            "longest_hidden_ms": longest as f64 / 10_000.0,
+            "resumed": self.returned, "removed_while_hidden": self.removed, "still_hidden": self.hidden_since.len()
+        })
+    }
+}
+
 pub fn metrics(events: &[trace::Event], secs: f64) -> serde_json::Value {
     let count = |code: &str| events.iter().filter(|e| e.code == code).count();
     let minutes = (secs / 60.0).max(1e-6);
@@ -479,6 +682,21 @@ pub fn metrics(events: &[trace::Event], secs: f64) -> serde_json::Value {
     let shows = count("show");
     let per_min = |n: usize| (n as f64 / minutes * 10.0).round() / 10.0;
     let short = lives.iter().filter(|l| **l < 1000.0).count();
+    // 遅れの記録の欄（入れ子のまま 1 つの json! に書くと、マクロの展開の深さの上限に届く）
+    let lag = serde_json::json!({
+        "records": lags.len(),
+        "frames": sum("frames"),
+        "tick_ms": lag("tick_ms"),
+        "work_ms": lag("work_ms"),
+        "busy_pct": if busy.is_empty() { 0.0 } else { busy.iter().sum::<f64>() / busy.len() as f64 },
+        "age_ms": lag("age_ms"),
+        "wgc_ms": lag("wgc_ms"),
+        "readback_ms": lag("readback_ms"),
+        "move_age_ms": lag("move_age_ms"),
+        "show_ms": lag("show_ms"),
+        "stalled_ms": sum("stalled_ms"),
+        "painter_raised": sum("painter_raised"),
+    });
     serde_json::json!({
         "secs": (secs * 10.0).round() / 10.0,
         "shows": shows,
@@ -494,6 +712,9 @@ pub fn metrics(events: &[trace::Event], secs: f64) -> serde_json::Value {
         "hidden_ms_p50": quantile(&mut hidden_ms, 0.5),
         "after_hide": after,
         "holds": count("hold"),
+        "stake_keeps": count("stake_keep"),
+        "stake_move_hints": count("stake_move_hint"),
+        "stake_before_paint": count("stake_before_paint"),
         "moves": count("scroll_move"),
         "container_moves": count("scroll_container"),
         "retypesets": count("retypeset"),
@@ -509,32 +730,27 @@ pub fn metrics(events: &[trace::Event], secs: f64) -> serde_json::Value {
         "ocr_passes": ocr_ms.len(),
         "ocr_ms_p50": quantile(&mut ocr_ms, 0.5),
         "k2_npu_ms_p50": quantile(&mut k2_ms, 0.5),
-        "lag": {
-            "records": lags.len(),
-            "frames": sum("frames"),
-            "tick_ms": lag("tick_ms"),
-            "work_ms": lag("work_ms"),
-            "busy_pct": if busy.is_empty() { 0.0 } else { busy.iter().sum::<f64>() / busy.len() as f64 },
-            "age_ms": lag("age_ms"),
-            "wgc_ms": lag("wgc_ms"),
-            "readback_ms": lag("readback_ms"),
-            "move_age_ms": lag("move_age_ms"),
-            "show_ms": lag("show_ms"),
-            "stalled_ms": sum("stalled_ms"),
-        },
+        "lag": lag,
     })
 }
 
 /// `kasane bench replay <フォルダ> [--loops 1] [--hold-ms 3000] [--tail-ms 1500] [--fps 30] [--all-out] [--judge]
-/// [--collect] [--veto off|major|all] [--no-k2] [--motion 名前] [--label 名前] [--json ファイル] [--top]`
+/// [--collect] [--veto off|major|all] [--no-k2] [--auto-display-timing] [--source-lang ko|zh-Hans|zh-Hant|auto] [--motion 名前] [--label 名前]
+/// [--json ファイル] [--top]`
 pub fn bench(args: &[String]) -> i32 {
     let Some(dir) = args.first().filter(|a| !a.starts_with("--")) else {
-        eprintln!("使い方: kasane bench replay <フォルダ> [--loops 1] [--all-out] [--judge] [--collect] [--json ファイル]");
+        eprintln!(
+            "使い方: kasane bench replay <フォルダ> [--loops 1] [--all-out] [--low-latency] [--judge] [--collect] [--no-stakes] [--stake-keep] [--auto-display-timing] [--temporal-ground] [--local-light] [--user-settings] [--set 名前=値] [--source-lang ko|zh-Hans|zh-Hant|auto] [--snapshot 表示.bmp] [--ground-dir フォルダ] [--json ファイル]"
+        );
         return 2;
     };
     let has = |name: &str| args.iter().any(|a| a == name);
     let fps = num(args, "--fps", 30.0);
-    let frames = match list_frames(Path::new(dir), fps) {
+    let frames = match VideoSrc::open(Path::new(dir), args) {
+        Some(v) => v.map(|v| v.list()),
+        None => list_frames(Path::new(dir), fps),
+    };
+    let frames = match frames {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{e}");
@@ -545,31 +761,114 @@ pub fn bench(args: &[String]) -> i32 {
     let loops = num(args, "--loops", 1u64).max(1);
     let span = frames.last().map_or(0, |f| f.t_ms.max(0) as u64);
     let total = hold + loops * span + (loops - 1) * gap + tail;
-    let d = crate::panel::Options::default();
+    // --user-settings: この PC の settings.json の設定で再生する（使っている人の設定のまま試す。前は、下の旗のほかは
+    // いつも標準の設定だった）。--set 名前=値: 設定を 1 つ変える（何度でも。値は JSON として読み、読めなければ文字列。
+    // 例 --set fine_motion=false）。どちらかを使うと、--stake-keep などの旗は「入にする」だけの意味になる
+    let sets: Vec<(String, serde_json::Value)> = args
+        .windows(2)
+        .filter(|w| w[0] == "--set")
+        .filter_map(|w| w[1].split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .map(|(k, v)| {
+            let value = serde_json::from_str(&v).unwrap_or(serde_json::Value::String(v));
+            (k, value)
+        })
+        .collect();
+    let custom = has("--user-settings") || !sets.is_empty();
+    let d = if custom {
+        let mut v = if has("--user-settings") {
+            crate::panel::read("settings.json").unwrap_or_else(|| serde_json::json!({}))
+        } else {
+            serde_json::json!({})
+        };
+        for (k, value) in &sets {
+            v[k.as_str()] = value.clone();
+        }
+        crate::panel::options_from(Some(&v))
+    } else {
+        crate::panel::Options::default()
+    };
+    // 旗: 標準の再生では書いたときだけ入。設定から始めるときは、設定の値か旗
+    let flag = |name: &str, base: bool| has(name) || (custom && base);
     let judge = has("--judge");
     crate::panel::set_options(crate::panel::Options {
         // ゲームと同じ読み方: OCR だけ（試験用の窓に UIA で読める物は無い）
         uia: false,
-        all_out: has("--all-out"),
+        all_out: flag("--all-out", d.all_out),
+        // --low-latency: 低遅延（lag.rs。全力も入る）
+        low_latency: flag("--low-latency", d.low_latency),
         judge,
-        capture: judge,
+        // --show-in-capture: 訳を画面の録画（ffmpeg の ddagrab・OBS）に写す（PV・見本の動画を撮るとき）
+        capture: judge || has("--show-in-capture"),
         w1_collect: has("--collect"),
-        k2: !has("--no-k2"),
+        // 杭の影（stake_shadow.rs）を切って、同じ版で入り切りを比べる
+        stake_shadow: !has("--no-stakes"),
+        stake_keep: flag("--stake-keep", d.stake_keep),
+        read_while_moving: flag("--read-while-moving", d.read_while_moving),
+        auto_display_timing: flag("--auto-display-timing", d.auto_display_timing),
+        temporal_ground: flag("--temporal-ground", d.temporal_ground),
+        k2: !has("--no-k2") && (!custom || d.k2),
+        // --source-lang ko|zh-Hans|zh-Hant|auto: 読む言語（試験的。lang.rs。標準は英語）
+        source_lang: arg(args, "--source-lang")
+            .and_then(|v| crate::lang::SourceLang::parse(&v))
+            .unwrap_or(d.source_lang),
         w1_veto: match arg(args, "--veto").as_deref() {
             Some("off") => crate::panel::W1Veto::Off,
             Some("major") => crate::panel::W1Veto::Major,
-            _ => crate::panel::W1Veto::All,
+            Some(_) => crate::panel::W1Veto::All,
+            None if custom => d.w1_veto,
+            None => crate::panel::W1Veto::All,
         },
         motion: arg(args, "--motion").as_deref().and_then(crate::panel::Motion::from_name).unwrap_or(d.motion),
-        ..d
+        // --user-look: 見た目と割り付けは、この PC の settings.json のもの（入らない訳の扱い・大きさ・書体・地の形・縁取り）。
+        // 使っている人の画面で起きた割り付けを、同じ設定で再生する
+        ..if has("--user-look") && !custom {
+            let u = crate::panel::load_options();
+            crate::panel::Options {
+                fit: u.fit,
+                scale: u.scale,
+                match_original_size: u.match_original_size,
+                font: u.font,
+                shape: u.shape,
+                outline: u.outline,
+                ..d
+            }
+        } else {
+            d
+        }
     });
-    crate::lag::apply_all_out(has("--all-out"));
-    std::env::set_var("KASANE_MOCK", "pseudo");
+    // 設定から始めるとき（--user-settings・--set）は、その設定の全力の入り切り（前は旗だけを見ていて、設定で入れても
+    // 間隔が標準のままだった）
+    crate::lag::apply(&crate::panel::options());
+    // --engine <名前>: 実機の翻訳器（azure・deepl など。PV・見本の動画を本物の訳で撮るとき。デモの文を送る）
+    let named = arg(args, "--engine");
+    let engine = named.as_deref().unwrap_or(if has("--local-light") { "local-light" } else { "mock" });
+    if engine == "mock" {
+        std::env::set_var("KASANE_MOCK", "pseudo");
+    }
+    let translator = match Translator::start(engine) {
+        Ok(t) => t,
+        Err(why) => {
+            eprintln!("翻訳の準備ができません: {why}");
+            return 1;
+        }
+    };
+    // 低遅延なら、下訳の係を先に立てておく（再生の最初の文までにモデルを読む）
+    translator.sync_draft();
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = std::process::Command::new(exe);
+    // 映す側が再生を始める時刻（`replay_clock`）
+    let clock = std::env::temp_dir().join(format!("kasane-replay-clock-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&clock);
+    cmd.env("KASANE_REPLAY_CLOCK", &clock);
     cmd.arg("replay-target").arg(dir).args(["--fps", &fps.to_string(), "--hold-ms", &hold.to_string()]);
     cmd.args(["--loops", &loops.to_string(), "--gap-ms", &gap.to_string(), "--tail-ms", &(tail + 4000).to_string()]);
-    if let Some(at) = arg(args, "--at") {
+    for name in ["--from", "--to", "--size"] {
+        if let Some(v) = arg(args, name) {
+            cmd.args([name, v.as_str()]);
+        }
+    }
+    // --at が無ければ、試し用の画面（tools/with-test-screen.ps1 が KASANE_TEST_AT に左上を入れる）。無ければ主画面の左上
+    if let Some(at) = arg(args, "--at").or_else(test_screen_at) {
         cmd.args(["--at", &at]);
     }
     if has("--top") {
@@ -589,60 +888,116 @@ pub fn bench(args: &[String]) -> i32 {
         eprintln!("コマを映す窓が出ません");
         return 1;
     }
-    let translator = match Translator::start("mock") {
-        Ok(t) => t,
-        Err(why) => {
-            eprintln!("翻訳の準備ができません: {why}");
-            return 1;
-        }
+    // 映す窓は、はじめのコマを読み込む間は応答しないことがある（重い録画・PC が忙しいとき）。オーバーレイは 0.2 秒で
+    // 応答しない窓には重ねないので、応答するまで待つ（前は「対象の窓が応答しません」で、その回の再生ごと失っていた）
+    let responds = |t: HWND| unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL};
+        let mut res = 0usize;
+        SendMessageTimeoutW(t, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, Some(&mut res)).0 != 0
     };
+    if !crate::selftest::pump_until(10_000, || responds(t)) {
+        eprintln!("コマを映す窓が応答しません");
+        return 1;
+    }
+    if let Some(play) = std::fs::read_to_string(&clock).ok().and_then(|v| v.trim().parse::<i64>().ok()) {
+        let in_ms = (play - crate::lag::now_100ns()) / 10_000;
+        crate::trace::record("kasane.exe", 0, crate::trace::Stage::Change, "replay_clock", 0, "", None, format!("play_in_ms={in_ms}"));
+    }
+    let _ = std::fs::remove_file(&clock);
     let mut readers = Readers::new(translator, Arc::new(Mutex::new(Tm::in_memory())));
     let mut ovs = Overlays::new();
+    *crate::overlay::MOTION_LOG.lock().unwrap() = Some(Vec::new());
     ovs.start(t);
     if let Some(feeder) = ovs.feeder(t) {
         readers.start(t, feeder);
     }
-    let mut ready: Option<Result<(), String>> = None;
+    let mut ready = None;
     crate::selftest::pump_until(3000, || {
         for e in ovs.drain() {
             match e {
-                Event::Ready { .. } => ready = Some(Ok(())),
+                Event::Ready { overlay, .. } => ready = Some(Ok(HWND(overlay as *mut _))),
                 Event::Failed { reason, .. } => ready = Some(Err(reason)),
                 _ => {}
             }
         }
         ready.is_some()
     });
-    if let Err(why) = ready.unwrap_or_else(|| Err("3 秒たっても返事がない".into())) {
-        eprintln!("オーバーレイを出せません: {why}");
-        return 1;
-    }
+    let overlay = match ready.unwrap_or_else(|| Err("3 秒たっても返事がない".into())) {
+        Ok(overlay) => overlay,
+        Err(why) => {
+            eprintln!("オーバーレイを出せません: {why}");
+            return 1;
+        }
+    };
     let (started, cpu0) = (Instant::now(), cpu_seconds());
+    let mut visibility = Visibility::default();
     crate::selftest::pump_until(total, || {
         ovs.drain();
+        if let Some(log) = crate::overlay::MOTION_LOG.lock().unwrap().as_mut() {
+            log.drain(..).for_each(|e| visibility.observe(e));
+        }
         false
     });
+    let visibility = {
+        let mut guard = crate::overlay::MOTION_LOG.lock().unwrap();
+        for event in guard.take().unwrap_or_default() {
+            visibility.observe(event);
+        }
+        visibility.report(crate::lag::now_100ns())
+    };
     let (secs, cpu) = (started.elapsed().as_secs_f64(), cpu_seconds() - cpu0);
     let (peak_mb, commit_mb) = memory_mb();
+    let snapshot_failed = arg(args, "--snapshot").is_some_and(|path| {
+        !crate::selftest::snapshot(&ovs, t, overlay, Path::new(&path))
+    });
+    let ground = arg(args, "--ground-dir").map(|dir| {
+        let path = Path::new(&dir);
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+        crate::probe::write_ground(&readers, t, &path.join("ground.png"))
+    });
     // 読み取りを止める（終わるときに、遅れの記録の残りが書かれる）
     readers.stop(t.0 as isize);
     ovs.stop(t);
     drop(child);
+    if snapshot_failed {
+        eprintln!("再生の表示画像を保存できません");
+        return 1;
+    }
     let events = trace::recent(10_000);
     let mut m = metrics(&events, secs);
+    m["visibility"] = visibility;
+    m["engine"] = serde_json::json!(engine);
+    match ground {
+        Some(Ok((shown, restored))) => {
+            m["ground_snapshot"] = serde_json::json!({"placements": shown, "restored_pixels": restored});
+        }
+        Some(Err(e)) => {
+            eprintln!("背景の検証画像を保存できません: {e}");
+            return 1;
+        }
+        None => {}
+    }
+    m["stake_keep_enabled"] = serde_json::json!(has("--stake-keep"));
+    m["auto_display_timing"] = serde_json::json!(has("--auto-display-timing"));
+    m["temporal_ground_enabled"] = serde_json::json!(has("--temporal-ground"));
     m["label"] = serde_json::json!(arg(args, "--label").unwrap_or_default());
     m["frames_in_clip"] = serde_json::json!(frames.len());
     m["cpu_cores"] = serde_json::json!((cpu / secs.max(1e-6) * 1000.0).round() / 1000.0);
     m["peak_ws_mb"] = serde_json::json!(peak_mb.round());
     m["commit_mb"] = serde_json::json!(commit_mb.round());
     let lag = &m["lag"];
+    let v = &m["visibility"];
+    println!(
+        "連続非表示の最長 {:.1} ms（再表示 {}・非表示中に消滅 {}・終了時も非表示 {}）",
+        v["longest_hidden_ms"].as_f64().unwrap_or_default(), v["resumed"], v["removed_while_hidden"], v["still_hidden"]
+    );
     let t3 = |v: &serde_json::Value| match v.as_array() {
         Some(a) => format!("{:.0}/{:.0}/{:.0}", a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0), a[2].as_f64().unwrap_or(0.0)),
         None => "-".into(),
     };
     println!(
         "replay {}: {:.1} 秒 | 見張り 1 フレーム {} ms・読み取りのスレッド {:.0}%・CPU {:.2} コア・メモリ 最大 {:.0} MB | \
-         間隔 {} ms・絵の古さ {} ms・ずらすまで {} ms・描くまで {} ms",
+         間隔 {} ms・絵の古さ {} ms・ずらすまで {} ms・描くまで {} ms・描き手を上げた {} 回",
         m["label"].as_str().unwrap_or(""),
         secs,
         t3(&lag["work_ms"]),
@@ -653,6 +1008,7 @@ pub fn bench(args: &[String]) -> i32 {
         t3(&lag["age_ms"]),
         t3(&lag["move_age_ms"]),
         t3(&lag["show_ms"]),
+        lag["painter_raised"].as_f64().unwrap_or(0.0),
     );
     println!(
         "  描いた {} 回（文 {} 種、1 文あたり {}）・寿命の中央値 {:.0} ms（終わった {}、うち 1 秒未満 {}、最後まで残った {}）| \
@@ -734,6 +1090,20 @@ mod tests {
         assert_eq!((m["em_jitter_texts"].as_u64(), m["em_jitter_over_1_15"].as_u64()), (Some(1), Some(1)));
         assert_eq!(m["lag"]["work_ms"][0].as_f64(), Some(3.0));
         assert_eq!(m["lag"]["busy_pct"].as_f64(), Some(12.5));
+    }
+
+    #[test]
+    fn hidden_intervals_end_on_resume_removal_or_replay_end() {
+        use crate::overlay::MotionEvent::*;
+        let mut v = Visibility::default();
+        for e in [Pause { t: 10_000, key: 1, paused: true }, Pause { t: 20_000, key: 1, paused: true },
+                  Pause { t: 40_000, key: 1, paused: false }, Pause { t: 50_000, key: 2, paused: true },
+                  Remove { t: 65_000, key: 2 }, Pause { t: 70_000, key: 3, paused: true }] {
+            v.observe(e);
+        }
+        assert_eq!(v.report(120_000), serde_json::json!({
+            "longest_hidden_ms": 5.0, "resumed": 1, "removed_while_hidden": 1, "still_hidden": 1
+        }));
     }
 
     #[test]

@@ -92,6 +92,7 @@ unsafe fn check(api: &sys::OrtApi, status: sys::OrtStatusPtr) -> Result<(), Stri
 pub fn ort_dll() -> PathBuf {
     std::env::var_os("KASANE_ORT_DLL")
         .map(PathBuf::from)
+        .or_else(|| crate::panel::bundled("ort").map(|d| d.join("onnxruntime.dll")).filter(|p| p.exists()))
         .unwrap_or_else(|| crate::panel::dir().join("ort").join("onnxruntime.dll"))
 }
 

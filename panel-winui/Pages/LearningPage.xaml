@@ -41,8 +41,8 @@
             <c:SettingGroup>
                 <c:SettingRow Header="アプリを追加" Description="プロセス名で指定します（例: keepass.exe）。">
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                        <TextBox x:Name="NewApp" Width="220" PlaceholderText="プロセス名" />
-                        <Button x:Name="AddApp" Content="追加" Click="OnAddApp" />
+                        <TextBox x:Name="NewApp" Width="180" PlaceholderText="プロセス名" />
+                        <Button x:Name="AddApp" Content="追加" />
                     </StackPanel>
                 </c:SettingRow>
                 <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">

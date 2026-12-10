@@ -197,7 +197,11 @@ pub fn estimate_lines(
             }
         })
         .collect();
-    let l0 = lines[0].clone();
+    // 大きさは、字の高さが真ん中の行で見る（前は 1 行目: 大きな見出しから本文の小さな字へ続く文を 1 つにまとめると、
+    // 和文が見出しの大きさになり、枠に入らずに切れた。2026-12-07 の Web ページ）。高さのそろった段落では同じ
+    let mut by_cap: Vec<&LineGeom> = lines.iter().collect();
+    by_cap.sort_by_key(|l| l.base - l.asc);
+    let l0 = by_cap[(by_cap.len() - 1) / 2].clone();
     let cap_h = (l0.base - l0.asc) as f32;
     let x_h = (l0.base - l0.xtop) as f32;
     let em = cap_h / 0.71;
@@ -234,7 +238,8 @@ pub fn estimate_lines(
         } else {
             'C'
         };
-        let p = (lines.last().unwrap().base - l0.base) as f32 / (lines.len() - 1) as f32;
+        // 行の送りは 1 行目から最後の行まで（大きさを見る行 `l0` は真ん中の行のことがある）
+        let p = (lines.last().unwrap().base - lines[0].base) as f32 / (lines.len() - 1) as f32;
         (Some(a), Some(p))
     } else {
         (None, None)

@@ -168,6 +168,11 @@ fn build(args: &[String]) -> i32 {
 
 // ---------------------------------------------------------------- reading
 
+/// PNG を BGRA に（杭の試し `kasane bench stakes --set` も使う）。
+pub(crate) fn load_png_bgra(path: &std::path::Path) -> Option<(Vec<u8>, usize, usize)> {
+    load_png(path)
+}
+
 fn load_png(path: &std::path::Path) -> Option<(Vec<u8>, usize, usize)> {
     let mut dec = png::Decoder::new(BufReader::new(std::fs::File::open(path).ok()?));
     dec.set_transformations(png::Transformations::EXPAND);

@@ -35,7 +35,7 @@
         <NavigationView x:Name="Nav" Grid.Row="1" PaneDisplayMode="Left" OpenPaneLength="236" CompactPaneLength="48"
                         ExpandedModeThresholdWidth="0" CompactModeThresholdWidth="0"
                         IsBackButtonVisible="Collapsed" IsSettingsVisible="False" IsPaneToggleButtonVisible="True"
-                        PaneOpening="OnPaneOpening" PaneClosing="OnPaneClosing"
+                        PaneOpening="OnPaneOpening" PaneClosing="OnPaneClosing" PaneClosed="OnPaneClosed"
                         IsTitleBarAutoPaddingEnabled="False" SelectionChanged="OnNavigate">
             <NavigationView.MenuItems>
                 <NavigationViewItem Content="ホーム" Tag="home">
@@ -57,12 +57,18 @@
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE943;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
             </NavigationView.MenuItems>
-            <NavigationView.PaneFooter>
-                <StackPanel x:Name="StatusLine" Orientation="Horizontal" Spacing="20" Padding="20,10,10,14">
-                    <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="{ThemeResource AccentBrush}" VerticalAlignment="Center" />
+            <!-- 下の状態: ほかの項目と同じ広さで、乗せると説明が出る（押しても頁は変えない）。点は状態の印で、変わったときに動く -->
+            <NavigationView.FooterMenuItems>
+                <NavigationViewItem x:Name="StatusItem" SelectsOnInvoked="False">
+                    <NavigationViewItem.Icon>
+                        <PathIcon x:Name="StatusDot" Foreground="{ThemeResource AccentBrush}" Opacity="0.3" RenderTransformOrigin="0.5,0.5">
+                            <PathIcon.RenderTransform><ScaleTransform x:Name="StatusDotScale" /></PathIcon.RenderTransform>
+                            <PathIcon.Data><EllipseGeometry Center="8,8" RadiusX="4" RadiusY="4" /></PathIcon.Data>
+                        </PathIcon>
+                    </NavigationViewItem.Icon>
                     <TextBlock x:Name="StatusText" Text="停止中" FontSize="12.5" Foreground="{ThemeResource Text2Brush}" />
-                </StackPanel>
-            </NavigationView.PaneFooter>
+                </NavigationViewItem>
+            </NavigationView.FooterMenuItems>
 
             <Grid x:Name="Pages">
                 <pages:HomePage x:Name="HomePage" Tag="home" />

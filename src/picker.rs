@@ -51,18 +51,26 @@ pub fn window_under_cursor() -> Option<HWND> {
 }
 
 /// 窓を選ぶときに飛ばす窓か: kasane 自身（パネルも）・クリックが透ける窓・最前面の重ね窓（ほかのアプリの
-/// オーバーレイ: 最前面で、重ね窓で、道具窓か前に出ない窓）・`skip` のプロセス（小文字）。
+/// オーバーレイ: 最前面で、重ね窓で、道具窓か前に出ない窓）・Discord と Steam のオーバーレイ・`skip` のプロセス（小文字）。
 fn passes_over(h: HWND, skip: &[String]) -> bool {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let name = process_name(h).to_lowercase();
-    if pid == unsafe { GetCurrentProcessId() } || name.starts_with("kasane") || skip.iter().any(|s| *s == name) {
+    if pid == unsafe { GetCurrentProcessId() }
+        || name.starts_with("kasane")
+        || crate::panel::matches_process(skip, &name)
+    {
         return true;
     }
     let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
     let has = |f: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE| ex & f.0 != 0;
     has(WS_EX_TRANSPARENT)
         || (has(WS_EX_TOPMOST) && has(WS_EX_LAYERED) && (has(WS_EX_TOOLWINDOW) || has(WS_EX_NOACTIVATE)))
+        || overlay_of(&name, has(WS_EX_TOPMOST) || has(WS_EX_TOOLWINDOW))
+}
+
+fn overlay_of(process: &str, on_top: bool) -> bool {
+    process.starts_with("gameoverlayui") || (process.starts_with("discord") && on_top)
 }
 
 /// 対象にできない窓なら理由を返す。
@@ -195,4 +203,18 @@ fn class_name(h: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
     String::from_utf16_lossy(&buf[..n])
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::overlay_of;
+
+    #[test]
+    fn discord_and_steam_overlays_are_skipped_but_not_the_discord_app() {
+        assert!(overlay_of("discordcanary.exe", true));
+        assert!(overlay_of("discord.exe", true));
+        assert!(!overlay_of("discord.exe", false), "Discord の本体の窓は選べる");
+        assert!(overlay_of("gameoverlayui64.exe", false));
+        assert!(!overlay_of("game.exe", true));
+    }
 }

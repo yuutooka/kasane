@@ -230,6 +230,7 @@ mod tests {
             clip,
             guard: Vec::new(),
             words: Vec::new(),
+            inline_color: None,
             hints: Vec::new(),
         }
     }

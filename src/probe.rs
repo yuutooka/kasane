@@ -85,7 +85,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut ended = false;
     // 表示の設定（settings.json）も本体と同じように当てはめる（大きさ・見せ方を変えて確かめる用）
     crate::panel::set_options(crate::panel::load_options());
-    crate::lag::apply_all_out(crate::panel::options().all_out);
+    crate::lag::apply(&crate::panel::options());
     let mut settings_seen = crate::panel::settings_mtime();
     while started.elapsed() < Duration::from_secs_f64(secs) && !ended {
         selftest::pump_until(50, || false);
@@ -98,6 +98,8 @@ pub fn run(args: &[String]) -> i32 {
                 if new.scale != old.scale || new.match_original_size != old.match_original_size
                     || new.fit != old.fit
                     || new.outline != old.outline
+                    || new.temporal_ground != old.temporal_ground
+                    || new.stake_keep != old.stake_keep
                 {
                     readers.restyle_all();
                 }
@@ -149,7 +151,7 @@ pub fn run(args: &[String]) -> i32 {
         println!("絵を保存しました: {}", dir.join("end.bmp").display());
         if ground {
             match write_ground(&readers, t, &dir.join("ground.png")) {
-                Ok(n) => println!(
+                Ok((n, _)) => println!(
                     "地の形・元の字・地だけを重ねた絵・作り出した画素を保存しました（訳 {n} 個）: {}・text.png・erased.png・generated.png",
                     dir.join("ground.png").display()
                 ),
@@ -166,7 +168,7 @@ pub fn run(args: &[String]) -> i32 {
 /// 出している訳の地の形を、窓の取り込みと同じ大きさ・座標の 8 ビットの灰色の PNG に書く（重なる所は大きい方）。
 /// 同じフォルダーに、消した元の字のマスク（字 = 255）を `text.png`、窓の取り込みに描いた地だけを重ねた絵を
 /// `erased.png` として書く。書いた訳の数を返す。
-fn write_ground(readers: &pipeline::Readers, t: HWND, path: &std::path::Path) -> Result<usize, String> {
+pub(crate) fn write_ground(readers: &pipeline::Readers, t: HWND, path: &std::path::Path) -> Result<(usize, usize), String> {
     let shots = readers.dump_ground(t.0 as isize).ok_or("読み取りから返事がありません")?;
     // 窓の取り込みの大きさと左上（end.bmp と同じ）
     let th = t.0 as isize;
@@ -183,9 +185,17 @@ fn write_ground(readers: &pipeline::Readers, t: HWND, path: &std::path::Path) ->
     .flatten()
     .ok_or("窓を取り込めません")?;
     let (mut ground, mut text, mut generated) = (vec![0u8; w * h], vec![0u8; w * h], vec![0u8; w * h]);
+    let mut restored = vec![0u8; w * h];
     // 窓の取り込みに、描いた地（premultiplied）だけを重ねる: 下 × (1 − a) + 上
     let mut erased = base;
     for g in &shots {
+        for &index in &g.restored {
+            let x = g.rect.x - origin.0 + (index % g.w) as i32;
+            let y = g.rect.y - origin.1 + (index / g.w) as i32;
+            if (0..w as i32).contains(&x) && (0..h as i32).contains(&y) {
+                restored[y as usize * w + x as usize] = 255;
+            }
+        }
         for y in 0..g.h {
             let py = g.rect.y - origin.1 + y as i32;
             if py < 0 || py >= h as i32 {
@@ -225,13 +235,14 @@ fn write_ground(readers: &pipeline::Readers, t: HWND, path: &std::path::Path) ->
     write(path, &ground)?;
     write(&path.with_file_name("text.png"), &text)?;
     write(&path.with_file_name("generated.png"), &generated)?;
+    write(&path.with_file_name("restored.png"), &restored)?;
     let rgb: Vec<u8> = erased.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
     let file = std::fs::File::create(path.with_file_name("erased.png")).map_err(|e| e.to_string())?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header().map_err(|e| e.to_string())?.write_image_data(&rgb).map_err(|e| e.to_string())?;
-    Ok(shots.len())
+    Ok((shots.len(), restored.iter().filter(|&&v| v != 0).count()))
 }
 
 /// 窓の真ん中にホイールを送る（PostMessage なので本物のマウスは動かない）。`notches` が負なら下へ。

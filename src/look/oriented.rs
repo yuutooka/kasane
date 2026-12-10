@@ -141,6 +141,7 @@ pub fn recipe(w: usize, h: usize, spec: Spec, a: &Analysis) -> Recipe {
         inner: (0, 0, w, h),
         analysis: (0, 0, w, h),
         em: spec.em,
+        face: None,
         oriented: Some(spec),
     }
 }

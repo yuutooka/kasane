@@ -1,4 +1,3 @@
-using System.Numerics;
 using Kasane.Panel.Controls;
 using Kasane.Panel.Services;
 using Microsoft.UI.Xaml;
@@ -57,8 +56,9 @@ public sealed partial class EnginePage : UserControl
         Loaded += (_, _) => Engines.RefreshVariables(DispatcherQueue, ShowKey);
 
         // 深い青: 覗き窓の奥が、ポインターに合わせて少しずれる（奥の水ほど大きく。いつも動く物ではない）
-        WellWater.TranslationTransition = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(160) };
-        WellGrid.TranslationTransition = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(160) };
+        // （TranslationTransition は使わない: 暗黙のアニメーションはスクロールと重なると WinUI が落ちる。Fade.cs）
+        WellWater.RenderTransform = _waterShift;
+        WellGrid.RenderTransform = _gridShift;
         Detail.PointerMoved += OnDetailPointer;
         // 奥の水と格子は欄より少し大きい（ずらしても端が見えない）ので、欄の形で切り取る
         Detail.SizeChanged += (_, e) => Detail.Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry
@@ -67,8 +67,8 @@ public sealed partial class EnginePage : UserControl
         };
         Detail.PointerExited += (_, _) =>
         {
-            WellWater.Translation = Vector3.Zero;
-            WellGrid.Translation = Vector3.Zero;
+            _waterShift.X = _waterShift.Y = 0;
+            _gridShift.X = _gridShift.Y = 0;
         };
     }
 
@@ -89,7 +89,6 @@ public sealed partial class EnginePage : UserControl
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
             Opacity = 0,
-            OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(150) },
             Children = { ring, note },
         };
         Grid.SetColumn(busy, 1);
@@ -104,6 +103,14 @@ public sealed partial class EnginePage : UserControl
         };
         Grid.SetColumn(speed, 2);
         content.Children.Add(speed);
+        // 狭いときは速さの目安を出さない（名前を残す。速さは下の説明にも出る）
+        // 狭いときは「読み込み中」の場所も取っておかない（名前を優先。出たときだけ幅を取る）
+        content.SizeChanged += (_, e) =>
+        {
+            var narrow = e.NewSize.Width < 420;
+            speed.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+            content.ColumnDefinitions[1].Width = narrow ? GridLength.Auto : new GridLength(130);
+        };
         var row = new RadioButton
         {
             Style = (Style)Application.Current.Resources["ListRadio"],
@@ -153,7 +160,7 @@ public sealed partial class EnginePage : UserControl
                 : "";
             if (note.Text != text) note.Text = text;
             ring.IsActive = text.Length > 0;
-            box.Opacity = text.Length > 0 ? 1 : 0;
+            Fade.To(box, text.Length > 0 ? 1 : 0, 150);
         }
 
         var e = Engines.All.FirstOrDefault(x => x.Id == shown) ?? Engines.All[0];
@@ -171,6 +178,70 @@ public sealed partial class EnginePage : UserControl
         FactNeeds.Text = e.Needs;
         FactKeyLine.Visibility = e.KeyVariables.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         ShowKey();
+    }
+
+    /// <summary>
+    /// API キーを入れる。値はユーザーの環境変数（HKCU\Environment、setx と同じ所）に書き、画面にもファイルにも残さない。
+    /// 本体は環境変数のあとにそこを読むので、起動し直さずに使える。入れたら、そのエンジンを選んで本体に読み直させる。
+    /// 空の欄は変えない（入っている値を消すことはしない）。
+    /// </summary>
+    async void OnEnterKeys(object sender, RoutedEventArgs args)
+    {
+        if (_shownEngine is not { KeyVariables.Length: > 0 } e) return;
+        var fields = new List<(string Name, Func<string> Value)>();
+        var stack = new StackPanel { Spacing = 12, MinWidth = 380 };
+        stack.Children.Add(new TextBlock
+        {
+            Text = "この PC のユーザーの環境変数に保存します（ほかのユーザーからは見えません）。設定済みの項目は、変えるときだけ入力してください。",
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = Look.Brush("Text2Brush"),
+        });
+        foreach (var name in e.KeyVariables)
+        {
+            var present = Engines.Present(name) == true;
+            var hint = present ? "設定済み（変えるときだけ入力）" : "";
+            // リージョン（japaneast など）は秘密ではないので、見える欄にする
+            if (name.EndsWith("_REGION", StringComparison.Ordinal))
+            {
+                var box = new TextBox { Header = name, PlaceholderText = present ? hint : "例: japaneast" };
+                fields.Add((name, () => box.Text.Trim()));
+                stack.Children.Add(box);
+            }
+            else
+            {
+                var box = new PasswordBox { Header = name, PlaceholderText = hint };
+                fields.Add((name, () => box.Password.Trim()));
+                stack.Children.Add(box);
+            }
+        }
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = $"{e.Name} の API キー",
+            Content = stack,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "キャンセル",
+            // Enter では保存しない: 開いた窓が前に出て、ほかの窓へ打っていた字と Enter が欄に入り、鍵が書き換わった
+            // （2026-11-27、試しのとき）。保存は「保存」を押したときだけ
+            DefaultButton = ContentDialogButton.None,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var values = fields.Select(f => (f.Name, Value: f.Value())).Where(f => f.Value.Length > 0).ToArray();
+        if (values.Length == 0) return;
+        FactKey.Text = "保存中…";
+        await Task.Run(() =>
+        {
+            foreach (var (name, value) in values)
+            {
+                // ユーザーの環境変数（ほかのアプリにも変わったことを知らせる）と、このパネルから起動する本体に渡す分
+                Environment.SetEnvironmentVariable(name, value, EnvironmentVariableTarget.User);
+                Environment.SetEnvironmentVariable(name, value);
+            }
+        });
+        Engines.RefreshVariables(DispatcherQueue, ShowKey);
+        // 入れたエンジンを使う。同じエンジンのままでも、本体に作り直させる（前の鍵・鍵の無い状態のままにしない）
+        Live.Set("engine", e.Id);
+        Live.Send("reload_engine");
     }
 
     /// <summary>API キーの有無（裏で確かめた物。まだなら「確認中」）。</summary>
@@ -199,13 +270,17 @@ public sealed partial class EnginePage : UserControl
         return File.Exists(path) ? new BitmapImage(new Uri(path)) : null;
     }
 
+    readonly Microsoft.UI.Xaml.Media.TranslateTransform _waterShift = new(), _gridShift = new();
+
     void OnDetailPointer(object sender, PointerRoutedEventArgs e)
     {
         if (Look.Style != LookStyle.Deep || Detail.ActualWidth <= 0) return;
         var p = e.GetCurrentPoint(Detail).Position;
         var nx = (float)(p.X / Detail.ActualWidth - 0.5);
         var ny = (float)(p.Y / Detail.ActualHeight - 0.5);
-        WellWater.Translation = new Vector3(-nx * 18, -ny * 10, 0);
-        WellGrid.Translation = new Vector3(-nx * 6, -ny * 4, 0);
+        _waterShift.X = -nx * 18;
+        _waterShift.Y = -ny * 10;
+        _gridShift.X = -nx * 6;
+        _gridShift.Y = -ny * 4;
     }
 }

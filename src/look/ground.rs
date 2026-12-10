@@ -20,6 +20,7 @@ pub enum Shape {
 /// 地を作り直すのに要る物（最初に描いたときに決める）。座標は取り込んだ範囲（w x h）の中。
 #[derive(Clone)]
 pub struct Recipe {
+    pub(crate) face: Option<erase::ButtonFace>,
     pub oriented: Option<super::oriented::Spec>,
     pub w: usize,
     pub h: usize,
@@ -58,7 +59,8 @@ pub struct ShapeInput<'a> {
 /// 地の形（0〜255 の不透明度）。
 pub fn shape(i: &ShapeInput) -> Vec<u8> {
     let (w, h) = (i.w, i.h);
-    // 元の字は、どの形でも縁の混ざった画素まで必ず塗る
+    // 元の字は、どの形でも縁の混ざった画素まで必ず塗る（地を作り直す範囲と同じ 2 px。四角の縁取りと、隣の箱から
+    // 保護する自分の字の周囲にも使う）
     let own = dilate(i.mask, w, h, 2);
     let mut a: Vec<f32> = match i.kind {
         Shape::Rect => {
@@ -110,12 +112,15 @@ fn fill_box(m: &mut [u8], w: usize, h: usize, (x0, y0, x1, y1): Bx) {
     }
 }
 
-/// 柔らかい縁: `own`（元の字）を少し太らせた所は不透明、その外は距離で透明へ（x 高さの 3〜4 割の幅）。
 fn soft(own: &[u8], w: usize, h: usize, em: f32) -> Vec<f32> {
-    let grow = (0.12 * em).round().max(1.0) as usize;
-    let core = dilate(own, w, h, grow);
-    let feather = (0.18 * em).max(2.0);
-    distance(&core, w, h, feather + 1.0).iter().map(|d| (1.0 - d / feather).clamp(0.0, 1.0)).collect()
+    let feather = (0.30 * em).clamp(7.0, 18.0);
+    distance(own, w, h, feather + 1.0)
+        .into_iter()
+        .map(|d| {
+            let t = (d / feather).min(1.0);
+            1.0 - t * t * (3.0 - 2.0 * t)
+        })
+        .collect()
 }
 
 /// `core` の画素からの距離（px、`cap` で打ち切り）。前後 2 回なめる面取りの距離（縦横 1、斜め 1.41）。
@@ -211,8 +216,21 @@ fn brush(w: usize, h: usize, lines: &[Bx], em: f32, seed: u64) -> Vec<f32> {
 /// 広げるのは `r` の 4 倍まで（それでも足りなければ、地の画素が 1 つでもあればよい）。`m` の外は今の絵のまま。
 pub fn quick(px: &[u8], w: usize, h: usize, m: &[u8], r: usize) -> Rgb {
     let mut out = Rgb::from_bgra(w, h, px);
+    interpolate(px, w, h, m, r, |_| true, |i, colour| out.px[i] = colour);
+    out
+}
+
+fn interpolate(
+    px: &[u8],
+    w: usize,
+    h: usize,
+    m: &[u8],
+    r: usize,
+    needs_fill: impl Fn(usize) -> bool,
+    mut put: impl FnMut(usize, [f32; 3]),
+) {
     // 字のある所の外接矩形だけを、ぼかしの届く幅だけ広げて計算する
-    let Some((bx0, by0, bx1, by1)) = bounds(m, w, h) else { return out };
+    let Some((bx0, by0, bx1, by1)) = bounds(m, w, h) else { return };
     let reach = r.max(2) * 4;
     let (x0, y0) = (bx0.saturating_sub(reach), by0.saturating_sub(reach));
     let (x1, y1) = ((bx1 + reach).min(w), (by1 + reach).min(h));
@@ -224,7 +242,7 @@ pub fn quick(px: &[u8], w: usize, h: usize, m: &[u8], r: usize) -> Rgb {
         for x in 0..sw {
             let i = (y0 + y) * w + x0 + x;
             if m[i] == 0 {
-                let p = out.px[i];
+                let p = &px[4 * i..4 * i + 3];
                 row[0] += p[0] as f64;
                 row[1] += p[1] as f64;
                 row[2] += p[2] as f64;
@@ -243,7 +261,7 @@ pub fn quick(px: &[u8], w: usize, h: usize, m: &[u8], r: usize) -> Rgb {
     for y in by0..by1 {
         for x in bx0..bx1 {
             let i = y * w + x;
-            if m[i] == 0 {
+            if m[i] == 0 || !needs_fill(i) {
                 continue;
             }
             let (lx, ly) = (x - x0, y - y0);
@@ -254,7 +272,7 @@ pub fn quick(px: &[u8], w: usize, h: usize, m: &[u8], r: usize) -> Rgb {
                 let s = sum(ax, ay, bx, by);
                 let enough = s[3] * 4.0 >= ((bx - ax) * (by - ay)) as f64;
                 if s[3] >= 1.0 && (enough || rr * 2 > reach) {
-                    out.px[i] = [(s[0] / s[3]) as f32, (s[1] / s[3]) as f32, (s[2] / s[3]) as f32];
+                    put(i, [(s[0] / s[3]) as f32, (s[1] / s[3]) as f32, (s[2] / s[3]) as f32]);
                     break;
                 }
                 if rr * 2 > reach {
@@ -264,7 +282,47 @@ pub fn quick(px: &[u8], w: usize, h: usize, m: &[u8], r: usize) -> Rgb {
             }
         }
     }
-    out
+    erase::restore_smooth_rows(w, h, (bx0, by0, bx1, by1), m,
+        |i| [0, 1, 2].map(|k| f32::from(px[4*i+k])),
+        |i, colour| { if needs_fill(i) { put(i, colour); } });
+}
+
+/// Confirmed source colours go straight to the layer. Keep them out of the
+/// source average so the fallback still produces exactly its usual pixels.
+pub(super) fn quick_layer(px: &[u8], r: &Recipe, observed: impl Iterator<Item = (usize, [u8; 3])>) -> Vec<u8> {
+    // Work directly in the premultiplied output. The common refresh path needs
+    // no full-size floating-point copy for pixels we are leaving untouched.
+    let mut mask = dilate(&r.mask, r.w, r.h, 2);
+    let mut pixels = vec![0; px.len()];
+    let mut set_raw = |i: usize, bgr: [u8; 3]| {
+        let alpha = r.shape[i];
+        let dest = &mut pixels[4 * i..4 * i + 4];
+        dest[..3].copy_from_slice(&bgr.map(|v| ((u32::from(v) * u32::from(alpha) + 127) / 255) as u8));
+        dest[3] = alpha;
+    };
+    for (i, &alpha) in r.shape.iter().enumerate() {
+        if alpha != 0 {
+            set_raw(i, [px[4 * i], px[4 * i + 1], px[4 * i + 2]]);
+        }
+    }
+    for (i, bgr) in observed {
+        mask[i] = 2;
+        set_raw(i, bgr);
+    }
+    let radius = (0.35 * r.em).round().max(2.0) as usize;
+    interpolate(
+        px,
+        r.w,
+        r.h,
+        &mask,
+        radius,
+        |i| mask[i] == 1 && r.shape[i] != 0,
+        |i, bgr| {
+            let alpha = f32::from(r.shape[i]) / 255.0;
+            pixels[4 * i..4 * i + 3].copy_from_slice(&bgr.map(|v| (v * alpha).round() as u8));
+        },
+    );
+    pixels
 }
 
 /// `m` の立っている画素の外接矩形（無ければ None）。
@@ -315,11 +373,47 @@ pub fn careful(px: &[u8], r: &Recipe) -> Rgb {
     full
 }
 
+/// Recheck the exposed gaps at their tracked positions against the current
+/// capture. Preserve visible surface pixels, even inside the original ink mask.
+pub(super) fn button_layer(px: &[u8], r: &Recipe) -> Option<Vec<u8>> {
+    let face = r.face.as_ref()?;
+    let (ax, ay, _, _) = r.analysis;
+    let at = |x, y| {
+        let i: usize = 4 * ((ay + y) * r.w + ax + x);
+        [f32::from(px[i]), f32::from(px[i + 1]), f32::from(px[i + 2])]
+    };
+    if !face.confirmed(at) {
+        return None;
+    }
+    let correction = face.gap_correction(at);
+    let (x0, y0, x1, y1) = face.area;
+    let mut out = vec![0; px.len()];
+    for (i, &alpha) in r.shape.iter().enumerate() {
+        if alpha == 0 {
+            continue;
+        }
+        let (x, y) = (i % r.w, i / r.w);
+        let p = if (ax + x0..ax + x1).contains(&x)
+            && (ay + y0..ay + y1).contains(&y)
+            && r.mask[i] != 0
+            && face.ink_delta(x - ax, y - ay, at) > 12.0
+        {
+            face.fill_colour(x - ax, y - ay, correction, at).map(|v| v.round() as u8)
+        } else {
+            [px[4 * i], px[4 * i + 1], px[4 * i + 2]]
+        };
+        out[4 * i..4 * i + 3].copy_from_slice(&p.map(|v| ((u32::from(v) * u32::from(alpha) + 127) / 255) as u8));
+        out[4 * i + 3] = alpha;
+    }
+    Some(out)
+}
+
 /// 地を作り直す（`careful` ならじっくりの地、そうでなければすぐの地）。premultiplied BGRA。
 pub fn rebuild(px: &[u8], r: &Recipe, careful_fill: bool) -> Vec<u8> {
     if let Some(spec) = &r.oriented {
         return super::oriented::rebuild(px, r, spec).unwrap_or_default();
     }
+    if let Some(layer) = button_layer(px, r) { return layer; }
     let c = if careful_fill {
         careful(px, r)
     } else {
@@ -397,6 +491,39 @@ mod tests {
     }
 
     #[test]
+    fn both_fills_continue_the_button_face_past_thick_letters_near_a_dark_border() {
+        let mut mask = vec![0; W * H];
+        let face = |x: usize| (145 + x.min(W - 1 - x)) as u8;
+        let mut pixels = Vec::new();
+        for y in 0..H {
+            for x in 0..W {
+                let ink = (20..46).contains(&x) && (10..=16).contains(&y);
+                mask[y * W + x] = u8::from(ink);
+                let v = if ink || y >= 18 { 12 } else { face(x) };
+                pixels.extend([v, v, v, 255]);
+            }
+        }
+        let r = Recipe {
+            face: None,
+            oriented: None,
+            w: W,
+            h: H,
+            shape: vec![255; W * H],
+            mask,
+            analysis: (0, 0, W, H),
+            inner: (12, 7, 54, 18),
+            em: 20.0,
+        };
+        for careful in [false, true] {
+            let out = rebuild(&pixels, &r, careful);
+            for x in 20..46 {
+                assert_eq!(out[4 * (14 * W + x)], face(x), "x={x}, careful={careful}");
+            }
+            assert_eq!(out[4 * (22 * W + 32)], 12);
+        }
+    }
+
+    #[test]
     fn every_shape_covers_the_text_and_only_the_rect_covers_the_japanese_boxes() {
         let (_, mask) = picture(200);
         for kind in [Shape::Rect, Shape::Soft, Shape::Brush] {
@@ -409,6 +536,12 @@ mod tests {
         let a = shape(&input(&mask, Shape::Soft, &[]));
         let (near, mid, far) = (a[5 * W + 30], a[4 * W + 30], a[0 * W + 30]);
         assert!(near > mid && mid > far && far == 0, "{near} {mid} {far}");
+        // 字の縁の混ざった画素（地を作り直す 2 px の帯）は必ず覆い、その外から、どちらの端も滑らかに透明へつなぐ。
+        // 帯まで透かすと、元の字の輪郭が 1〜2 割残って見えた（2026-11-26）
+        let edge: Vec<_> = (0..=9).map(|d| a[(10 - d) * W + 30]).collect();
+        assert_eq!((&edge[..3], edge[9]), (&[255, 255, 255][..], 0), "{edge:?}");
+        assert!(edge[2..].windows(2).all(|pair| pair[0] > pair[1]), "{edge:?}");
+        assert!(edge[2] - edge[3] < edge[4] - edge[5] && edge[8] < edge[4] - edge[5], "{edge:?}");
     }
 
     #[test]
@@ -427,6 +560,7 @@ mod tests {
     fn a_quick_ground_follows_the_new_background_and_careful_matches_the_flat_one() {
         let (px, mask) = picture(120);
         let r = Recipe {
+            face: None,
             oriented: None,
             w: W,
             h: H,

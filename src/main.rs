@@ -9,13 +9,19 @@ mod capture;
 mod change;
 mod clicks;
 mod clip;
+mod check;
+mod config;
 mod engine;
 mod evalset;
+mod follow_score;
 mod geom;
 mod gfx;
+mod headless;
+mod inline_color;
 mod judge;
 mod k2;
 mod lag;
+mod lang;
 mod learn;
 mod local;
 #[allow(dead_code)] // 調査の試作を取り込んだもの。M1 で順に使い始める
@@ -28,6 +34,7 @@ mod ocr;
 mod overlay;
 mod paint;
 mod panel;
+mod panel_path;
 mod picker;
 mod pipeline;
 mod probe;
@@ -36,7 +43,11 @@ mod replay;
 mod selftest;
 mod spell;
 mod stake;
+mod stake_keep;
 mod stake_bench;
+mod stake_report;
+mod stake_scroll;
+mod stake_shadow;
 mod stake_synth;
 #[allow(dead_code)]
 mod tl;
@@ -64,6 +75,13 @@ const HOTKEY_REFRESH: i32 = 2;
 const HOTKEY_MODE: i32 = 3;
 
 fn main() {
+    // ポータブル版: データの置き場所（exe の隣の data）を子のプロセス（操作パネル・llama-server）にも伝える
+    if std::env::var_os("KASANE_HOME").is_none() {
+        if let Some(data) = panel::portable_data() {
+            let _ = std::fs::create_dir_all(&data);
+            std::env::set_var("KASANE_HOME", &data);
+        }
+    }
     unsafe {
         // 座標はすべて物理ピクセルで扱う（WGC・DWM と揃える）
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -73,11 +91,14 @@ fn main() {
         // 4 回: FactoryCache の Direct3D11CaptureFramePool・Language、GraphicsCapture.dll_unloaded）
         let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "render") {
+        std::process::exit(headless::run(&args[1..]));
+    }
     if let Err(e) = overlay::register_class() {
         eprintln!("オーバーレイの窓のクラスを登録できません: {e}");
         std::process::exit(1);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         None => run_app(None),
         Some("--engine") if args.len() == 2 => run_app(Some(&args[1])),
@@ -87,10 +108,13 @@ fn main() {
         Some("bench") if args.get(1).is_some_and(|a| a == "motion") => selftest::motion_bench(&args[2..]),
         Some("bench") if args.get(1).is_some_and(|a| a == "replay") => replay::bench(&args[2..]),
         Some("bench") if args.get(1).is_some_and(|a| a == "stakes") => stake_bench::run(&args[2..]),
+        Some("stakes") if args.get(1).is_some_and(|a| a == "report") => stake_report::run(&args[2..]),
         Some("replay-target") => replay::target(&args[1..]),
         Some("eval") => evalset::run(&args[1..]),
         Some("r1data") => r1data::run(&args[1..]),
         Some("probe") => probe::run(&args[1..]),
+        // この PC で動く用意ができているか（OCR・NPU・モデル・鍵・パネル）。配った PC で流してもらう
+        Some("check") => check::run(),
         // 開発用: 題名で選んだ窓の手前に開いている、同じアプリの窓（設定 follow で自動で重ねる物）
         Some("above") if args.len() == 2 => match picker::find_by_title(&args[1]) {
             Some(t) => {
@@ -105,6 +129,7 @@ fn main() {
         },
         Some("shot") => probe::shot(&args[1..]),
         Some("panel") => open_panel(&args[1..]),
+        Some("config") => config::run(&args[1..]),
         Some("uia") if args.len() == 2 => uia_dump(&args[1]),
         Some("judge") if args.len() == 2 => judge_file(&args[1]),
         Some("w1") => w1_file(&args[1..]),
@@ -119,6 +144,7 @@ fn main() {
                 "使い方: kasane [--engine deepl|claude|sarashina|azure|local|local-npu|local-quality|local-light]   ホットキーで窓を選ぶ（既定は操作パネルの設定、無ければ deepl）\n\
                  \x20      kasane selftest     自前の窓で自動テスト\n\
                  \x20      kasane selftest-capture [出力フォルダ]   自前の窓で取り込みと除外を検証\n\
+                 \x20      kasane render <入力> <出力> [--engine 名前] [--settings ファイル]   画像・動画を訳す\n\
                  \x20      kasane uia <題名>   題名にその文字を含む窓から UIA で読んだ文字を表示する\n\
                  \x20      kasane k2 <題名>    題名にその文字を含む窓の文字の行を、K2（NPU）で見つけて表示する\n\
                  \x20      kasane k2 bench [BMP] [--model ファイル] [--sessions 1,2] [--repeat N] [--all]   K2 の NPU の速さを測る"
@@ -129,22 +155,32 @@ fn main() {
     std::process::exit(code);
 }
 
-/// 操作パネル（Godot、panel/）を開く。Godot は PATH の `godot`（Steam 版を起動する godot.cmd）を使う。
 /// 操作パネルを開いて、待たずに戻る（`kasane panel [--page engine] [--godot]`）。
 /// WinUI のパネル（`panel-winui/`）の exe を探して開く。探す順: 環境変数 `KASANE_PANEL` が exe を指していればそれ、
-/// このリポジトリの `panel-winui` の Release、Debug のビルド。どれも無ければビルドの仕方を出して、前の Godot のパネルを
+/// いまの exe のフォルダーから親へ探した `panel-winui` の Release、Debug、ビルド元の同じ場所。
+/// どれも無ければビルドの仕方を出して、前の Godot のパネルを
 /// 開く。`--godot` か、`KASANE_PANEL` が Godot のプロジェクト（project.godot のあるフォルダー）なら Godot のパネル。
 /// ほかの引数（`--page engine` など）は WinUI のパネルにそのまま渡す。
 fn open_panel(args: &[String]) -> i32 {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let executable = std::env::current_exe().ok();
+    let roots = panel_path::roots(executable.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")));
     let env = std::env::var("KASANE_PANEL").ok().filter(|v| !v.is_empty());
     let godot_dir = env
         .as_deref()
         .filter(|v| Path::new(v).join("project.godot").is_file())
         .map(str::to_string)
-        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "\\panel").to_string());
+        .unwrap_or_else(|| {
+            roots
+                .iter()
+                .map(|root| root.join("panel"))
+                .find(|dir| dir.join("project.godot").is_file())
+                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("panel"))
+                .to_string_lossy()
+                .into_owned()
+        });
     let open_godot = |why: Option<&str>| -> i32 {
         if let Some(why) = why {
             eprintln!("{why}");
@@ -168,17 +204,12 @@ fn open_panel(args: &[String]) -> i32 {
     if godot {
         return open_godot(None);
     }
-    let build = |kind: &str| -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("panel-winui\\bin\\x64\\{kind}\\net10.0-windows10.0.19041.0\\win-x64\\kasane-panel.exe"))
-    };
     let exe = env
         .as_deref()
         .filter(|v| v.to_ascii_lowercase().ends_with(".exe"))
         .map(PathBuf::from)
-        .into_iter()
-        .chain([build("Release"), build("Debug")])
-        .find(|p| p.is_file());
+        .filter(|p| p.is_file())
+        .or_else(|| panel_path::winui(&roots));
     let Some(exe) = exe else {
         return open_godot(Some(
             "WinUI の操作パネルがビルドされていません。前の Godot のパネルを開きます。\n\
@@ -203,11 +234,14 @@ fn translate_cli(name: &str, texts: &[String]) -> i32 {
         }
     };
     let ready = started.elapsed().as_secs_f64() * 1000.0;
+    // 元の言語は環境変数 KASANE_SOURCE_LANG（ko・zh-Hans・zh-Hant。無ければ英語）
+    let source = std::env::var("KASANE_SOURCE_LANG").ok().and_then(|v| lang::Source::parse(&v)).unwrap_or_default();
     let req = engine::Request {
         process: "kasane.exe".into(),
         title: "kasane translate".into(),
         kind: "desktop",
         context: true,
+        source,
         blocks: texts
             .iter()
             .enumerate()
@@ -249,18 +283,27 @@ fn translate_cli(name: &str, texts: &[String]) -> i32 {
 
 /// 題名に `part` を含む窓から、UIA で読める文字を表示する（読み取りの確認用）。
 /// BMP（24・32 ビット。`kasane shot` が書く物）を、上から下の BGRA にする。
-fn read_bmp(path: &str) -> Option<(Vec<u8>, usize, usize)> {
+fn read_bmp(path: impl AsRef<std::path::Path>) -> Option<(Vec<u8>, usize, usize)> {
     let b = std::fs::read(path).ok()?;
+    if b.len() < 54 || &b[..2] != b"BM" {
+        return None;
+    }
     let u32at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
     let (offset, w, h, bpp) =
         (u32at(10) as usize, u32at(18) as i32, u32at(22) as i32, u16::from_le_bytes([b[28], b[29]]));
-    let (w, top_down, h) = (w as usize, h < 0, h.unsigned_abs() as usize);
-    let bytes = bpp as usize / 8;
-    if bytes != 3 && bytes != 4 {
+    let header = u32at(14) as usize;
+    if header < 40 || offset < header.checked_add(14)? || w <= 0 || h == 0 || &b[26..28] != [1, 0]
+        || !matches!((bpp, u32at(30)), (24 | 32, 0) | (32, 3))
+    {
         return None;
     }
-    let stride = (w * bytes).div_ceil(4) * 4;
-    let mut out = vec![255u8; w * h * 4];
+    let (w, top_down, h) = (w as usize, h < 0, h.unsigned_abs() as usize);
+    let bytes = bpp as usize / 8;
+    let stride = w.checked_mul(bytes)?.div_ceil(4).checked_mul(4)?;
+    if offset.checked_add(stride.checked_mul(h)?)? > b.len() {
+        return None;
+    }
+    let mut out = vec![255u8; w.checked_mul(h)?.checked_mul(4)?];
     for y in 0..h {
         let src = offset + stride * if top_down { y } else { h - 1 - y };
         for x in 0..w {
@@ -782,6 +825,7 @@ fn k2_dump(part: &str) -> i32 {
                             clip: None,
                             guard: Vec::new(),
                             words: Vec::new(),
+                            inline_color: None,
                             hints: Vec::new(),
                         })
                         .collect();
@@ -878,6 +922,19 @@ fn uia_dump(part: &str) -> i32 {
 /// 既定の翻訳エンジン（操作パネルの設定も、起動のときの指定も無いとき）。
 const DEFAULT_ENGINE: &str = "deepl";
 
+/// 設定にエンジンが無いとき（初めて起動した PC）: DeepL の鍵があれば deepl、無くて local-light のモデルがあれば
+/// local-light（鍵なしで訳せる。配る形に同梱する）、どちらも無ければ deepl（使えない理由を操作パネルに出し、訳さずに
+/// 動き続ける）。
+fn first_engine() -> String {
+    if net::user_env("DEEPL_API_KEY").is_some() {
+        DEFAULT_ENGINE.into()
+    } else if local::light_ready() {
+        "local-light".into()
+    } else {
+        DEFAULT_ENGINE.into()
+    }
+}
+
 /// 操作パネルとのやり取りを見る間隔（ms）。
 const TICK_MS: u32 = 250;
 
@@ -938,14 +995,23 @@ fn run_app(engine: Option<&str>) -> i32 {
     }
     let settings_seen = panel::settings_mtime();
     panel::set_options(panel::load_options());
-    let engine_name = engine.map(str::to_string).or_else(panel::engine).unwrap_or_else(|| DEFAULT_ENGINE.into());
-    let translator = match pipeline::Translator::start(&engine_name) {
-        Ok(t) => t,
+    // 速さの設定（全力・低遅延）を起動したときにも当てる（前は設定のファイルが変わったときだけで、起動し直すと
+    // 「パフォーマンス優先」が入っていても優先度は「ふつう」のままだった）
+    crate::lag::apply(&panel::options());
+    let engine_name = engine.map(str::to_string).or_else(panel::engine).unwrap_or_else(first_engine);
+    // 使えなければ（鍵が無い・モデルが無い）、訳さずに動き続ける。理由は操作パネルに出し、選び直せば切り替わる
+    let (translator, engine_error) = match pipeline::Translator::start(&engine_name) {
+        Ok(t) => (t, None),
         Err(e) => {
-            eprintln!("翻訳エンジン {engine_name} を使えません: {e}");
-            return 1;
+            eprintln!(
+                "翻訳エンジン {engine_name} を使えません: {e}。訳さずに動き続けます（操作パネルの「翻訳エンジン」で選び直すか、鍵を入れてください）"
+            );
+            let reason = format!("{engine_name}: {e}");
+            (pipeline::Translator::unavailable(&reason), Some(reason))
         }
     };
+    // 低遅延なら、下訳の係を先に立てておく（最初の文までにモデルを読む）
+    translator.sync_draft();
     let tm = Arc::new(Mutex::new(tm::Tm::open()));
     println!(
         "kasane: 訳したい窓にカーソルを置いて Ctrl+Alt+T（もう一度で解除）、やり直しは Ctrl+Alt+R。翻訳は {}、翻訳メモリ {} 件。終了は Ctrl+C。",
@@ -962,7 +1028,7 @@ fn run_app(engine: Option<&str>) -> i32 {
         // 起動前に置かれていた頼みごとは実行しない
         command_seen: panel::command().map(|(id, _)| id),
         switching: None,
-        engine_error: None,
+        engine_error,
         status_written: None,
         auto: HashMap::new(),
         above_seen: Vec::new(),
@@ -982,7 +1048,12 @@ fn run_app(engine: Option<&str>) -> i32 {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             match msg.message {
                 WM_INPUT => {
-                    if let Some(target) = clicks.as_mut().and_then(|c| c.on_input(msg.lParam, msg.time)) {
+                    if let Some(target) = clicks.as_mut().and_then(|c| {
+                        let mut targets = None;
+                        c.on_input(msg.lParam, msg.time, |target| {
+                            targets.get_or_insert_with(|| app.readers.targets()).contains(&target)
+                        })
+                    }) {
                         app.refresh_target(target);
                     }
                     DispatchMessageW(&msg);
@@ -1143,6 +1214,8 @@ impl App {
                 if new.scale != old.scale
                     || new.match_original_size != old.match_original_size
                     || new.tilted_text != old.tilted_text
+                    || new.temporal_ground != old.temporal_ground
+                    || new.stake_keep != old.stake_keep
                     || new.fit != old.fit
                     || new.style != old.style
                     || new.shape != old.shape
@@ -1157,8 +1230,20 @@ impl App {
                     self.overlays.set_excluded_all(!new.capture);
                     println!("録画・スクリーンショットに訳を{}", if new.capture { "写します" } else { "写しません" });
                 }
+                let source_changed = new.source_lang != old.source_lang;
+                let inline_color_changed =
+                    inline_color::enabled_for(new.inline_color) != inline_color::enabled_for(old.inline_color);
+                if source_changed {
+                    println!("読む言語: {}", new.source_lang.name());
+                }
+                // 言語と文中の採色は OCR 結果から作るため、現在の窓を読み直す。
+                if source_changed || inline_color_changed {
+                    self.refresh_all();
+                }
             }
-            crate::lag::apply_all_out(panel::options().all_out);
+            crate::lag::apply(&panel::options());
+            // 低遅延の下訳の係を、設定に合わせて立てる・止める（最初の依頼までにモデルを読んでおく）
+            self.translator.sync_draft();
             // エンジンは、切り替えの途中でなければ切り替える
             if self.switching.is_none() {
                 self.settings_seen = mtime;
@@ -1180,6 +1265,11 @@ impl App {
                         self.refresh_all();
                     }
                     "quit" => unsafe { PostQuitMessage(0) },
+                    // 操作パネルで API キーを入れた: 設定のエンジンを作り直す（鍵が無くて使えなかった・前の鍵のまま、を直す）
+                    "reload_engine" if self.switching.is_none() => {
+                        self.settings_seen = panel::settings_mtime();
+                        self.switch_engine(panel::engine().unwrap_or_else(first_engine));
+                    }
                     other => println!("操作パネルからの知らない頼みごと: {other}"),
                 }
             }

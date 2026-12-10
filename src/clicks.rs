@@ -4,7 +4,7 @@
 //! 横取りしないので、kasane が忙しくても、マウスの動きや相手のアプリの右クリックは遅れない（全体のマウスの
 //! フック `WH_MOUSE_LL` は、kasane の返事が遅いとシステム全体のマウスが引っかかる）。
 //! ダブルクリックの判定はシステムの設定（間隔 `GetDoubleClickTime`、ずれ `SM_CXDOUBLECLK`）に合わせる。
-//! 前にある窓の上で 2 回押したときだけ数える（前の窓 = ユーザーが今使っている窓）。
+//! 標準では前にある窓の上で数える。設定を入れると、カーソルの下の翻訳対象（またはその所有窓）で数える。
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -16,9 +16,18 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    RegisterClassExW, WindowFromPoint, GA_ROOT, HWND_MESSAGE, RI_MOUSE_RIGHT_BUTTON_DOWN, SM_CXDOUBLECLK,
-    SM_CYDOUBLECLK, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
+    RegisterClassExW, WindowFromPoint, GA_ROOT, GA_ROOTOWNER, HWND_MESSAGE, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL,
+    SM_CXDOUBLECLK, SM_CYDOUBLECLK, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
 };
+
+/// ホイールの段（時刻 ms・段の量・前の窓）。杭の影の記録（stake_shadow.rs）が取り出す（記録だけ。探す所には使わない）。
+/// 取り出されなければ 1000 件で止める。
+static WHEEL: std::sync::Mutex<Vec<(u64, i32, isize)>> = std::sync::Mutex::new(Vec::new());
+
+/// 溜まったホイールの段を取り出す。
+pub fn take_wheel() -> Vec<(u64, i32, isize)> {
+    WHEEL.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+}
 
 /// 右ボタンを押した 1 回（押した先の窓・位置・時刻）。
 #[derive(Clone, Copy)]
@@ -54,6 +63,18 @@ impl RightClickTracker {
 pub struct RightDoubleClick {
     _sink: HWND,
     clicks: RightClickTracker,
+    without_focus: bool,
+}
+
+/// ポインターの下を優先し、その窓に訳が無いときだけ所有窓を使う。
+fn translated_target(under: isize, owner: isize, mut translating: impl FnMut(isize) -> bool) -> Option<isize> {
+    if under != 0 && translating(under) {
+        Some(under)
+    } else if owner != 0 && owner != under && translating(owner) {
+        Some(owner)
+    } else {
+        None
+    }
 }
 
 impl RightDoubleClick {
@@ -87,13 +108,13 @@ impl RightDoubleClick {
             // 汎用デスクトップのマウス（usage page 1、usage 2）
             let device = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: sink };
             RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32)?;
-            Ok(Self { _sink: sink, clicks: RightClickTracker::default() })
+            Ok(Self { _sink: sink, clicks: RightClickTracker::default(), without_focus: false })
         }
     }
 
-    /// `WM_INPUT`（`lparam` と、メッセージの時刻 `time`）を見る。前にある窓の上で右ボタンをダブルクリックしたら、
-    /// その窓（いちばん上の親）を返す。メッセージは呼び出し側で、いつもどおり DispatchMessage に渡すこと。
-    pub fn on_input(&mut self, lparam: LPARAM, time: u32) -> Option<isize> {
+    /// `WM_INPUT` を見て、右ボタンをダブルクリックした窓を返す。
+    /// メッセージは呼び出し側で、いつもどおり DispatchMessage に渡すこと。
+    pub fn on_input(&mut self, lparam: LPARAM, time: u32, translating: impl FnMut(isize) -> bool) -> Option<isize> {
         unsafe {
             let mut input = RAWINPUT::default();
             let mut size = std::mem::size_of::<RAWINPUT>() as u32;
@@ -109,18 +130,41 @@ impl RightDoubleClick {
                 return None;
             }
             let flags = u32::from(input.data.mouse.Anonymous.Anonymous.usButtonFlags);
+            if flags & RI_MOUSE_WHEEL != 0 {
+                let delta = input.data.mouse.Anonymous.Anonymous.usButtonData as i16 as i32;
+                let front = GetAncestor(GetForegroundWindow(), GA_ROOT).0 as isize;
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                if let Ok(mut v) = WHEEL.lock() {
+                    if v.len() < 1000 {
+                        v.push((ms, delta, front));
+                    }
+                }
+            }
             if flags & RI_MOUSE_RIGHT_BUTTON_DOWN == 0 {
                 return None;
             }
             let mut p = POINT::default();
             GetCursorPos(&mut p).ok()?;
-            let front = GetAncestor(GetForegroundWindow(), GA_ROOT);
             let under = GetAncestor(WindowFromPoint(p), GA_ROOT);
-            if front.is_invalid() || under != front {
+            let without_focus = crate::panel::right_click_without_focus();
+            if self.without_focus != without_focus {
+                self.clicks = RightClickTracker::default();
+                self.without_focus = without_focus;
+            }
+            let target = if without_focus {
+                let owner = GetAncestor(under, GA_ROOTOWNER);
+                translated_target(under.0 as isize, owner.0 as isize, translating)
+            } else {
+                let front = GetAncestor(GetForegroundWindow(), GA_ROOT);
+                (!front.is_invalid() && under == front).then_some(front.0 as isize)
+            };
+            let Some(target) = target else {
                 self.clicks = RightClickTracker::default();
                 return None;
-            }
-            let click = RightClick { target: front.0 as isize, x: p.x, y: p.y, time };
+            };
+            let click = RightClick { target, x: p.x, y: p.y, time };
             let (width, height) = (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK));
             let double = self.clicks.down(click, GetDoubleClickTime(), width, height);
             if double && std::env::var_os("KASANE_DEBUG").is_some() {
@@ -141,6 +185,15 @@ mod tests {
 
     fn click(target: isize, x: i32, y: i32, time: u32) -> RightClick {
         RightClick { target, x, y, time }
+    }
+
+    #[test]
+    fn uses_the_translated_window_under_the_pointer_or_its_owner() {
+        let translating = |window| [10, 20].contains(&window);
+        assert_eq!(translated_target(20, 10, translating), Some(20));
+        assert_eq!(translated_target(30, 10, translating), Some(10));
+        assert_eq!(translated_target(40, 50, translating), None);
+        assert_eq!(translated_target(0, 0, translating), None);
     }
 
     #[test]

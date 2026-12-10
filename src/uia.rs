@@ -56,6 +56,7 @@ pub struct UiaBlock {
     /// OCR の語の箱（`lines` と同じ座標）と、2 人の読み（OCR と R1）が位置で合ったか（設計 wave3 §1）。OCR で読んだ
     /// 物だけ（ほかは空）。出している訳を、あとの読みで差し替えてよいかを決めるのに使う（§1.1: 確かな語が増えたとき）
     pub words: Vec<(Rect, bool)>,
+    pub inline_color: Option<crate::inline_color::SourceColors>,
 }
 
 impl UiaBlock {
@@ -90,6 +91,7 @@ impl UiaBlock {
     pub fn raster_kind_changed(&self, next: &Self) -> bool {
         self.font != next.font
             || self.fg != next.fg
+            || !crate::inline_color::same_colors(self.inline_color, next.inline_color)
             || self.ocr != next.ocr
             || self.lines.len() != next.lines.len()
             || self.guard.is_empty() != next.guard.is_empty()
@@ -129,20 +131,31 @@ impl UiaBlock {
             return true;
         }
         let (a, b) = (self.bounds(), next.bounds());
-        let tolerance = if self.ocr { 1.0f32.max(a.h as f32 / self.lines.len().max(1) as f32 * 0.04) } else { 0.5 };
+        let line_h = a.h as f32 / self.lines.len().max(1) as f32;
+        let tolerance = if self.ocr { 1.0f32.max(line_h * 0.04) } else { 0.5 };
+        // 杭の段 2（`stake_keep`）: OCR の箱は読むたびに数 px ゆれる（動く背景の上の半透明の字では、幅 ±4 px・高さ ±3 px
+        // がふつう。試しの動画 tools/moving-ground-replay.py で、組み直しの 6 割がこの幅の違いだけ。組み直すたびに訳が
+        // 描き直され、大きさが跳ねた）。同じ文なら、このくらいの違いでは組み直さない
+        let jitter = self.ocr && crate::panel::stake_keep();
+        let tol_w = |w: i32| if jitter { (w as f32 * 0.08).max(4.0) } else { tolerance };
+        let tol_h = if jitter { (line_h * 0.2).max(3.0) } else { tolerance };
         let differs = |x: f32, y: f32| (x - y).abs() > tolerance;
+        let beyond = |x: f32, y: f32, tol: f32| (x - y).abs() > tolerance.max(tol);
         if self.lines.iter().zip(&next.lines).any(|(x, y)| {
-            differs(x.w as f32, y.w as f32)
-                || differs(x.h as f32, y.h as f32)
-                || differs((x.x - a.x) as f32, (y.x - b.x) as f32)
-                || differs((x.y - a.y) as f32, (y.y - b.y) as f32)
+            beyond(x.w as f32, y.w as f32, tol_w(x.w))
+                || beyond(x.h as f32, y.h as f32, tol_h)
+                || beyond((x.x - a.x) as f32, (y.x - b.x) as f32, tol_h)
+                || beyond((x.y - a.y) as f32, (y.y - b.y) as f32, tol_h)
         }) {
             return true;
         }
         let tilted = crate::panel::options().tilted_text;
         self.hints.iter().zip(&next.hints).any(|(old, new)| {
             let (Some(old), Some(new)) = (old, new) else { return false };
-            if (old.x_height - new.x_height).abs() > 0.5f32.max(old.x_height * 0.04) {
+            // The detector can alternate between adjacent height estimates (~1.4 px)
+            // for the same menu row. Box dimensions above still detect an actual resize.
+            let height_noise = if self.ocr { (0.08 * old.x_height).clamp(1.5, 2.5) } else { 0.5f32.max(old.x_height * 0.04) };
+            if (old.x_height - new.x_height).abs() > height_noise {
                 return true;
             }
             // 四隅の向きと大きさは、傾けて描くとき（開発用の `tilted_text`）だけ絵に効く。ふだんは見ない: 小さな字
@@ -187,7 +200,7 @@ impl UiaBlock {
 /// UIA を読む係（別のスレッド）。読み取りのスレッドは結果を待たずに見張りを続ける（UIA が 1 回 0.9 秒かかる窓で、
 /// 見張りが 15 秒のうち 11 秒止まり、訳が動く字に付いていかなかった: 7 Days、2026-10-31）。
 pub struct Worker {
-    jobs: std::sync::mpsc::Sender<(isize, Rect, bool)>,
+    jobs: std::sync::mpsc::Sender<(isize, Rect, bool, crate::lang::Source)>,
     done: std::sync::mpsc::Receiver<(Rect, std::result::Result<Scan, String>, std::time::Duration)>,
     /// 頼んで、まだ受け取っていない
     busy: bool,
@@ -198,7 +211,7 @@ pub struct Worker {
 impl Worker {
     /// 係のスレッドを始める（その中で UIA を作る）。
     pub fn start() -> std::result::Result<Self, String> {
-        let (jobs, rx) = std::sync::mpsc::channel::<(isize, Rect, bool)>();
+        let (jobs, rx) = std::sync::mpsc::channel::<(isize, Rect, bool, crate::lang::Source)>();
         let (tx, done) = std::sync::mpsc::channel();
         let (ok_tx, ok_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -214,7 +227,8 @@ impl Worker {
                         return;
                     }
                 };
-                for (h, frame, prefetch) in rx {
+                for (h, frame, prefetch, source) in rx {
+                    SOURCE.with(|s| s.set(source));
                     let t = Instant::now();
                     let r = uia.scan_with_prefetch(HWND(h as *mut _), frame, prefetch).map_err(|e| e.to_string());
                     if tx.send((frame, r, t.elapsed())).is_err() {
@@ -227,9 +241,10 @@ impl Worker {
         Ok(Self { jobs, done, busy: false, ready: None })
     }
 
-    /// 読んでいなければ、窓 `h`（枠 `frame`）を読むよう頼む（待たない）。
-    pub fn request(&mut self, h: HWND, frame: Rect, prefetch: bool) {
-        if !self.busy && self.ready.is_none() && self.jobs.send((h.0 as isize, frame, prefetch)).is_ok() {
+    /// 読んでいなければ、窓 `h`（枠 `frame`）を読むよう頼む（待たない）。`source` は窓の読む言語（訳す文の決まり:
+    /// `lang::source_line`）。
+    pub fn request(&mut self, h: HWND, frame: Rect, prefetch: bool, source: crate::lang::Source) {
+        if !self.busy && self.ready.is_none() && self.jobs.send((h.0 as isize, frame, prefetch, source)).is_ok() {
             self.busy = true;
         }
     }
@@ -241,6 +256,10 @@ impl Worker {
             self.ready = Some(r);
         }
         self.ready.is_some()
+    }
+
+    pub fn pending(&self) -> bool {
+        self.busy
     }
 
     /// 届いた結果を受け取る。
@@ -410,6 +429,7 @@ impl Uia {
                     clip: documents.iter().find(|d| contains_center(**d, r)).copied(),
                     guard: Vec::new(),
                     words: Vec::new(),
+                    inline_color: None,
                     hints: Vec::new(),
                 });
             }
@@ -499,6 +519,7 @@ impl Uia {
                         clip: Some(view),
                         guard: Vec::new(),
                         words: Vec::new(),
+                        inline_color: None,
                         hints: Vec::new(),
                     });
                 }
@@ -525,6 +546,7 @@ impl Uia {
                                 clip: None,
                                 guard: Vec::new(),
                                 words: Vec::new(),
+                                inline_color: None,
                                 hints: Vec::new(),
                             });
                         }
@@ -594,6 +616,7 @@ impl Uia {
                 clip: Some(view),
                 guard: Vec::new(),
                 words: Vec::new(),
+                inline_color: None,
                 hints: Vec::new(),
             });
         }
@@ -683,9 +706,15 @@ fn role_of(t: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
     })
 }
 
-/// 訳す価値があるか: 英字を含み、すでに日本語ではなく、長すぎない。
+thread_local! {
+    /// この係が読んでいる窓の、読む言語（`Worker::request` で頼まれるたびに入れる。ほかのスレッドからの読みは英語）
+    static SOURCE: std::cell::Cell<crate::lang::Source> = const { std::cell::Cell::new(crate::lang::Source::En) };
+}
+
+/// 訳す価値があるか: 英字を含み、すでに日本語ではなく、長すぎない。読む言語が韓国語・中国語の窓では、その言語の文
+/// （ハングル・かなの無い漢字のある文）も（`lang::source_line`）。
 fn worth_translating(text: &str) -> bool {
-    english_line(text) && text.chars().count() <= MAX_CHARS as usize
+    crate::lang::source_line(text, SOURCE.with(|s| s.get())) && text.chars().count() <= MAX_CHARS as usize
 }
 
 /// 英語の行か（訳す物か）: 引用符・かっこの中（英文の中に引いた日本語: `The sword "村正" is legendary`）を除き、
@@ -944,6 +973,7 @@ mod hint_tests {
             clip: None,
             guard: Vec::new(),
             words: Vec::new(),
+            inline_color: None,
             hints: vec![Some(LineHint {
                 bounds: r,
                 x_height: 10.0,
@@ -976,6 +1006,8 @@ mod hint_tests {
         let mut noisy = b.clone();
         noisy.lines[0].h += 1;
         noisy.hints[0].as_mut().unwrap().x_height += 0.4;
+        assert!(!b.raster_changed(&noisy));
+        noisy.hints[0].as_mut().unwrap().x_height = b.hints[0].unwrap().x_height + 1.4;
         assert!(!b.raster_changed(&noisy));
         noisy.lines[0].h += 1;
         assert!(b.raster_changed(&noisy));
@@ -1010,6 +1042,7 @@ mod hint_tests {
             clip: None,
             guard: Vec::new(),
             words: Vec::new(),
+            inline_color: None,
             hints: vec![Some(LineHint { bounds: r, geometry: None, x_height: 5.0 }), None],
         };
         b.move_lines(3, -4);
@@ -1058,6 +1091,7 @@ mod tests {
                 clip: None,
                 guard: Vec::new(),
                 words: Vec::new(),
+                inline_color: None,
                 hints: Vec::new(),
             },
             UiaBlock {
@@ -1071,6 +1105,7 @@ mod tests {
                 clip: None,
                 guard: Vec::new(),
                 words: Vec::new(),
+                inline_color: None,
                 hints: Vec::new(),
             },
         ];

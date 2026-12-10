@@ -357,7 +357,75 @@ pub fn digit_runs(text: &str) -> Vec<String> {
 /// （3 桁ごとの「,」は外し、`:` `/` `.` で分け、頭の 0 は外す: 「09:37」→ 9・37）が、どれも訳の中にある（同じ数だけ）か。
 /// 並ぶ順は見ない（日付・時刻は和文で順が変わる: 「Nov 14, 2026」→「2026年11月14日」、「09:37」→「9時37分」）。
 /// 訳にだけある数（月の名前が数になる）はかまわない。全角の数字・記号は半角にしてから比べる。
+/// 桁の語で言い換えた数は、値で比べる（「3 billion」→「30億」、「150k」→「15万」、「1.5 million」→「150万」: 前は
+/// 「3」が訳に無いとみなして、正しい訳を捨て、英語のまま残していた。2026-12-07 の Web ページの見出し）。
 pub fn numbers_kept(src: &str, ja: &str) -> bool {
+    let (scaled, rest) = scaled_numbers(src);
+    if scaled.is_empty() {
+        return digits_kept(src, ja) || values_kept(src, ja);
+    }
+    // 桁の語の付いた数は値で（「3 billion」→「3万」は、数字の並びでは「3」が残って見える）、ほかの数はこれまでどおり
+    // 数字の並びで比べる（OCR が「15th」を「1 5th」と読んでも、並びなら「15」になる。値で比べると 1 と 5 になり、
+    // 段落ごと訳を捨てていた: 2026-12-07 の Web ページ）
+    let mut have = number_values(ja).0;
+    let values_ok = scaled.into_iter().all(|n| match have.iter().position(|h| *h == n) {
+        Some(i) => {
+            have.swap_remove(i);
+            true
+        }
+        None => false,
+    });
+    values_ok && digits_kept(&rest, ja)
+}
+
+/// 英語の桁の語の付いた数の値（`number_values` の決まり）と、その数を除いた残りの文。
+fn scaled_numbers(src: &str) -> (Vec<i128>, String) {
+    let chars: Vec<char> = src.chars().collect();
+    let unit_en = |w: &str| match w {
+        "k" | "K" | "thousand" | "thousands" => Some(1e3),
+        "M" | "mn" | "million" | "millions" => Some(1e6),
+        "B" | "bn" | "billion" | "billions" => Some(1e9),
+        "T" | "tn" | "trillion" | "trillions" => Some(1e12),
+        _ => None,
+    };
+    let (mut values, mut rest) = (Vec::new(), String::new());
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() || (i > 0 && (chars[i - 1].is_ascii_digit() || chars[i - 1] == '.')) {
+            rest.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = i;
+        while j < chars.len()
+            && (chars[j].is_ascii_digit()
+                || (matches!(chars[j], ',' | '.') && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit())))
+        {
+            j += 1;
+        }
+        let num: String = chars[start..j].iter().filter(|c| **c != ',').collect();
+        let mut k = j;
+        while k < chars.len() && chars[k] == ' ' {
+            k += 1;
+        }
+        let word: String = chars[k..].iter().take_while(|c| c.is_ascii_alphabetic()).collect();
+        match (num.parse::<f64>(), unit_en(&word)) {
+            (Ok(n), Some(u)) => {
+                values.push((n * u).round() as i128);
+                i = k + word.chars().count();
+            }
+            _ => {
+                rest.extend(&chars[start..j]);
+                i = j;
+            }
+        }
+    }
+    (values, rest)
+}
+
+/// `numbers_kept` の、数字の並びで比べる方。
+fn digits_kept(src: &str, ja: &str) -> bool {
     fn numbers(text: &str) -> Vec<String> {
         let half: String = text
             .chars()
@@ -394,6 +462,107 @@ pub fn numbers_kept(src: &str, ja: &str) -> bool {
         }
         None => false,
     })
+}
+
+/// `numbers_kept` の、値で比べる方: 原文の数の値（英語の桁の語 k・thousand・million・mn・M・billion・bn・B・
+/// trillion・tn を掛けた値）が、どれも訳の数の値（千・万・億・兆を掛け、「3億5000万」のように続く物は足した値）に
+/// ある（同じ数だけ）か。
+fn values_kept(src: &str, ja: &str) -> bool {
+    let mut have = number_values(ja).0;
+    let want = number_values(src).0;
+    !want.is_empty()
+        && want.into_iter().all(|n| match have.iter().position(|h| *h == n) {
+            Some(i) => {
+                have.swap_remove(i);
+                true
+            }
+            None => false,
+        })
+}
+
+/// 文の中の数の値（桁の語・桁の字を掛けた値。小数は値にしてから整数に丸める）と、英語の桁の語があったか。
+fn number_values(text: &str) -> (Vec<i128>, bool) {
+    let half: Vec<char> = text
+        .chars()
+        .map(|c| match c {
+            '\u{ff10}'..='\u{ff19}' | '\u{ff0c}' | '\u{ff0e}' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+            c => c,
+        })
+        .collect();
+    let unit_ja = |c: char| match c {
+        '千' => Some(1e3),
+        '万' => Some(1e4),
+        '億' => Some(1e8),
+        '兆' => Some(1e12),
+        _ => None,
+    };
+    let unit_en = |w: &str| match w {
+        "k" | "K" | "thousand" | "thousands" => Some(1e3),
+        // 小文字 1 字の m・b・t は単位（メートル・トン）のことが多いので、桁の語とみなさない
+        "M" | "mn" | "million" | "millions" => Some(1e6),
+        "B" | "bn" | "billion" | "billions" => Some(1e9),
+        "T" | "tn" | "trillion" | "trillions" => Some(1e12),
+        _ => None,
+    };
+    let mut out: Vec<i128> = Vec::new();
+    let mut scaled = false;
+    // 和文の「3億5000万」: 前の桁の字のすぐあとに続く、より小さい桁の数は足す
+    let mut acc: Option<(f64, f64, usize)> = None; // (値, 最後の桁, 終わった位置)
+    let mut i = 0;
+    while i < half.len() {
+        if !half[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut num = String::new();
+        let mut dot = false;
+        while i < half.len() {
+            let c = half[i];
+            if c.is_ascii_digit() {
+                num.push(c);
+            } else if c == ',' && half[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count() == 3 {
+                // 3 桁ごとの「,」
+            } else if c == '.' && !dot && half.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                dot = true;
+                num.push('.');
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        let Ok(n) = num.parse::<f64>() else { continue };
+        // 桁の字・桁の語（空白をはさんでよい）
+        let mut j = i;
+        while j < half.len() && half[j] == ' ' {
+            j += 1;
+        }
+        let mut unit = 1.0;
+        if let Some(u) = half.get(i).copied().and_then(unit_ja) {
+            unit = u;
+            i += 1;
+        } else {
+            let word: String = half[j..].iter().take_while(|c| c.is_ascii_alphabetic()).collect();
+            if let Some(u) = unit_en(&word) {
+                unit = u;
+                scaled = true;
+                i = j + word.chars().count();
+            }
+        }
+        let value = n * unit;
+        match acc {
+            Some((total, last, end)) if end == start && unit < last => acc = Some((total + value, unit, i)),
+            Some((total, _, _)) => {
+                out.push(total.round() as i128);
+                acc = Some((value, unit, i));
+            }
+            None => acc = Some((value, unit, i)),
+        }
+    }
+    if let Some((total, _, _)) = acc {
+        out.push(total.round() as i128);
+    }
+    (out, scaled)
 }
 
 /// 画面の札によく出る 1〜2 語の英語の、決まった訳（2026-11-16: 軽い翻訳モデルが札の語を文の語として訳した:
@@ -572,6 +741,21 @@ mod tests {
         assert!(!numbers_kept("Willpower : 95 / 100", "意志力 : 59 / 100"));
         assert!(!numbers_kept("Costs 1,200 G", "120 G かかる"));
         assert!(!numbers_kept("Increases damage by 1 after each selection.", "選ぶたびにダメージが増える。"));
+        // 桁の語で言い換えた数は、値で比べる
+        assert!(numbers_kept("3 billion people in 190+ counties have access", "190以上の国の30億人が利用できる"));
+        assert!(numbers_kept("150k Relationships", "15万件の関係"));
+        assert!(numbers_kept("1.5 million downloads", "150万ダウンロード"));
+        assert!(numbers_kept("10,000+ Resources", "1万件以上のリソース"));
+        assert!(numbers_kept("Revenue of 350 million", "3億5000万の収益"));
+        assert!(!numbers_kept("3 billion people", "3万人"));
+        assert!(!numbers_kept("150k Relationships", "150件の関係"));
+        assert!(numbers_kept("Walk 5 m to the left", "左へ5メートル歩く"));
+        // 桁の語の数は値で、ほかの数は並びで（OCR が「15th」を「1 5th」と読んだ）
+        assert!(numbers_kept(
+            "takes place on October 1 5th, accessible to 3 billion people in October of 2020",
+            "10月15日に行われ、2020年10月には30億人が利用できるように"
+        ));
+        assert!(!numbers_kept("on October 15th, 3 billion people", "10月16日に、30億人"));
     }
 
     #[test]

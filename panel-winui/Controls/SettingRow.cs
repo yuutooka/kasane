@@ -31,15 +31,48 @@ public sealed partial class SettingRow : ContentControl
     public SettingRow()
     {
         DefaultStyleKey = typeof(SettingRow);
+        SizeChanged += (_, e) => Fit(e.NewSize.Width);
     }
 
     TextBlock? _description;
+    Grid? _grid;
+    ContentPresenter? _content;
+    bool _stacked;
+
+    /// <summary>見出しと説明に残したい幅（DIP）。これより狭くなるなら、操作を説明の下に回す。</summary>
+    const double MinTextWidth = 240;
+    const double Gap = 24;
 
     protected override void OnApplyTemplate()
     {
         base.OnApplyTemplate();
         _description = GetTemplateChild("DescriptionText") as TextBlock;
+        _grid = GetTemplateChild("RowGrid") as Grid;
+        _content = GetTemplateChild("ContentPart") as ContentPresenter;
+        if (_grid is not null) RowLink.Attach(_grid);
+        _stacked = false;
         ShowDescription();
+        Fit(ActualWidth);
+    }
+
+    /// <summary>
+    /// 窓が狭くて、操作の横に見出しと説明の幅が残らないときは、操作を説明の下に置く（Windows の設定と同じ）。
+    /// 横に並べたままだと、説明が 1 字ずつ折り返して行が縦に伸びる。戻すときは少し余裕を見る（境目で行き来しない）。
+    /// </summary>
+    void Fit(double width)
+    {
+        if (_grid is null || _content is null || width <= 0) return;
+        var need = Padding.Left + Padding.Right + Gap + MinTextWidth + _content.DesiredSize.Width;
+        var stack = _stacked ? width < need + 16 : width < need;
+        if (stack == _stacked) return;
+        _stacked = stack;
+        Grid.SetRow(_content, stack ? 1 : 0);
+        Grid.SetColumn(_content, stack ? 0 : 1);
+        Grid.SetColumnSpan(_content, stack ? 2 : 1);
+        _grid.ColumnSpacing = stack ? 0 : Gap;
+        _content.HorizontalAlignment = stack ? HorizontalAlignment.Left : HorizontalContentAlignment;
+        _content.Margin = stack ? new Thickness(0, 8, 0, 0) : new Thickness(0);
+        RowLink.Refresh(_grid);
     }
 
     /// <summary>説明の無い行は、説明の行を詰める（見出しが上に寄らないように）。</summary>
@@ -100,6 +133,8 @@ public sealed partial class SettingGroup : StackPanel
                     p.BorderThickness = edge;
                     p.CornerRadius = corner;
                     foreach (var inner in p.Children.OfType<RadioButton>()) inner.CornerRadius = corner;
+                    // ラジオの行は行全体が押せる操作なので要らない。一覧・ログの欄は行ではない
+                    if (p.Tag as string != "area" && !p.Children.OfType<RadioButton>().Any()) RowLink.Attach(p);
                     break;
             }
         }

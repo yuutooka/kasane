@@ -194,9 +194,7 @@ impl Npu {
     /// DLL を読み、EP を登録し、`models` のセッションを作る（初回はモデルごとに EPContext へのコンパイルで 20 秒ほど）。
     /// 読み込めないモデルは飛ばす（1 つも読み込めなければ失敗）。
     pub fn open(models: &[PathBuf]) -> Result<Self, String> {
-        let dll = std::env::var_os("KASANE_ORT_DLL")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| crate::panel::dir().join("ort").join("onnxruntime.dll"));
+        let dll = crate::marian::ort_dll();
         if !dll.exists() {
             return Err(format!("ONNX Runtime の DLL がありません: {}", dll.display()));
         }
@@ -267,11 +265,20 @@ impl Npu {
     unsafe fn load(&self, model: &Path) -> Result<(Model, bool), String> {
         let bytes = std::fs::read(model).map_err(|e| format!("読めません: {e}"))?;
         let stem = model.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let ctx = model.with_file_name(format!("{stem}_{}_{}_ctx.onnx", self.ep_version, fingerprint(&bytes)));
+        // EPContext はその PC で作る物なので、データの置き場所の k2 に置く（同梱のモデルの隣は、入れた所なので書かない。
+        // 開発の形ではモデルもデータの置き場所にあるので、今までどおりモデルの隣）
+        let ctx_dir = if crate::panel::bundled("k2").is_some_and(|b| model.starts_with(&b)) {
+            let d = crate::panel::dir().join("k2");
+            let _ = std::fs::create_dir_all(&d);
+            d
+        } else {
+            model.parent().unwrap_or(Path::new(".")).to_path_buf()
+        };
+        let ctx = ctx_dir.join(format!("{stem}_{}_{}_ctx.onnx", self.ep_version, fingerprint(&bytes)));
         let mut compiled = false;
         if !ctx.exists() {
             // このモデルの、前の EP の版・前の中身の EPContext は使わないので消す
-            if let Ok(dir) = std::fs::read_dir(model.parent().unwrap_or(Path::new("."))) {
+            if let Ok(dir) = std::fs::read_dir(&ctx_dir) {
                 for f in dir.flatten() {
                     if is_ctx_of(&f.file_name().to_string_lossy(), &stem) {
                         let _ = std::fs::remove_file(f.path());
@@ -627,9 +634,18 @@ unsafe fn check(api: &sys::OrtApi, status: sys::OrtStatusPtr) -> Result<(), Stri
     Err(msg)
 }
 
+/// `kasane check` 用: VitisAI の EP が見つかるか（DLL と版）。
+pub fn vitisai_ep() -> Result<(PathBuf, String), String> {
+    find_vitisai()
+}
+
 /// VitisAI の EP の DLL と、その版（EPContext の名前に入れる）。
 /// Windows ML が入れる AMD NPU の EP のパッケージ（`Microsoft.WinML.AMD.NPU.EP…`）のうち、DLL があるいちばん新しい物。
 fn find_vitisai() -> Result<(PathBuf, String), String> {
+    // NPU の無い PC と同じ道を試す（配る前の確かめ用）
+    if std::env::var_os("KASANE_NO_NPU").is_some_and(|v| v != "0") {
+        return Err("KASANE_NO_NPU: NPU を使わない".into());
+    }
     if let Some(p) = std::env::var_os("KASANE_VITISAI_EP") {
         return Ok((PathBuf::from(p), "env".into()));
     }

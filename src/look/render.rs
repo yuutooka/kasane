@@ -52,6 +52,9 @@ pub struct Source<'a> {
     pub placed: bool,
     /// 和文の全角高さを英字の見かけの高さへ寄せる。
     pub match_original_size: bool,
+    /// 元の字の画素の高さの、和文の em に対する比（`lang::ink_em`: 英字は 0.71、ハングル・漢字は 0.92）。画素から見立てる
+    /// 字の大きさをこれで割る（中国語・韓国語の字を英字の比で見ると、和文が 3 割大きくなる）
+    pub ink_em: f32,
     /// 元の行数
     pub lines: usize,
     /// UIA の書体（あれば優先）と文字色（COLORREF）
@@ -79,6 +82,14 @@ pub struct Source<'a> {
     pub spill: usize,
     /// 和文を置く箱のうち、右にはみ出してよい分（px。右の空いている所まで）
     pub spill_right: usize,
+    /// 和文を置く箱のうち、左にはみ出してよい分（px）。枠を見つけて中央揃えか確かめ、中央・右揃えの訳を左へ広げ、
+    /// 枠の中へずらして収めるのに使う
+    pub spill_left: usize,
+    /// 割り付けの手ごとの重み（設定の優先度。typeset::Weights）
+    pub weights: typeset::Weights,
+    /// 揃えが分かっている（2 行以上・ボタン・左端のそろった仲間の行がある）。分からない 1 行だけ、枠の真ん中にあれば
+    /// 中央揃えとみなす
+    pub align_known: bool,
     /// ほかの行の文字の箱（取り込んだ範囲の座標）。地を不透明にしない（隣の行の英語を描き戻さない）
     pub keep_out: &'a [Bx],
     /// 地の形（四角・柔らかい縁・刷毛。architecture-next §17.2）と、刷毛の揺らぎの種
@@ -112,11 +123,19 @@ pub struct Painted {
 }
 
 /// 割り付けの費用（typeset::fit の費用に足す）。縮小は 12 x (1 − 倍率)、元より増えた行は 1 行 1.5 なので、
-/// 0.9 倍に縮める（1.2）≒ 右へ 3 em 伸ばす ≒ 下へ 1 行増やす（1.5 + 0.5）くらいの釣り合い。
-/// 右へ 1 em 伸ばすごと
-const RIGHT_COST: f32 = 0.4;
+/// 0.9 倍に縮める（1.2）≒ 横へ 3 em 広げる ≒ 下へ 1 行増やす（1.5 + 0.5）≒ 左揃えの文を 0.6 em ずらす ≒ 中央揃えの
+/// 文を 4 em ずらす くらいの釣り合い。それぞれに設定の優先度の重み（typeset::Weights）を掛ける。
+/// 元の箱より横へ 1 em 広げるごと（1 行の文は 0.4 倍）
+const WIDEN_COST: f32 = 0.4;
 /// 元の文字の箱より下へはみ出した 1 行ごと
 const DOWN_COST: f32 = 0.5;
+/// 中央揃えの文を、元の中心から 1 em ずらすごと（枠の端に近い見出しを、枠の中へ寄せる）
+const SHIFT_COST_CENTRE: f32 = 0.3;
+/// 左・右揃えの文を、元の端から 1 em ずらすごと（隣の項目と端がそろわなくなる。1.0 では、手がかりの一覧で 0.97 倍に
+/// 縮める代わりに項目を 5 px 左へずらし、一覧の左端がそろわなくなった）
+const SHIFT_COST_EDGE: f32 = 2.0;
+/// 「その場に表示」で、枠の外へ 1 em（下へは 1 行）はみ出すごと。枠の中に入る手があれば使わない
+const OVERFLOW_COST: f32 = 2.0;
 /// 和字は em のほぼ全高を使い、欧文の cap 高より大きく見える。原字サイズ優先では、この差を
 /// 実際の原字より少し小さめに補正して、狭い HUD・会話欄でも組版の余白を残す。
 const MATCH_ORIGINAL_SIZE: f32 = 0.72;
@@ -125,48 +144,69 @@ fn japanese_em(em: f32, size: f32, match_original_size: bool) -> f32 {
     em * size.clamp(0.6, 1.5) * if match_original_size { MATCH_ORIGINAL_SIZE } else { 1.0 }
 }
 
-/// 文字の箱 `inner` の右にある、地だけが続く所の右端（和文がはみ出してよい所。次の文字や線の
-/// `gap` 手前まで）。地の色は背景の推定（`bg`）と比べる。
-fn free_right(img: &Rgb, inner: Bx, gap: usize, bg: impl Fn(usize, usize) -> [f32; 3]) -> usize {
-    let (_, y0, x1, y1) = inner;
-    let w = img.w;
-    if x1 >= w || y1 > img.h {
-        return x1.min(w);
-    }
-    let ink = |x: usize| {
-        (y0..y1).any(|y| {
-            let (p, r) = (img.at(x, y), bg(x, y));
-            (0..3).map(|k| (p[k] - r[k]).abs()).sum::<f32>() > 48.0
-        })
-    };
-    match (x1 + 1..w).find(|&x| ink(x)) {
-        Some(x) => x.saturating_sub(gap).max(x1),
-        None => w,
-    }
+/// Convert the panel's source-relative minimum into a fraction of the chosen
+/// Japanese size. A floor above that size disables further shrinking.
+pub(crate) fn fit_floor(source_em: f32, chosen_em: f32, minimum: Option<f32>) -> f32 {
+    minimum.map_or(1.0, |m| (m * source_em / chosen_em).min(1.0))
 }
 
-/// 列 `x0..x1` で、行 `y_from` より下に地だけが続く所の下端（和文が下へはみ出してよい所。次の文字や線の
-/// `gap` 手前まで）。
-fn free_below(
-    img: &Rgb,
-    (x0, y_from, x1): (usize, usize, usize),
-    gap: usize,
-    bg: impl Fn(usize, usize) -> [f32; 3],
-) -> usize {
-    let h = img.h;
-    let x1 = x1.min(img.w);
-    if y_from >= h || x0 >= x1 {
-        return y_from.min(h);
+/// 枠の縁: 文字の行の高さ（`rows`）で、文字の端の列 `from` から外へ（`right` なら右、でなければ左へ）なぞり、地から
+/// 外れた最初の列（欄の縁・隣の文字・アイコン）。`img` は元の字を消した絵（字の縁の画素も地で埋めてある）。
+/// - 地は行ごとに、文字のすぐ外の画素から始める。少しずつ変わる地（グラデーション）は追いかける（隣の列との差が
+///   小さい間は基準を動かす）。基準から 3 つの色の差の和が 48 を超えたら縁。追いかけても、始めの色から 144 を超えて
+///   離れたら縁（ぼかした縁・影を、地のグラデーションとして越えない）
+/// - 取り込みの端まで地なら None（枠が見えない: 中央揃えとはみなさない）
+/// - 文字のすぐ外の画素の多くが、文字の地 `bg` と大きく違えば（文字が縁に接している）、すぐ外を縁とする
+fn face_edge(img: &Rgb, (y0, y1): (usize, usize), from: usize, right: bool, bg: [f32; 3]) -> Option<usize> {
+    let (y0, y1) = (y0.min(img.h), y1.min(img.h));
+    let cut = y1.saturating_sub(y0) / 10;
+    let lanes: Vec<usize> = (y0 + cut..y1.saturating_sub(cut)).collect();
+    let first = if right { from + 1 } else { from.checked_sub(1)? };
+    if lanes.is_empty() || first >= img.w {
+        return None;
     }
-    let ink = |y: usize| {
-        (x0..x1).any(|x| {
-            let (p, r) = (img.at(x, y), bg(x, y));
-            (0..3).map(|k| (p[k] - r[k]).abs()).sum::<f32>() > 48.0
-        })
-    };
-    match (y_from + 1..h).find(|&y| ink(y)) {
-        Some(y) => y.saturating_sub(gap).max(y_from),
-        None => h,
+    let start: Vec<[f32; 3]> = lanes.iter().map(|&y| img.at(first, y)).collect();
+    let next = |x: usize| if right { (x + 1 < img.w).then_some(x + 1) } else { x.checked_sub(1) };
+    scan(start, bg, first, next, |x, k| img.at(x, lanes[k]))
+}
+
+/// 枠の下の縁: 列 `x0..x1` で、行 `from` から下へなぞり、地から外れた最初の行（決まりは `face_edge` と同じ）。
+fn face_edge_down(img: &Rgb, (x0, x1): (usize, usize), from: usize, bg: [f32; 3]) -> Option<usize> {
+    let x1 = x1.min(img.w);
+    let first = from + 1;
+    if x0 >= x1 || first >= img.h {
+        return None;
+    }
+    let start: Vec<[f32; 3]> = (x0..x1).map(|x| img.at(x, first)).collect();
+    scan(start, bg, first, |y| (y + 1 < img.h).then_some(y + 1), |y, k| img.at(x0 + k, y))
+}
+
+/// `face_edge` のなぞり方: 筋 `k` ごとの基準 `refs` から始め、`next` で 1 列（行）ずつ進めて `at(位置, k)` と比べる。
+fn scan(
+    mut refs: Vec<[f32; 3]>,
+    bg: [f32; 3],
+    first: usize,
+    next: impl Fn(usize) -> Option<usize>,
+    at: impl Fn(usize, usize) -> [f32; 3],
+) -> Option<usize> {
+    let diff = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).sum::<f32>();
+    if refs.iter().filter(|r| diff(**r, bg) > 72.0).count() * 2 > refs.len() {
+        return Some(first);
+    }
+    let start = refs.clone();
+    let mut pos = first;
+    loop {
+        pos = next(pos)?;
+        for (k, r) in refs.iter_mut().enumerate() {
+            let p = at(pos, k);
+            let d = diff(p, *r);
+            if d > 48.0 || diff(p, start[k]) > 144.0 {
+                return Some(pos);
+            }
+            if d < 12.0 {
+                *r = p;
+            }
+        }
     }
 }
 
@@ -178,11 +218,6 @@ fn crop(img: &Rgb, (x0, y0, x1, y1): Bx) -> Rgb {
     Rgb { w: x1 - x0, h: y1 - y0, px }
 }
 
-/// 和文を置く箱の高さ（px）。
-fn inner_h_of(src: &Source) -> f32 {
-    (src.layout.3 - src.layout.1) as f32
-}
-
 pub struct Painter {
     ctx: ID2D1DeviceContext,
     dw: IDWriteFactory,
@@ -191,7 +226,12 @@ pub struct Painter {
 
 impl Painter {
     pub fn new() -> Result<Self> {
-        let d3d = create_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_d3d(D3D_DRIVER_TYPE_WARP))?;
+        // KASANE_WARP=1 なら CPU の描き手だけ（crate::gfx::warp）
+        let d3d = if crate::gfx::warp() {
+            create_d3d(D3D_DRIVER_TYPE_WARP)?
+        } else {
+            create_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_d3d(D3D_DRIVER_TYPE_WARP))?
+        };
         let dxgi: IDXGIDevice = d3d.cast()?;
         unsafe {
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -202,7 +242,12 @@ impl Painter {
     }
 
     /// 訳 `ja` で 1 ブロックを描く。縮めても・伸ばしても入らなければ None（吹き出しか英語のまま）。
+    #[cfg(test)]
     pub fn paint(&self, src: &Source, ja: &str) -> Result<Option<Painted>> {
+        self.paint_with_color(src, ja, None)
+    }
+
+    pub fn paint_with_color(&self, src: &Source, ja: &str, accent: Option<crate::inline_color::Accents>) -> Result<Option<Painted>> {
         if src.analysis.0 >= src.analysis.2
             || src.analysis.1 >= src.analysis.3
             || src.analysis.2 > src.w
@@ -210,6 +255,8 @@ impl Painter {
         {
             return Ok(None);
         }
+        // 開発用（`KASANE_TICK_DEBUG=ms`）: 段ごとの時間（遅れの内訳）
+        let mut prof = crate::lag::Prof::new();
         let full = Rgb::from_bgra(src.w, src.h, src.pixels);
         // 推し量る範囲の縁が、文字と同じ面（ボタンの面・ゲージの帯）の上にあるようにする
         let analysis = fit_analysis(&full, src.analysis, src.inner);
@@ -240,33 +287,63 @@ impl Painter {
         let mut hs: Vec<usize> = boxes.iter().map(|b| b.3.saturating_sub(b.1)).collect();
         hs.sort_unstable();
         let near = (hs[hs.len() / 2] as f32 * 0.1).round().max(2.0) as usize;
-        let mut er = erase::erase_with(&img, inner_a, 1, erase::Hint::Lines(&boxes, near));
-        let (ink, plane, sigma, _) = erase::residual_mask_lines(&img, inner_a, &boxes);
-        // 地が平らでない（絵・半透明の帯の上）: 面からの外れでは字を拾えないので、字の色から拾う
-        let in_boxes = |m: &[u8]| -> (usize, usize) {
-            let mut n = (0, 0);
-            for b in &boxes {
-                for y in b.1.min(img.h)..b.3.min(img.h) {
-                    for x in b.0.min(img.w)..b.2.min(img.w) {
-                        n = (n.0 + (m[y * img.w + x] != 0) as usize, n.1 + 1);
+        let (mut ink, plane, sigma, _) = erase::residual_mask_lines(&img, inner_a, &boxes);
+        prof.mark("mask");
+        let face = if src.ocr && boxes.len() == 1 { erase::observed_button_face(&img, inner_a) } else { None };
+        let gap_colour = face.as_ref().map_or([0.0; 3], |f| f.gap_correction(|x, y| img.at(x, y)));
+        let (local_ground, local_mask) = if let Some(face) = &face {
+            let (x0, y0, x1, y1) = face.area;
+            let mut out = img.clone();
+            let mut mask = vec![0; img.px.len()];
+            ink.fill(0);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = y * img.w + x;
+                    let expected = face.fill_colour(x, y, gap_colour, |u, v| img.at(u, v));
+                    let delta = (0..3).map(|k| (img.px[i][k] - expected[k]).abs()).fold(0.0, f32::max);
+                    if delta > 12.0 {
+                        mask[i] = 1;
+                        out.px[i] = expected;
+                        ink[i] = u8::from(delta > 26.0);
                     }
                 }
             }
-            n
-        };
-        let (found, area) = in_boxes(&ink);
-        let by_colour = if sigma > 25.0 || found * 200 < area * 3 { erase::text_colour_mask(&img, &boxes) } else { None };
-        // 字の色から拾った画素は、消す所にも足す（模様のある紙・むらのある地の上の字: 面からの外れでは字の一部しか
-        // 拾えず、「Remaining AP:」がほとんど消えずに訳の下に残った。Depersonalization 2026-11-18）
-        if let Some(colour) = &by_colour {
-            let more: Vec<u8> = er.mask.iter().zip(colour).map(|(a, b)| u8::from(*a != 0 || *b != 0)).collect();
-            if more.iter().filter(|&&v| v != 0).count() > er.mask.iter().filter(|&&v| v != 0).count() {
-                er = erase::erase_with(&img, inner_a, 1, erase::Hint::Only(&more));
+            (out, mask)
+        } else {
+            let mut er = erase::erase_with(&img, inner_a, 1, erase::Hint::Lines(&boxes, near));
+            // 地が平らでない（絵・半透明の帯の上）: 面からの外れでは字を拾えないので、字の色から拾う
+            let in_boxes = |m: &[u8]| -> (usize, usize) {
+                let mut n = (0, 0);
+                for b in &boxes {
+                    for y in b.1.min(img.h)..b.3.min(img.h) {
+                        for x in b.0.min(img.w)..b.2.min(img.w) {
+                            n = (n.0 + (m[y * img.w + x] != 0) as usize, n.1 + 1);
+                        }
+                    }
+                }
+                n
+            };
+            let (found, area) = in_boxes(&ink);
+            let by_colour = if sigma > 25.0 || found * 200 < area * 3 { erase::text_colour_mask(&img, &boxes) } else { None };
+            // 字の色から拾った画素は、消す所にも足す（模様のある紙・むらのある地の上の字: 面からの外れでは字の一部しか
+            // 拾えず、「Remaining AP:」がほとんど消えずに訳の下に残った。Depersonalization 2026-11-18）
+            if let Some(colour) = &by_colour {
+                let more: Vec<u8> = er.mask.iter().zip(colour).map(|(a, b)| u8::from(*a != 0 || *b != 0)).collect();
+                if more.iter().filter(|&&v| v != 0).count() > er.mask.iter().filter(|&&v| v != 0).count() {
+                    er = erase::erase_with(&img, inner_a, 1, erase::Hint::Only(&more));
+                }
             }
-        }
-        let ink = by_colour.unwrap_or(ink);
+            if let Some(colour) = by_colour { ink = colour; }
+            (er.out, er.mask)
+        };
         // 地の面は広い絵の座標でも使う（伸ばした先の空き具合を見るとき。面をそのまま延ばす）
         let plane_at = |x: usize, y: usize| {
+            if let Some(face) = &face {
+                let (x0, y0, x1, y1) = face.area;
+                if (ax + x0..ax + x1).contains(&x) && (ay + y0..ay + y1).contains(&y) {
+                    return face.fill_colour(x - ax, y - ay, gap_colour, |u, v| img.at(u, v));
+                }
+            }
             let (fx, fy) = (x as f32 - ax as f32, y as f32 - ay as f32);
             [0, 1, 2].map(|k| plane[k][0] + plane[k][1] * fx + plane[k][2] * fy)
         };
@@ -278,15 +355,21 @@ impl Painter {
             let lh = (1.25 * src.source_height as f32 / boxes.len() as f32).round().max(4.0) as usize;
             boxes.iter().map(|b| (b.0, b.1, b.2, b.3.min(b.1 + lh))).collect()
         };
-        let st = style::estimate_lines(&img, &ink, inner_a, &line_boxes, |x, y| plane_at(x + ax, y + ay));
+        prof.mark("erase");
+        let mut st = style::estimate_lines(&img, &ink, inner_a, &line_boxes, |x, y| plane_at(x + ax, y + ay));
+        prof.mark("style");
+        // 中国語・韓国語の字: 字の画素の高さは和文の em の 0.92（style の見立ては英字の 0.71 で割っている）
+        if src.ink_em > 0.0 && (src.ink_em - crate::lang::LATIN_INK_EM).abs() > 1e-3 {
+            st.em = st.cap_h / src.ink_em;
+        }
         // 消した絵と文字のマスクを、広い絵に戻す（推し量る範囲の外は元の絵のまま）
         let mut erased = full.clone();
         let mut mask = vec![0u8; src.w * src.h];
         for y in 0..img.h {
             for x in 0..img.w {
                 let (i, j) = ((y + ay) * src.w + x + ax, y * img.w + x);
-                erased.px[i] = er.out.px[j];
-                mask[i] = er.mask[j];
+                erased.px[i] = local_ground.px[j];
+                mask[i] = local_mask[j];
             }
         }
         let (cx, cy) = ((src.inner.0 + src.inner.2) / 2, (src.inner.1 + src.inner.3) / 2);
@@ -330,7 +413,7 @@ impl Painter {
                         rgb[o..o + 3].copy_from_slice(&[p[2] as u8, p[1] as u8, p[0] as u8]);
                         let edge = (x == inner_a.0 || x + 1 == inner_a.2 || y == inner_a.1 || y + 1 == inner_a.3)
                             && x >= inner_a.0 && x < inner_a.2 && y >= inner_a.1 && y < inner_a.3;
-                        let v = if ink[y * w + x] != 0 { 255 } else if edge { 110 } else if er.mask[y * w + x] != 0 { 60 } else { 0 };
+                        let v = if ink[y * w + x] != 0 { 255 } else if edge { 110 } else if local_mask[y * w + x] != 0 { 60 } else { 0 };
                         let o = (y * w * 2 + w + x) * 3;
                         rgb[o..o + 3].copy_from_slice(&[v, v, v]);
                     }
@@ -351,22 +434,39 @@ impl Painter {
                 st.lines.iter().map(|l| (l.top, l.asc, l.xtop, l.base, l.bottom)).collect::<Vec<_>>(), img.w, img.h, inner_a
             );
         }
-        // 和文を置く箱。右・下へ伸ばしてよい分（src.spill_right / src.spill）は、画素で地だけが続くと確かめられた
-        // 所までに詰める（隣の文字・線・アイコンにかけない）。1 行の文は、もともと右の空いている所まで広げてよい
+        // 和文を置く箱。横・下へ伸ばしてよい分（src.spill_left / spill_right / spill）は、画素で地だけが続くと確かめ
+        // られた所（枠）までに詰める（隣の文字・線・アイコン・欄の縁にかけない）。1 行の文は、もともと右の空いている所
+        // まで広げてよい
         let mut layout = src.layout;
+        let base_left = src.layout.0 + src.spill_left;
         let base_right = src.layout.2 - src.spill_right;
         let base_bottom = src.layout.3 - src.spill;
-        let gap = (0.5 * inner_h_of(src)).max(4.0) as usize;
+        // 枠の縁・隣の物からあける間: 元の行の高さの半分（前は和文を置く箱の高さの半分で、下へ伸ばしてよい分まで入り、
+        // 2 行の文では欄の縁から 72 px もあけて、欄の中を広く使えなかった）
+        let gap = (0.5 * src.source_height as f32 / src.lines.max(1) as f32).max(4.0) as usize;
+        // 枠: 文字の行の高さで、消した絵（元の字の縁も地で埋めてある）を文字の左右から外へなぞり、地から外れた最初の
+        // 列（欄の縁・隣の文字・アイコン）。前は地の面（plane_at）と比べていて、面の見積もりがずれると欄の途中で
+        // 止まったり、縁を越えたりした（2026-11-27 ゲームの説明欄: 訳が欄の右の縁を越えた）
+        let rows = (layout.1, base_bottom);
+        let (text_l, text_r) = (base_left.min(src.inner.0), base_right.max(src.inner.2));
+        let edge_r = (src.grow_right || src.spill_right > 0).then(|| face_edge(&erased, rows, text_r, true, bg)).flatten();
+        let edge_l = (src.spill_left > 0).then(|| face_edge(&erased, rows, text_l, false, bg)).flatten();
         if src.grow_right || src.spill_right > 0 {
-            // 空いているかは元の行の高さだけで見る（下にはみ出してよい所には、下の行の文字がある）
-            let free = free_right(&full, (layout.0, layout.1, base_right, base_bottom), gap, plane_at).max(base_right);
+            let free = edge_r.map_or(src.w, |x| x.saturating_sub(gap)).max(base_right);
             layout.2 = if src.grow_right { free } else { free.min(layout.2) };
         }
-        if src.spill > 0 {
-            // 自分の文字（OCR では g・p・y の下の部分を含めて消す箱を広げてある）より下から見る
-            let from = base_bottom.max(src.inner.3);
-            let free = free_below(&full, (layout.0, from, layout.2), gap, plane_at).max(base_bottom);
-            layout.3 = free.min(layout.3);
+        if src.spill_left > 0 {
+            let free = edge_l.map_or(0, |x| x + 1 + gap).min(base_left);
+            layout.0 = free.max(layout.0);
+        }
+        if std::env::var_os("KASANE_DEBUG").is_some() {
+            let y = (rows.0 + rows.1) / 2;
+            eprintln!(
+                "    （枠: 文字 {text_l}〜{text_r} 縁 {edge_l:?}〜{edge_r:?} → {}〜{}、地 {:?}、外の画素 {:?} {:?}）",
+                layout.0, layout.2, bg.map(|v| v as i32),
+                erased.at(text_l.saturating_sub(1), y).map(|v| v as i32),
+                erased.at((text_r + 1).min(src.w - 1), y).map(|v| v as i32)
+            );
         }
         // 高さは和文を置く箱で測る（OCR では消す箱を下に広げてあるので、それより低い）
         let inner_h = src.source_height as f32;
@@ -410,6 +510,20 @@ impl Painter {
         } else {
             src.align
         };
+        // 1 行の文は元の揃えが分からない（すぐ上・下の行と中心がそろわなければ左揃えとみなしている）。左右の枠が両方
+        // 見えて、文字が枠の真ん中にあれば中央揃え（欄・札の真ん中に置いた見出し・説明の 1 行）。枠が見えない
+        // （模様・動く地・取り込みの端まで地）ときは決めない
+        let align = match (align, edge_l, edge_r) {
+            (Align::Left, Some(l), Some(r)) if src.lines == 1 && !src.placed && !src.align_known => {
+                let (gl, gr) = (text_l.saturating_sub(l) as f32, r.saturating_sub(text_r) as f32);
+                if gl.min(gr) >= em && (gl - gr).abs() <= (0.6 * em).max(0.2 * gl.max(gr)) {
+                    Align::Center
+                } else {
+                    align
+                }
+            }
+            _ => align,
+        };
         let pitch = if src.lines > 1 { st.pitch } else { None };
         let style = Style {
             latin,
@@ -428,20 +542,46 @@ impl Painter {
         };
         // 下へ行を増やすときは、どの文字の間でも折り返してよい（文節の区切りだけだと折り返せないことがある）
         let style_down = Style { fill: true, ..style.clone() };
-        // 縮めてよい下限（設定の大きさに対する倍率）。大きめの文字を選んでいれば、そこから 0.8 倍までは縮めてよい
-        let min_scale = match src.shrink {
-            Some(m) => (m / src.size.max(0.1)).clamp(0.4, 0.8),
-            None => 1.0,
-        };
+        let min_scale = fit_floor(em, style.em, src.shrink);
         // 短い札（元が 1 行、和文 8 字まで）は、1 行が 3 字に満たないように縦に積まない（flashback の「Skip >/」が
-        // 「ス/キッ/プ」と 3 行に積まれた）。縮めてよい設定なら、代わりに 0.5 倍まで縮めて 1 行に収めてよい
+        // 「ス/キッ/プ」と 3 行に積まれた）。
         let chars = ja.chars().filter(|c| !c.is_whitespace()).count();
         let short = src.lines == 1 && chars <= 8;
-        let min_scale = if short && src.shrink.is_some() { min_scale.min(0.5) } else { min_scale };
-        // 縮める・行数・右へ伸ばす・下へ伸ばすを 1 回で探す: 幅と高さの組ごとに typeset::fit（倍率と行数は
-        // その中で探す）を呼び、伸ばした分の費用を足して、いちばん安いものを採る
-        let base_w = ((base_right - layout.0) as f32).max(em);
-        let full_w = ((layout.2 - layout.0) as f32).max(base_w);
+        // 縮める・行数・横へ広げる・ずらす・下へ伸ばすを 1 回で探す: 幅と高さの組ごとに typeset::fit（倍率と行数は
+        // その中で探す）を呼び、置く位置（揃えの基準から枠の中へ寄せる）を決めて、手ごとの費用（設定の優先度の重みを
+        // 掛ける。WIDEN_COST などの説明）を足し、いちばん安いものを採る
+        let weights = src.weights;
+        let (tl, tr) = (base_left as f32, base_right as f32);
+        let base_w = (tr - tl).max(em);
+        // 枠の中（横）。左揃えの文も枠の左端まで使えるが、元の左端から左へ寄せた分は「ずらす」費用を払う。揃えの
+        // 分かっている左・右揃えの文（一覧の項目・2 行以上）は、そろえた端から動かさない（一覧の端がそろわなくなる）
+        let (mut lo, mut hi) = (layout.0 as f32, (layout.2 as f32).max(tr));
+        if src.align_known && !src.placed {
+            match align {
+                Align::Left => lo = lo.max(tl),
+                Align::Right => hi = hi.min(tr),
+                Align::Center => {}
+            }
+        }
+        let full_w = (hi - lo).max(base_w);
+        // 揃えの基準に置いたときの左端（幅 w の行）
+        let ideal = |w: f32| match align {
+            Align::Left => tl,
+            Align::Center => (tl + tr - w) / 2.0,
+            Align::Right => tr - w,
+        };
+        // 基準から [lo, hi] の中へ寄せた左端。入りきらなければ揃えの側に合わせる（中央なら真ん中、はみ出しは両側）
+        let place = |w: f32, lo: f32, hi: f32| {
+            if hi - lo >= w {
+                ideal(w).clamp(lo, hi - w)
+            } else {
+                match align {
+                    Align::Left => lo,
+                    Align::Center => (lo + hi - w) / 2.0,
+                    Align::Right => hi - w,
+                }
+            }
+        };
         let box_h = if src.placed {
             (layout.3 - layout.1) as f32
         } else if src.lines > 1 {
@@ -449,45 +589,128 @@ impl Painter {
         } else {
             inner_h + 0.6 * em
         };
+        // 下へ伸ばすときに空いているかを見る列: 左揃えは元の左端から、中央・右揃えは枠の左端から枠の右端まで
+        // （前は右へ伸ばしてよい所まで全部を見ていて、欄の外の縁を字とみなし、欄の中の下の空きを使えなかった）
+        let down_x0 = if align == Align::Left { base_left } else { layout.0 };
+        if src.spill > 0 {
+            // 自分の文字（OCR では g・p・y の下の部分を含めて消す箱を広げてある）より下から見る
+            let from = base_bottom.max(src.inner.3);
+            let edge = face_edge_down(&erased, (down_x0, layout.2), from, bg);
+            let free = edge.map_or(src.h, |y| y.saturating_sub(gap)).max(base_bottom);
+            layout.3 = free.min(layout.3);
+        }
         let down_h = (layout.3 - layout.1) as f32;
-        let widths: Vec<f32> = if full_w > base_w + 0.5 * em {
+        // 幅の候補: 元の幅から枠いっぱいまでの 6 段と、ずらさずに入るいちばん広い幅
+        let mut widths: Vec<f32> = if full_w > base_w + 0.5 * em {
             (0..=5).map(|j| base_w + (full_w - base_w) * j as f32 / 5.0).collect()
         } else {
             vec![full_w]
         };
+        let unshifted = match align {
+            Align::Left => hi - tl,
+            Align::Center => 2.0 * ((tl + tr) / 2.0 - lo).min(hi - (tl + tr) / 2.0),
+            Align::Right => tr - lo,
+        };
+        if unshifted > base_w + 0.5 * em && unshifted < full_w - 0.5 * em {
+            widths.push(unshifted);
+        }
         let mut heights = vec![(box_h, false)];
         if down_h > box_h + 0.5 * em {
             heights.push((down_h, true));
         }
         // 1 行の文は右へ伸ばすのが自然（表の欄の短い語・ターミナルの行。前から縮めずに伸ばしていた）
-        let right_cost = if src.grow_right { 0.4 * RIGHT_COST } else { RIGHT_COST };
+        let widen_cost = weights.widen * if src.grow_right { 0.4 * WIDEN_COST } else { WIDEN_COST };
+        let shift_cost = weights.shift * if align == Align::Center { SHIFT_COST_CENTRE } else { SHIFT_COST_EDGE };
         let line_pitch = pitch.unwrap_or(1.4 * em);
-        let fit_text = if src.placed { typeset::fit_bounded } else { typeset::fit };
-        let mut best: Option<(f32, typeset::Fit, f32, bool)> = None;
+        let fit_text = |down: bool, wd: f32, mh: f32| {
+            let st = if down { &style_down } else { &style };
+            typeset::fit_weighted(&self.dw, ja, st, wd, mh, src.lines, min_scale, src.placed, &weights)
+        };
+        // 費用（縮める・行は typeset の中。ここでは広げる・ずらす・下へ伸ばす・枠の外へはみ出す）
+        let price = |f: &typeset::Fit, x: f32, down: bool, out: f32| {
+            let extra_w = (f.width - base_w).max(0.0) / em;
+            let shift = (x - ideal(f.width)).abs() / em;
+            let extra_lines = if down { ((f.height - box_h).max(0.0) / line_pitch).ceil() } else { 0.0 };
+            f.cost
+                + widen_cost * extra_w
+                + shift_cost * shift
+                + weights.wrap * DOWN_COST * extra_lines
+                + weights.overflow * OVERFLOW_COST * out
+        };
+        // 候補: (費用, 割り付け, 組む幅, 下へ伸ばしたか, 見える左端)
+        let mut best: Option<(f32, typeset::Fit, f32, bool, f32)> = None;
         for &(mh, down) in &heights {
             for &wd in &widths {
-                let f = fit_text(&self.dw, ja, if down { &style_down } else { &style }, wd, mh, src.lines, min_scale)?;
+                let f = fit_text(down, wd, mh)?;
                 if f.overflow || (short && f.lines > 1 && chars < 3 * f.lines) {
                     continue;
                 }
-                let extra_w = (f.width - base_w).max(0.0) / em;
-                let extra_lines = if down { ((f.height - box_h).max(0.0) / line_pitch).ceil() } else { 0.0 };
-                let total = f.cost + right_cost * extra_w + DOWN_COST * extra_lines;
+                let x = place(f.width, lo, hi);
+                // 下へ伸ばした行が、空いていると確かめた列より左に出る置き方は採らない
+                if down && x < down_x0 as f32 - 0.5 {
+                    continue;
+                }
+                let total = price(&f, x, down, 0.0);
                 if best.as_ref().is_none_or(|b| total < b.0) {
-                    best = Some((total, f, wd, down));
+                    best = Some((total, f, wd, down, x));
                 }
             }
         }
-        let best = match best {
-            // どの手でも入らない:「その場に描く」なら、いちばん広い所に、いちばん小さく詰めて描く（はみ出してよい）
-            None if src.force => {
-                let &(mh, down) = heights.last().unwrap_or(&(box_h, false));
-                let f = fit_text(&self.dw, ja, if down { &style_down } else { &style }, full_w, mh, src.lines, 0.4)?;
-                Some((0.0, f, full_w, down))
-            }
-            b => b,
+        // どの手でも枠の中に入らない:「その場に描く」なら、枠の外（隣の文字の手前まで。取り込んだ範囲）へはみ出して
+        // よい候補も探す。はみ出した em・行ごとに OVERFLOW_COST（優先度「はみ出す」の重み）
+        let (olo, ohi) = if src.placed {
+            (lo, hi)
+        } else {
+            (src.layout.0.min(layout.0) as f32, (src.layout.2.max(layout.2).min(src.w) as f32).max(hi))
         };
-        let Some((_, fit, max_w, chose_down)) = best else {
+        if best.is_none() && src.force && !src.placed {
+            let ow = (ohi - olo).max(base_w);
+            let oh = ((src.layout.3 - layout.1) as f32).max(box_h);
+            let mut oheights = heights.clone();
+            if oh > down_h.max(box_h) + 0.5 * em {
+                oheights.push((oh, true));
+            }
+            for &(mh, down) in &oheights {
+                for j in 0..=5 {
+                    let wd = base_w + (ow - base_w) * j as f32 / 5.0;
+                    let f = fit_text(down, wd, mh)?;
+                    if f.overflow || (short && f.lines > 1 && chars < 3 * f.lines) {
+                        continue;
+                    }
+                    let x = place(f.width, lo, hi).clamp(olo, (ohi - f.width).max(olo));
+                    let out_w = ((lo - x).max(0.0) + (x + f.width - hi).max(0.0)) / em;
+                    let inside = down && x >= down_x0 as f32 - 0.5 && x + f.width <= hi + 0.5;
+                    let checked = if inside { down_h } else { box_h };
+                    let out_h = ((f.height - checked.max(box_h)).max(0.0) / line_pitch).ceil();
+                    let total = price(&f, x, down, out_w + out_h);
+                    if best.as_ref().is_none_or(|b| total < b.0) {
+                        best = Some((total, f, wd, down, x));
+                    }
+                }
+            }
+        }
+        // それでも入らない（取り込んだ範囲より長い訳）: いちばん広い所に、いちばん小さく、行を増やして詰める
+        // （下へははみ出してよい。前は 1 行のまま描き、左右が取り込みの端で切れた）
+        if best.is_none() && src.force {
+            let ow = (ohi - olo).max(base_w);
+            let mut f = fit_text(true, ow, 8.0 * line_pitch.max(1.4 * style.em))?;
+            // 8 行でも入らない長い文（大きな見出しから本文へ続く文を 1 つにまとめた物など）・前の枠に収めて描き直す訳
+            // （`placed`: 確定の訳への差し替えなど。枠の中だけで組む）は、枠に縛らずに行を増やす。前は 1 行に戻して
+            // 描き、文の大半が枠の右で切れて消えた（2026-12-07 の Web ページ「10,000+ Resources …」の描き直し）
+            if f.overflow && !short {
+                let free = |wd: f32, mh: f32| {
+                    typeset::fit_weighted(&self.dw, ja, &style_down, wd, mh, src.lines, min_scale, false, &weights)
+                };
+                f = free(ow, 24.0 * line_pitch.max(1.4 * style.em))?;
+            }
+            // 短い札は縦に積まない（上の「短い札」）: いちばん小さく 1 行で（はみ出してよい）
+            if f.overflow || (short && f.lines > 1 && chars < 3 * f.lines) {
+                f = fit_text(false, ow, box_h)?;
+            }
+            let x = place(f.width, olo, ohi);
+            best = Some((f32::INFINITY, f, ow, true, x));
+        }
+        let Some((total, fit, max_w, chose_down, vis_x)) = best else {
             if std::env::var_os("KASANE_DEBUG").is_some() {
                 eprintln!(
                     "    （入らない: 幅 {base_w:.0}〜{full_w:.0} 高さ {box_h:.0}〜{down_h:.0} 下限 {min_scale:.2} 倍）"
@@ -498,14 +721,20 @@ impl Painter {
         if src.placed && (fit.overflow || fit.width > full_w + 0.5 || fit.height > box_h + 0.5) {
             return Ok(None);
         }
+        let shifted = (vis_x - ideal(fit.width)).abs() / em;
         if std::env::var_os("KASANE_DEBUG").is_some() {
             eprintln!(
-                "    （割り付け: {:.2} 倍 {} 行、右へ {:.1} em、高さ {:.0}/{:.0}）",
+                "    （割り付け: {:.2} 倍 {} 行、広げた {:.1} em・ずらした {:.1} em（{:?}、枠 {:.0}〜{:.0}）、高さ {:.0}/{:.0}、費用 {:.2}）",
                 fit.scale,
                 fit.lines,
                 (fit.width - base_w).max(0.0) / em,
+                shifted,
+                align,
+                lo,
+                hi,
                 fit.height,
-                box_h
+                box_h,
+                total
             );
         }
         // 縦の位置: 欧文の cap の中心（ベースライン − 0.35 em）と和文の em 箱の中心（− 0.38 em）を揃える
@@ -524,28 +753,29 @@ impl Painter {
         if !src.placed && fit.lines < src.lines && !src.paragraph {
             base += (src.lines - fit.lines) as f32 * pitch.unwrap_or(1.4 * em) / 2.0;
         }
-        // 右揃え・中央揃えは元の箱で合わせる（横に伸ばした分は右にしか取り込んでいないので、左へははみ出さない）
-        let right = base_right as f32;
+        // 組む箱（幅 max_w）の左端: いちばん長い行が vis_x から始まるように（中央・右揃えは箱の中で寄せて組まれる）
         let x = match align {
-            Align::Left => layout.0 as f32,
-            Align::Right => (right - max_w).max(layout.0 as f32),
-            Align::Center => ((layout.0 as f32 + right) / 2.0 - max_w / 2.0).max(layout.0 as f32),
+            Align::Left => vis_x,
+            Align::Center => vis_x - (max_w - fit.width) / 2.0,
+            Align::Right => vis_x - (max_w - fit.width),
         };
         unsafe { fit.layout.SetMaxWidth(max_w)? };
         let origin = block::snap_origin(Vector2 { X: x, Y: base - fit.first_baseline }, fit.first_baseline);
+        let vis_x = vis_x + (origin.X - x);
         let colour = |c: [f32; 3]| D2D1_COLOR_F { r: c[2] / 255.0, g: c[1] / 255.0, b: c[0] / 255.0, a: 1.0 };
         // 元の箱より右・下へ伸ばして描いたときは、和文の外接矩形をまるごと不透明にする（ほかの訳より手前に置く）。
         // 伸ばした先は画素で地だけと確かめてあるので、地の色で塗り直さず、取り込んだ元の絵のまま見せる
         // （面で塗ると、グラデーションや模様の地で四角く浮く）
-        let x0 = (origin.X - 3.0).floor().max(0.0) as usize;
+        let x0 = (vis_x - 3.0).floor().max(0.0) as usize;
         let y0 = (origin.Y - 2.0).floor().max(0.0) as usize;
-        let x1 = ((origin.X + fit.width + 3.0).ceil() as usize).min(src.w);
+        let x1 = ((vis_x + fit.width + 3.0).ceil().max(0.0) as usize).min(src.w);
         let y1 = ((origin.Y + fit.height + 3.0).ceil() as usize).min(src.h);
         // 伸ばしたか: 和文の幅が元の箱の幅を超えた、または下へ伸ばす候補を選んで元の箱の高さの許容（box_h）を
         // 超えた。和文の行の箱は元の行の矩形より少し背が高いので、元の箱の下端とは比べない
-        let grew_right = fit.width > base_w + 1.0;
+        let grew_wide = fit.width > base_w + 1.0;
         let grew_down = chose_down && fit.height > box_h + 1.0;
-        let spilled = src.placed || (src.spill_right > 0 || src.spill > 0) && (grew_right || grew_down);
+        let spilled = src.placed
+            || (src.spill_right > 0 || src.spill_left > 0 || src.spill > 0 || src.force) && (grew_wide || grew_down);
         let solid = spilled.then_some((x0, y0, x1, y1));
         // 元の字の画素: 消したマスクのうち、地から字の色の方へ 6 割以上寄っていて、地と 40 を超えて違う所。
         // 字の縁（地と混ざった画素）は、地が変わると一緒に変わるので入れない
@@ -556,6 +786,20 @@ impl Painter {
                 u8::from(mask[i] != 0 && d > 40.0 && d >= 0.6 * c)
             })
             .collect();
+        // Each placed span becomes coloured runs; a span the layout cannot map stays in the body colour.
+        let runs = accent.and_then(|a| {
+            let mut runs = Vec::new();
+            for span in &a.spans {
+                if let Some((ranges, n)) = crate::inline_color::layout_ranges(ja, &fit.text, span.bytes.clone()) {
+                    let c = colour(span.bgr.map(f32::from));
+                    runs.extend(ranges[..n].iter().map(|&r| (r, c, false)));
+                }
+            }
+            runs.sort_by_key(|r: &(windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE, D2D1_COLOR_F, bool)| r.0.startPosition);
+            (!runs.is_empty()).then_some((runs, a.body_bgr))
+        });
+        // A long accent can dominate the block-wide foreground estimator.
+        let fg = runs.as_ref().map_or(fg, |(_, body)| body.map(f32::from));
         let b = Block {
             w: src.w,
             h: src.h,
@@ -572,11 +816,12 @@ impl Painter {
                 .then(|| outline::plan(src.outline, fg, st.outline.filter(|_| src.ocr), bg, sigma, em_ja))
                 .flatten()
                 .map(|(c, w)| (colour(c), w)),
-            runs: &[],
+            runs: runs.as_ref().map_or(&[], |(r, _)| &r[..]),
         };
         // 地の層: 消した絵を、選んだ形で切り抜く（四角なら和文の行の四角と、伸ばした訳の外接矩形も塗る）
         let ja_boxes = if src.shape == Shape::Rect { block::line_boxes(&b)? } else { Vec::new() };
         let lines: Vec<Bx> = if src.boxes.is_empty() { vec![src.inner] } else { src.boxes.to_vec() };
+        prof.mark("typeset");
         let shape = ground::shape(&ground::ShapeInput {
             w: src.w,
             h: src.h,
@@ -589,22 +834,32 @@ impl Painter {
             keep_out: src.keep_out,
             seed: src.seed,
         });
+        prof.mark("shape");
         let mut painted = self.draw(src.w as u32, src.h as u32, &b)?;
+        prof.mark("draw");
         painted.ground = ground::compose(&erased, &shape);
+        prof.mark("compose");
+        prof.report("paint");
         painted.recipe =
-            Some(Recipe { oriented: None, w: src.w, h: src.h, shape, mask, inner: src.inner, analysis, em });
+            Some(Recipe { oriented: None, face, w: src.w, h: src.h, shape, mask, inner: src.inner, analysis, em });
         painted.spilled = spilled;
         painted.look = look;
         painted.ink = ink;
         painted.fit = format!(
-            "s={:.2} k={} source_em={em:.2} em={em_ja:.2} source_h={} uia_font={} placed={} right={:.1}em down={}",
+            "s={:.2} k={} source_em={em:.2} em={em_ja:.2} source_h={} uia_font={} placed={} right={:.1}em down={} shift={:.1}em align={}",
             fit.scale,
             fit.lines,
             src.source_height,
             src.font.is_some_and(|f| f.size_pt > 0.0),
             src.placed,
             (fit.width - base_w).max(0.0) / em,
-            grew_down
+            grew_down,
+            shifted,
+            match align {
+                Align::Left => "left",
+                Align::Center => "centre",
+                Align::Right => "right",
+            }
         );
         Ok(Some(painted))
     }
@@ -1175,6 +1430,7 @@ mod tests {
             source_height: 20,
             placed: false,
             match_original_size: false,
+            ink_em: crate::lang::LATIN_INK_EM,
             lines: 1,
             font: None,
             fg: None,
@@ -1189,6 +1445,9 @@ mod tests {
             shrink: None,
             spill: 0,
             spill_right: 0,
+            spill_left: 0,
+            weights: Default::default(),
+            align_known: false,
             keep_out: &[],
             shape: Shape::Soft,
             seed: 1,
@@ -1257,6 +1516,7 @@ mod tests {
             source_height: INNER.3 - INNER.1,
             placed: false,
             match_original_size: false,
+            ink_em: crate::lang::LATIN_INK_EM,
             lines: 1,
             font: Some(&font),
             fg: None,
@@ -1271,6 +1531,9 @@ mod tests {
             shrink,
             spill: down,
             spill_right: right,
+            spill_left: 0,
+            weights: Default::default(),
+            align_known: false,
             keep_out: &[],
             // 割り付けの試験は、前の作り（和文の行の四角まで塗る）の形で測る
             shape: Shape::Rect,
@@ -1281,6 +1544,126 @@ mod tests {
         Painter::new().unwrap().paint(&src, ja).unwrap()
     }
 
+    // ---- 枠（2026-11-27）: 欄の縁を見つけ、真ん中の 1 行は中央に置き、枠の中へ収める ----
+
+    /// 地が少しずつ変わる面（グラデーション）は越え、欄の縁・ぼかした縁で止まる。縁が無ければ None
+    #[test]
+    fn face_edge_follows_gradients_and_stops_at_borders() {
+        let (w, h) = (240usize, 20usize);
+        let make = |v: &dyn Fn(usize) -> u8| {
+            let mut px = vec![255u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let c = v(x);
+                    px[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[c, c, c]);
+                }
+            }
+            Rgb::from_bgra(w, h, &px)
+        };
+        let bg = [200.0; 3];
+        // 200 から 150 へゆるやかに暗くなる地、x = 180 から濃い縁
+        let framed = make(&|x| if x >= 180 { 40 } else { (200 - x * 50 / 180) as u8 });
+        assert_eq!(face_edge(&framed, (0, h), 20, true, bg), Some(180));
+        assert_eq!(face_edge(&framed, (0, h), 20, false, bg), None, "左は取り込みの端まで地");
+        // 20 px かけてぼかした縁（1 列ごとの差は小さいが、始めの色から大きく離れる）
+        let soft = make(&|x| if x < 100 { 200 } else { 200u8.saturating_sub(((x - 100) * 8) as u8) });
+        let edge = face_edge(&soft, (0, h), 20, true, bg).expect("ぼかした縁も縁");
+        assert!((100..=120).contains(&edge), "{edge}");
+        // 文字が縁に接している（すぐ外が地と大きく違う）なら、すぐ外を縁とする
+        assert_eq!(face_edge(&framed, (0, h), 179, true, bg), Some(180));
+    }
+
+    /// 枠のある欄の真ん中の 1 行（白い欄、左右に黒い縁）。`frame` が偽なら縁を描かない（開いた地）
+    fn framed_canvas(frame: bool) -> (Vec<u8>, Bx) {
+        let inner = (160, 30, 260, 50);
+        let mut px = vec![255u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let text = (inner.0..inner.2).contains(&x) && (inner.1 + 3..inner.3 - 3).contains(&y) && x % 3 == 0;
+                let border = frame && ((18..22).contains(&x) || (398..402).contains(&x));
+                if text || border {
+                    px[(y * W + x) * 4..(y * W + x) * 4 + 3].copy_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        (px, inner)
+    }
+
+    /// 和文の層（地は除く）の字の左右の端。
+    fn text_span(p: &Painted) -> (usize, usize) {
+        let w = p.w as usize;
+        let xs: Vec<usize> = (0..p.pixels.len() / 4).filter(|i| p.pixels[i * 4 + 3] > 40).map(|i| i % w).collect();
+        (*xs.iter().min().unwrap(), *xs.iter().max().unwrap() + 1)
+    }
+
+    fn paint_framed(px: &[u8], inner: Bx, ja: &str, force: bool) -> Option<Painted> {
+        let font = Font { family: "Segoe UI".into(), size_pt: 12.0, weight: 400, italic: false };
+        let room = 150;
+        let src = Source {
+            pixels: px,
+            w: W,
+            h: H,
+            inner,
+            boxes: &[],
+            analysis: (inner.0 - 10, inner.1 - 10, inner.2 + 10, inner.3 + 10),
+            layout: (inner.0 - room, inner.1, inner.2 + room, inner.3),
+            source_height: inner.3 - inner.1,
+            placed: false,
+            match_original_size: false,
+            ink_em: crate::lang::LATIN_INK_EM,
+            lines: 1,
+            font: Some(&font),
+            fg: None,
+            align: Align::Left,
+            scale: 1.0,
+            web: false,
+            paragraph: false,
+            ocr: false,
+            outline: crate::panel::Outline::Auto,
+            grow_right: false,
+            size: 1.0,
+            shrink: None,
+            spill: 0,
+            spill_right: room,
+            spill_left: room,
+            weights: Default::default(),
+            align_known: false,
+            keep_out: &[],
+            shape: Shape::Rect,
+            seed: 1,
+            force,
+            family: None,
+        };
+        Painter::new().unwrap().paint(&src, ja).unwrap()
+    }
+
+    #[test]
+    fn a_line_in_the_middle_of_a_frame_is_centred_inside_it() {
+        // 欄 22〜398 の真ん中（中心 210）の 100 px の行に、128 px の訳（縮めない）。前は左端を元の左端に合わせて右へ
+        // だけ伸ばし、中心が 64 px ずれた
+        let (px, inner) = framed_canvas(true);
+        let p = paint_framed(&px, inner, MID, false).expect("欄の中に入る");
+        assert!(p.fit.contains("align=centre"), "{}", p.fit);
+        let (l, r) = text_span(&p);
+        assert!(((l + r) as i32 - 420).abs() <= 6, "中心 {} 〜 {}", l, r);
+        // 欄より長い訳は、欄の中へ寄せて収まる所まで（入らなければ描かない。「その場に」なら欄の外へも）
+        let long = "変更した内容をすべて保存してからこの画面を閉じます";
+        let p = paint_framed(&px, inner, long, false);
+        assert!(p.as_ref().is_none_or(|p| {
+            let (l, r) = text_span(p);
+            l >= 22 && r <= 398
+        }));
+    }
+
+    #[test]
+    fn a_line_without_a_frame_keeps_its_left_edge() {
+        let (px, inner) = framed_canvas(false);
+        let p = paint_framed(&px, inner, MID, false).expect("右の空きに入る");
+        assert!(p.fit.contains("align=left"), "{}", p.fit);
+        let (l, _) = text_span(&p);
+        assert!((l as i32 - inner.0 as i32).abs() <= 3, "左端 {l}");
+    }
+
     #[test]
     fn shrinks_by_default_and_can_be_turned_off() {
         let px = canvas(None);
@@ -1289,7 +1672,7 @@ mod tests {
     }
 
     #[test]
-    fn short_labels_are_shrunk_rather_than_stacked() {
+    fn short_labels_and_forced_display_respect_the_selected_floor() {
         // 幅 40 px の札に「スキップ」（16 px の字で 64 px）。下には 40 px 空いている。前は「スキ/ップ」と縦に積んだ
         let px = canvas(None);
         let font = Font { family: "Segoe UI".into(), size_pt: 12.0, weight: 400, italic: false };
@@ -1305,6 +1688,7 @@ mod tests {
             source_height: inner.3 - inner.1,
             placed: false,
             match_original_size: false,
+            ink_em: crate::lang::LATIN_INK_EM,
             lines: 1,
             font: Some(&font),
             fg: None,
@@ -1316,9 +1700,12 @@ mod tests {
             outline: crate::panel::Outline::Auto,
             grow_right: false,
             size: 1.0,
-            shrink: Some(0.7),
+            shrink: Some(0.5),
             spill: 40,
             spill_right: 0,
+            spill_left: 0,
+            weights: Default::default(),
+            align_known: false,
             keep_out: &[],
             shape: Shape::Rect,
             seed: 1,
@@ -1330,6 +1717,15 @@ mod tests {
         // 長い文は、前と同じく下へ行を増やしてよい
         let p = Painter::new().unwrap().paint(&src, "変更した内容を保存します").unwrap();
         assert!(p.is_none_or(|p| !p.fit.contains("k=1")));
+        let painter = Painter::new().unwrap();
+        let strict = Source { shrink: Some(0.93), spill: 0, layout: inner, ..src };
+        assert!(painter.paint(&strict, "スキップ").unwrap().is_none());
+        let forced = Source { force: true, ..strict };
+        let p = painter.paint(&forced, "スキップ").unwrap().unwrap();
+        assert!(p.fit.contains("s=0.93"), "{}", p.fit);
+        let fixed = Source { shrink: None, ..forced };
+        let p = painter.paint(&fixed, "スキップ").unwrap().unwrap();
+        assert!(p.fit.contains("s=1.00"), "{}", p.fit);
     }
 
     #[test]
@@ -1423,6 +1819,7 @@ mod tests {
                 source_height: 60,
                 placed: false,
                 match_original_size: false,
+                ink_em: crate::lang::LATIN_INK_EM,
                 lines: 2,
                 font: None,
                 fg: None,
@@ -1437,6 +1834,9 @@ mod tests {
                 shrink: Some(0.7),
                 spill: 0,
                 spill_right: 70,
+                spill_left: 0,
+                weights: Default::default(),
+                align_known: false,
                 keep_out: &[],
                 shape,
                 seed: 3,

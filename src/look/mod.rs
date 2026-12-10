@@ -11,4 +11,5 @@ pub mod oriented;
 pub mod outline;
 pub mod render;
 pub mod style;
+pub mod temporal;
 pub mod typeset;

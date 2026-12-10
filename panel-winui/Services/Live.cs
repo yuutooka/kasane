@@ -20,7 +20,7 @@ public static class Live
     /// <summary>止まっていても残っている status.json（前に動いていた本体の場所を知るため）。</summary>
     public static JsonObject? LastStatus { get; private set; }
     /// <summary>起動する本体の場所（status.json の exe があればそれ、無ければ置き場所の kasane.exe）。裏で確かめた物。</summary>
-    public static string Exe { get; private set; } = KasaneFiles.PathOf("kasane.exe");
+    public static string Exe { get; private set; } = KasaneFiles.BundledExe ?? KasaneFiles.PathOf("kasane.exe");
 
     /// <summary>画面を合わせている最中（部品の変化を設定に書き戻さない）。</summary>
     public static bool Syncing { get; private set; }
@@ -83,7 +83,8 @@ public static class Live
         var running = raw is not null
             && raw["running"]?.GetValueKind() == System.Text.Json.JsonValueKind.True
             && KasaneFiles.Now() - (Long(raw["updated"]) ?? 0) <= KasaneFiles.StaleSeconds;
-        var exe = Str(raw ?? LastStatus, "exe", "");
+        // 配った形では、いっしょに入っている本体を起動する（status.json は前に動かした別の本体を指していることがある）
+        var exe = KasaneFiles.BundledExe ?? Str(raw ?? LastStatus, "exe", "");
         if (exe.Length == 0 || !File.Exists(exe)) exe = KasaneFiles.PathOf("kasane.exe");
         return new Snapshot(settings, raw, running, exe, writes);
     }

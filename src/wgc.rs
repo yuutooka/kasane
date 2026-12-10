@@ -27,7 +27,7 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
@@ -107,13 +107,18 @@ pub struct WindowCapture {
     pending: Option<Pending>,
     /// 最後に読んだ絵の、プールから取り出した時刻と読み終えた時刻
     timing: (i64, i64),
-    last: Option<Frame>,
+    /// 最後に読み戻した絵。杭の影（stake_shadow.rs）が別のスレッドで同じ絵を読むので、写さずに分け合う
+    last: Option<std::sync::Arc<Frame>>,
+    /// 使い終えた絵のバッファ（分け合った絵が返ってきた物。毎回 9 MB を確保して 0 で埋めると数 ms かかる）
+    spare: Vec<Vec<u8>>,
     /// 前に読み戻してから取り出したフレームの、変わった所（絵の座標）。None = 分からない所があった
     dirty: Option<Vec<Rect>>,
     /// 読み戻した枚数
     count: u64,
     /// 全力（lag.rs）: 毎フレーム届けてもらい、プールがいっぱいでも待たない
     fast: bool,
+    /// プールの板の数（ふつう 2。低遅延 `LOW_LATENCY_BUFFERS`: `set_buffers`）
+    buffers: i32,
 }
 
 /// 読み戻し用の板に写したが、まだ読んでいないフレーム。
@@ -150,7 +155,7 @@ impl WindowCapture {
             let mut ctx = None;
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                if crate::gfx::warp() { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE },
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -204,16 +209,32 @@ impl WindowCapture {
                 pending: None,
                 timing: (0, 0),
                 last: None,
+                spare: Vec::new(),
                 dirty: None,
                 count: 0,
                 fast: false,
+                buffers: 2,
             })
         }
     }
 
     /// 最後に読み戻した絵（新しいフレームは取りに行かない）。
     pub fn last(&self) -> Option<&Frame> {
-        self.last.as_ref()
+        self.last.as_deref()
+    }
+
+    /// 最後に読み戻した絵を、写さずに分け合う（別のスレッドで読む物）。使い終えたら `recycle` で返す。
+    pub fn shared(&self) -> Option<std::sync::Arc<Frame>> {
+        self.last.clone()
+    }
+
+    /// 分け合った絵を返す（ほかに持つ者がいなければ、そのバッファを次の読み戻しに使う）。
+    pub fn recycle(&mut self, f: std::sync::Arc<Frame>) {
+        if let Ok(f) = std::sync::Arc::try_unwrap(f) {
+            if self.spare.is_empty() {
+                self.spare.push(f.bgra);
+            }
+        }
     }
 
     /// 一番新しい絵（届いていなければ前の絵）。最初の 1 枚は少し待つ。
@@ -231,7 +252,7 @@ impl WindowCapture {
                 }
             }
         }
-        self.last.as_ref()
+        self.last.as_deref()
     }
 
     /// 全力の設定を当てる（毎フレーム届けてもらう。切れば 50 ms ごと）。変わったときだけ何かする。
@@ -240,6 +261,20 @@ impl WindowCapture {
             self.fast = fast;
             let every = if fast { 0 } else { MIN_INTERVAL_100NS };
             let _ = self.session.SetMinUpdateInterval(TimeSpan { Duration: every });
+        }
+    }
+
+    /// プールの板の数を変える（変わったときだけ作り直す）。プールの板が全部埋まっている間（読み取りのスレッドが OCR の
+    /// 結果を当てはめている・動いた先を探している）に届いた絵は捨てられ、あとで取り出す一番新しい絵は、埋まったときの
+    /// 古い絵になる（全力の再生の試しで、撮ってから取り出すまで中央値 50〜70 ms の区間があった）。板を増やせば、止まって
+    /// いた間の新しい絵まで残る。低遅延の設定で増やす（窓の大きさの板 1 枚 = 1920x1080 で 8 MB の GPU のメモリ）
+    pub fn set_buffers(&mut self, n: i32) {
+        if self.buffers != n
+            && n >= 1
+            && self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, n, self.pool_size).is_ok()
+        {
+            self.buffers = n;
+            self.dirty = None;
         }
     }
 
@@ -297,7 +332,7 @@ impl WindowCapture {
         let content = frame.ContentSize()?;
         if content.Width != self.pool_size.Width || content.Height != self.pool_size.Height {
             // 窓の大きさが変わった: プールを作り直す（この 1 枚は使える範囲だけ使う）
-            self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)?;
+            self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, self.buffers, content)?;
             self.pool_size = content;
             self.dirty = None;
         }
@@ -349,7 +384,11 @@ impl WindowCapture {
             let row = (p.w * 4) as usize;
             // 前の絵のバッファを使い回す。毎回 9 MB（1920x1200）を確保して 0 で埋めると、それだけで 4 ms かかり
             // （コピーそのものは 0.4 ms）、メモリも毎フレーム触り直していた（docs/review-speed-quality-model §1.3）
-            let mut bgra = self.last.take().map(|f| f.bgra).unwrap_or_default();
+            // 前の絵を分け合っている者がいれば（杭の影）、返ってきたバッファを使う
+            let mut bgra = match self.last.take().map(std::sync::Arc::try_unwrap) {
+                Some(Ok(f)) => f.bgra,
+                _ => self.spare.pop().unwrap_or_default(),
+            };
             bgra.resize(row * p.h as usize, 0);
             let pitch = map.RowPitch as usize;
             if pitch == row {
@@ -367,7 +406,8 @@ impl WindowCapture {
             let dirty = p
                 .dirty
                 .map(|v| v.into_iter().map(|r| Rect { x: r.x + p.origin.0, y: r.y + p.origin.1, ..r }).collect());
-            self.last = Some(Frame { w: p.w, h: p.h, bgra, origin: p.origin, id: self.count, time: p.time, dirty });
+            self.last =
+                Some(std::sync::Arc::new(Frame { w: p.w, h: p.h, bgra, origin: p.origin, id: self.count, time: p.time, dirty }));
             self.timing = (p.taken, crate::lag::now_100ns());
         }
         Ok(true)

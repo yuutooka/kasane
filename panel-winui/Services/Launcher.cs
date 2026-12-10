@@ -16,8 +16,12 @@ public static class Launcher
     public static string ExePath() => Live.Exe;
 
     /// <summary>本体を起動する。失敗したら理由を返す。</summary>
-    public static string? Start(string args = "", string log = "kasane.log")
+    public static string? Start(string args = "", string log = "kasane.log") => Start(out _, args, log);
+
+    /// <summary>本体を起動し、起動したプロセスの id を返す（失敗したら 0 と理由）。</summary>
+    public static string? Start(out int pid, string args = "", string log = "kasane.log")
     {
+        pid = 0;
         var exe = ExePath();
         if (!File.Exists(exe)) return $"本体が見つかりません（{exe}）";
         try
@@ -27,7 +31,7 @@ public static class Launcher
                 FileShare.ReadWrite | FileShare.Delete);
             var handle = output.SafeFileHandle;
             if (!SetHandleInformation(handle, HandleFlagInherit, HandleFlagInherit)) throw new Win32Exception();
-            Spawn(exe, args, handle);
+            pid = Spawn(exe, args, handle);
             return null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception)
@@ -49,7 +53,7 @@ public static class Launcher
         }
     }
 
-    static void Spawn(string exe, string args, SafeFileHandle output)
+    static int Spawn(string exe, string args, SafeFileHandle output)
     {
         var startup = new StartupInfo
         {
@@ -67,6 +71,7 @@ public static class Launcher
             throw new Win32Exception();
         CloseHandle(info.hProcess);
         CloseHandle(info.hThread);
+        return info.dwProcessId;
     }
 
     const uint HandleFlagInherit = 0x1;

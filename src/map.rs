@@ -66,6 +66,8 @@ pub struct Piece {
 pub struct Unit {
     /// 描けなかった（小さすぎる・「英語のまま」を選んでいて入らない）。消えるまで頼み直さない
     pub gave_up: bool,
+    /// 低遅延の下訳（`DraftLane`）を描こうとした。下訳で諦めても、確定の訳が届けば描き直す
+    pub drafted: bool,
     /// 文字の箱が取れなかった回数（取り込みが描き直しと重なることがあるので、何回かやり直す）
     pub retries: u8,
     /// 翻訳を待っている（待ちの線を出すため）
@@ -109,6 +111,9 @@ pub struct Placement {
     /// 元の文字の箱（窓の枠からの相対位置）
     pub rel: Rect,
     pub misses: u8,
+    /// 続けて「読めなかったが、K2 がまだ字の行を見ていて、同じ所に別の文も読めなかった」回数（杭の段 2: 読み落としに
+    /// 数えずに残した回数。`UNREAD_KEEP` まで）
+    pub unread: u8,
     /// 描き直すときの材料
     pub block: UiaBlock,
     /// DPI scale used for this raster (not the reader's latest observation).
@@ -119,9 +124,13 @@ pub struct Placement {
     /// 実際に描いた和文の不透明部分（窓の枠からの相対位置）。配置探索では、透明な取り込み余白ではなくこれを避ける。
     pub footprint: Rect,
     pub sample: Vec<u8>,
+    pub stakes: Option<crate::stake_keep::PaintedStakes>,
+    pub ground_history: crate::look::temporal::History,
     /// 元の字の画素（`region` の大きさ、1 = 字）。字が変わったかはここだけで、地が変わったかはそれ以外で比べる。
     /// 空なら（吹き出し・字の画素が少なすぎる）文字の箱の中の全部の画素で比べる
     pub ink: Vec<u8>,
+    /// Original ink colours from the last full paint; a ground refresh must not reset them.
+    pub ink_light: InkLight,
     /// 地を作り直すのに要る物（形・元の字のマスク。§17.2。吹き出しには無い）
     pub recipe: Option<crate::look::ground::Recipe>,
     /// すぐの地にした訳を、じっくりの地にする時刻（すぐの地のあいだだけ）
@@ -141,8 +150,19 @@ pub struct Placement {
     pub seen: bool,
     /// 最後に動かした時刻（動きの段・読み直しで別の場所に見つけた）。動いている間は OCR の読み落としを数えない
     pub moved_at: Option<Instant>,
+    pub last_step: (i32, i32),
+    /// Earliest capture in the current changed-ink / zero-displacement episode.
+    pub zero_digit_frame: Option<u64>,
     /// 字が少しだけ変わって見えたが、隠さずに待っている（読み直しで同じ文と分かれば、その場で描き直す）
     pub held_at: Option<Instant>,
+    /// 手前の物に字の一部が隠れているので、訳のその所を切り抜いている（窓の枠からの相対。pipeline/occlusion.rs）
+    pub cut: Option<Rect>,
+    /// 前の回に、手前の物に隠れていると見た所（先まで広げる前。物の動きを測る）
+    pub cut_seen: Option<Rect>,
+    /// 手前の物に隠れた形を最後に見た時刻（一部でも全部でも）。隠れている間は、読めなくても消さない（`COVER_KEEP` まで）
+    pub occluded_at: Option<Instant>,
+    /// 手前の物に字が全部隠れたので隠している（物がどいて同じ字が見えたら、読み直さずに戻す）
+    pub covered: bool,
     /// 描いたときと形が違って見えた読み（1 回だけでは組み直さない。次の読みも同じ形なら組み直す: `confirm_retypeset`）
     pub resize_seen: Option<UiaBlock>,
     /// 描いた地（BGRA、premultiplied、`region` の大きさ）。地を作り直したら差し替える（開発用の書き出し:
@@ -173,6 +193,9 @@ impl Placement {
 
     /// 表示・監視・次の配置判定で使う位置を、同じ移動量で更新する。
     pub fn move_by(&mut self, dx: i32, dy: i32) {
+        if (dx, dy) != (0, 0) {
+            self.ground_history = Default::default();
+        }
         self.region.x += dx;
         self.region.y += dy;
         self.footprint.x += dx;
@@ -181,7 +204,53 @@ impl Placement {
         self.rel.y += dy;
         self.block.move_lines(dx, dy);
         self.moved_at = Some(Instant::now());
+        self.last_step = (dx, dy);
+        self.zero_digit_frame = None;
         self.shift = (self.shift.0 + dx, self.shift.1 + dy);
+    }
+}
+
+#[derive(Default)]
+pub struct InkLight(Vec<(usize, i16)>);
+
+impl InkLight {
+    fn value(p: &[u8]) -> i16 {
+        ((29 * i32::from(p[0]) + 150 * i32::from(p[1]) + 77 * i32::from(p[2])) / 256) as i16
+    }
+
+    pub fn read(mask: &[u8], bgra: &[u8]) -> Self {
+        let count = mask.iter().filter(|&&m| m != 0).count();
+        if count < 8 || mask.len() != bgra.len() / 4 {
+            return Self::default();
+        }
+        Self(
+            mask.iter()
+                .enumerate()
+                .filter(|(_, m)| **m != 0)
+                .step_by(count.div_ceil(48))
+                .map(|(i, _)| (i, Self::value(&bgra[4 * i..4 * i + 3])))
+                .collect(),
+        )
+    }
+
+    pub fn changed(&self, region: Rect, pixels: &[u8], part: Rect) -> bool {
+        if self.0.is_empty() || region.w <= 0 || part.w <= 0 {
+            return false;
+        }
+        let mut brighter = 0;
+        let mut darker = 0;
+        for &(i, previous) in &self.0 {
+            let x = region.x + (i % region.w as usize) as i32 - part.x;
+            let y = region.y + (i / region.w as usize) as i32 - part.y;
+            if !(0..part.w).contains(&x) || !(0..part.h).contains(&y) {
+                continue;
+            }
+            let at = 4 * (y as usize * part.w as usize + x as usize);
+            let delta = Self::value(&pixels[at..at + 3]) - previous;
+            brighter += usize::from(delta >= 40);
+            darker += usize::from(delta <= -40);
+        }
+        brighter.max(darker) * 4 >= self.0.len() * 3
     }
 }
 
@@ -237,6 +306,13 @@ impl Map {
         }
     }
 
+    /// 動く背景でも、直前の OCR が同じ位置で同じ全文を返していれば表示できる。
+    pub fn repeated_ocr(&self, text: &str, rel: Rect) -> bool {
+        self.history.iter().any(|(read, at, previous, _)| {
+            read + 1 == self.ocr_reads && previous == text && iou(*at, rel) >= 0.5
+        })
+    }
+
     /// OCR で読み直したあとの最初の `read` のあとに呼ぶ: OCR の欠片の、続けて読めた回数を 1 増やす。はじめて
     /// 読めた欠片は、前の 2 回に似た文（`similar`。伸びていない: 字が少しずつ出ているのではない）が同じ所に
     /// あれば、その続きとして数える。`calm` で辺りが止まっていたかも決める。読み直していなければ何もしない。
@@ -248,13 +324,16 @@ impl Map {
         self.counted = n;
         self.history.retain(|h| h.0 + 2 >= n);
         let mut now = Vec::new();
+        // 前の読みより 1 字長いのは、OCR の揺れとして続きに数える。低遅延では数えない: 読む間が 0.1 秒ほどと短く、
+        // 1 字ずつ打ち出される行は、読むたびに 1 字ずつ伸びる（伸びている途中を「2 回同じに読めた」と取り違えた）
+        let grow = usize::from(!crate::lag::low_latency());
         for p in self.pieces.iter().filter(|p| p.block.ocr) {
             let u = self.units.entry(p.id).or_default();
             u.reads += 1;
             if u.reads == 1 {
                 let len = p.block.text.chars().count();
                 let before = self.history.iter().filter(|h| {
-                    iou(h.1, p.rel) >= 0.5 && len <= h.2.chars().count() + 1 && similar(&h.2, &p.block.text)
+                    iou(h.1, p.rel) >= 0.5 && len <= h.2.chars().count() + grow && similar(&h.2, &p.block.text)
                 });
                 if let Some(r) = before.map(|h| h.3).max() {
                     u.reads = r + 1;
@@ -269,8 +348,13 @@ impl Map {
     pub fn read(&mut self, blocks: Vec<UiaBlock>, frame: Rect, scale: f32) -> (Vec<u64>, Vec<ContainerChange>) {
         self.containers[0].clip = Rect { x: 0, y: 0, w: frame.w, h: frame.h };
         let mut changes = Vec::new();
-        let boxes: Vec<ContainerId> =
-            blocks.iter().map(|b| self.container_for(b.clip.map(|c| relative(c, frame)), &mut changes)).collect();
+        // Reserve every exact clip in this scan before matching last scan's resized views.
+        let mut clips = Vec::new();
+        for c in blocks.iter().filter_map(|b| b.clip).map(|c| relative(c, frame)) {
+            if !clips.contains(&c) { clips.push(c); }
+        }
+        let boxes: Vec<ContainerId> = blocks.iter()
+            .map(|b| self.container_for(b.clip.map(|c| relative(c, frame)), &clips, &mut changes)).collect();
         let prev = std::mem::take(&mut self.pieces);
         let rels: Vec<Rect> = blocks.iter().map(|b| relative(b.bounds(), frame)).collect();
         let tols: Vec<i32> = blocks.iter().map(|b| ((0.25 * em_px(b, scale)) as i32).max(3)).collect();
@@ -343,7 +427,7 @@ impl Map {
 
     /// 見えている範囲 `clip_rel`（窓の枠からの相対）の入れ物。同じ範囲（大きさが変わったものは、重なりの多いもの）が
     /// あればそれ、無ければ作る。範囲が無ければ窓そのもの。
-    fn container_for(&mut self, clip_rel: Option<Rect>, changes: &mut Vec<ContainerChange>) -> ContainerId {
+    fn container_for(&mut self, clip_rel: Option<Rect>, current: &[Rect], changes: &mut Vec<ContainerChange>) -> ContainerId {
         let Some(c) = clip_rel.filter(|c| c.w > 0 && c.h > 0) else { return ROOT };
         let overlap = |a: Rect, b: Rect| {
             let i = clip(a, b);
@@ -352,7 +436,7 @@ impl Map {
         if let Some(k) = self.containers.iter().position(|k| k.kind == Kind::View && k.clip == c) {
             return self.containers[k].id;
         }
-        if let Some(k) = self.containers.iter().position(|k| k.kind == Kind::View && overlap(k.clip, c) > 0.8) {
+        if let Some(k) = self.containers.iter().position(|k| k.kind == Kind::View && !current.contains(&k.clip) && overlap(k.clip, c) > 0.8) {
             // 窓の大きさが変わった・表示域が少し動いた: 同じ入れ物の外枠を直す
             self.containers[k].clip = c;
             changes.push(ContainerChange::Clip(self.containers[k].id, c));
@@ -412,6 +496,7 @@ mod tests {
             clip: None,
             guard: Vec::new(),
             words: Vec::new(),
+            inline_color: None,
             hints: Vec::new(),
         }
     }
@@ -445,6 +530,23 @@ mod tests {
         m.read(vec![block("Save", 110, 200), block("Save", 110, 300)], FRAME, 1.0);
         assert_eq!(m.pieces[0].id, a);
         assert_eq!(m.pieces[1].id, b);
+    }
+
+    #[test]
+    fn review_concurrent_nested_clips_keep_separate_ids_in_both_orders() {
+        let outer = UiaBlock { clip: Some(FRAME), ocr: true, ..block("Title", 120, 120) };
+        let inner = UiaBlock { clip: Some(Rect { x: 120, y: 180, w: 600, h: 300 }), ..block("Page", 150, 210) };
+        for pair in [[outer.clone(), inner.clone()], [inner.clone(), outer.clone()]] {
+            let mut m = Map::new();
+            m.read(vec![pair[1].clone()], FRAME, 1.0);
+            let original = m.pieces[0].container;
+            m.read(pair.to_vec(), FRAME, 1.0);
+            let ids = [m.pieces[0].container, m.pieces[1].container];
+            assert_ne!(ids[0], ids[1]);
+            assert_eq!(ids[1], original);
+            m.read(vec![pair[1].clone(), pair[0].clone()], FRAME, 1.0);
+            assert_eq!([m.pieces[0].container, m.pieces[1].container], [ids[1], ids[0]]);
+        }
     }
 
     #[test]
@@ -483,12 +585,16 @@ mod tests {
             m.read(vec![ocr(text)], FRAME, 1.0);
             m.count_reads(any, |_| false);
             assert!(!m.units[&m.pieces[0].id].steady(), "{text}");
+            assert!(!m.repeated_ocr(text, m.pieces[0].rel));
         }
         // 出きった文を 2 回読めた
         m.ocr_reads += 1;
         m.read(vec![ocr("You quicken your pace and try")], FRAME, 1.0);
         m.count_reads(same, |_| false);
         assert!(m.units[&m.pieces[0].id].steady());
+        let rel = m.pieces[0].rel;
+        assert!(m.repeated_ocr("You quicken your pace and try", rel));
+        assert!(!m.repeated_ocr("You quicken your pace and try", Rect { y: rel.y + 50, ..rel }));
         // 読み直していない回（前の OCR の結果をまた使う）は数えない
         m.read(vec![ocr("Health-20")], FRAME, 1.0);
         m.count_reads(same, |_| false);

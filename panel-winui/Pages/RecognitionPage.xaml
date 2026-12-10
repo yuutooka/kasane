@@ -14,11 +14,25 @@
             <TextBlock Text="文字認識" Style="{StaticResource PageTitle}" />
             <TextBlock Text="画面の英語の見つけ方と、処理に使う力を選びます。" Style="{StaticResource PageLead}" />
             <c:SettingGroup>
+                <c:SettingRow Header="読む言語（韓国語・中国語は試験的）"
+                              Description="画面の文字の言語です。韓国語・中国語には Windows の OCR の言語パックが要ります（入れるのに管理者の許可が要ります）。英語のほかでは NPU の文字検出を使わず、OCR だけで読みます。local-light は英語しか訳せません。">
+                    <ComboBox x:Name="SourceLang" Width="300"
+                              ToolTipService.ToolTip="「自動」は、ウィンドウごとに入っている OCR で読み比べて選びます（30 秒ごとに選び直します）。日本語の画面は訳しません。">
+                        <x:String>英語（標準）</x:String>
+                        <x:String>韓国語</x:String>
+                        <x:String>中国語（簡体字）</x:String>
+                        <x:String>中国語（繁体字）</x:String>
+                        <x:String>自動（英語・韓国語・中国語）</x:String>
+                    </ComboBox>
+                </c:SettingRow>
                 <c:SettingRow Header="UI オートメーションで読む" Description="読み取りが遅いアプリでオフにすると、画面の文字を OCR だけで読みます。">
                     <ToggleSwitch x:Name="Uia" />
                 </c:SettingRow>
                 <c:SettingRow Header="NPU で文字を検出する" Description="OCR が見落とした文字（模様の上の文字や飾り文字など）を補います。">
                     <ToggleSwitch x:Name="K2" />
+                </c:SettingRow>
+                <c:SettingRow Header="動いている間も読んで訳す" Description="オフでは、画面が動いている間は読み取りを控え、止まってから訳を出します。オンにすると、スクロール中も読み取って訳を出します（処理が増え、位置がずれることがあります）。">
+                    <ToggleSwitch x:Name="ReadWhileMoving" />
                 </c:SettingRow>
                 <c:SettingRow Header="先読み翻訳" Description="スクロールする前に、ブラウザなどの文書の続きの段落を翻訳しておきます。">
                     <ToggleSwitch x:Name="Prefetch" />
@@ -26,8 +40,26 @@
                 <c:SettingRow Header="画面キャプチャに翻訳を含める" Description="録画、スクリーンショット、画面共有に訳文を映します。">
                     <ToggleSwitch x:Name="Capture" />
                 </c:SettingRow>
-                <c:SettingRow Header="パフォーマンス優先" Description="監視の間隔を詰めて優先度を上げるため、ほかのアプリが重くなることがあります。">
-                    <ToggleSwitch x:Name="AllOut" />
+                <c:SettingRow Header="処理の速さ"
+                              Description="「パフォーマンス優先」は監視の間隔を詰めて優先度を上げます。「低遅延（最速）」はさらに、文字が出てから訳文が出るまでの遅れを縮めるために CPU・NPU を多く使い、翻訳サービス（DeepL など）の訳が届くまで、パソコンの中の軽い翻訳の訳を先に出して差し替えます。どちらも、ほかのアプリが重くなることがあります。">
+                    <ComboBox x:Name="Speed" Width="300"
+                              ToolTipService.ToolTip="標準でも、CPU が埋まって訳文の描画が待たされたときは、描画だけ一時的に優先度を上げます。先に出す訳は確定の訳より質が下がりますが、すぐに差し替わり、翻訳メモリには残しません。">
+                        <x:String>標準</x:String>
+                        <x:String>パフォーマンス優先</x:String>
+                        <x:String>低遅延（最速）</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="数" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
+                <c:SettingRow Header="数を含む文の訳し方"
+                              Description="読み取った数が確かでないときの扱いです。数だけの行（ステータスの値など）は、どちらでも訳さずに元のまま見せます。">
+                    <ComboBox x:Name="Numbers" Width="300"
+                              ToolTipService.ToolTip="「数を外して訳す」は数の読み違いが訳に入りませんが、訳文の横に元の数字が残ります。">
+                        <x:String>数も含めて文ごと訳す（標準）</x:String>
+                        <x:String>確かでない数を外して訳す</x:String>
+                    </ComboBox>
                 </c:SettingRow>
             </c:SettingGroup>
 
@@ -42,6 +74,28 @@
                         <x:String>使わない</x:String>
                     </ComboBox>
                 </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="ウィンドウの選び方" Style="{StaticResource GroupTitle}" />
+            <TextBlock Style="{StaticResource Caption}" Margin="0,-2,0,10" TextWrapping="Wrap"
+                       Text="Ctrl+Alt+T を押したとき、ここに追加したアプリのウィンドウは、カーソルの下にあっても選ばずに、その下のウィンドウを選びます。いつも手前に出ている小さなウィンドウに使います。" />
+            <c:SettingGroup>
+                <c:SettingRow Header="飛ばすアプリを追加" Description="プロセス名で指定します（例: obs64.exe）。">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBox x:Name="NewSkip" Width="220" PlaceholderText="プロセス名" />
+                        <Button x:Name="AddSkip" Content="追加" />
+                    </StackPanel>
+                </c:SettingRow>
+                <ContentControl HorizontalContentAlignment="Stretch" IsTabStop="False">
+                    <Grid Height="128" Tag="area">
+                        <ScrollViewer Padding="0,4,0,4">
+                            <StackPanel x:Name="Skipped" />
+                        </ScrollViewer>
+                        <TextBlock x:Name="SkippedEmpty" Margin="16,0,16,0" VerticalAlignment="Center" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource Text2Brush}"
+                                   Text="追加したアプリはありません。kasane 自身・クリックが通り抜けるウィンドウ・ほかのアプリのオーバーレイ（Discord・Steam のオーバーレイを含む）は、追加しなくても飛ばします。" />
+                    </Grid>
+                </ContentControl>
             </c:SettingGroup>
         </StackPanel>
       </Grid>

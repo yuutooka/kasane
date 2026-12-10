@@ -80,6 +80,8 @@ public static class LayoutCheck
                 await Settle();
                 await Task.Delay(400);
                 var pageRoot = window.PageElements.First(p => (string)p.Tag == page);
+                File.AppendAllText(Path.Combine(outDir, "sizes.txt"),
+                    $"{page}: window {window.Content.XamlRoot.Size.Width:0} page {pageRoot.ActualWidth:0} {window.PaneState}\n");
                 await Shot(pageRoot, Path.Combine(outDir, $"{page}.png"), Look.ContentColor());
             }
         }
@@ -184,13 +186,16 @@ public static class LayoutCheck
             new("待ち時間", Do(() => Find<Slider>("display", "PeekWait").Value = 1500)),
         ]);
         // 頁が隠れている間は部品が木に無いので、名前で引く（切り替えるときに引く）
-        yield return ("recognition", new[] { "Uia", "K2", "Prefetch", "Capture", "AllOut" }
+        yield return ("recognition", new[] { "Uia", "K2", "Prefetch", "Capture" }
             .Select(name => new Step(name, Do(() =>
             {
                 var t = Find<ToggleSwitch>("recognition", name);
                 t.IsOn = !t.IsOn;
             })))
+            .Append(new Step("低遅延", Do(() => Find<ComboBox>("recognition", "Speed").SelectedIndex = 2)))
             .Append(new Step("背景の動き", Do(() => Find<ComboBox>("recognition", "W1Veto").SelectedIndex = 1)))
+            .Append(new Step("飛ばす1つ", Do(() => Live.Set("pick_skip", new JsonArray("obs64.exe")))))
+            .Append(new Step("飛ばす6つ", Do(() => Live.Set("pick_skip", new JsonArray("a.exe", "b.exe", "c.exe", "d.exe", "e.exe", "f.exe")))))
             .ToArray());
         yield return ("learning",
         [

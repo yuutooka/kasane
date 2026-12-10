@@ -79,8 +79,12 @@ public sealed partial class DisplayPage : UserControl
         MotionChoice.SelectionChanged += (_, _) => ShowMotion();
         ShowMotion();
         Bind.Toggle(FineMotion, "fine_motion", true);
+        Bind.Toggle(AutoDisplayTiming, "auto_display_timing", false);
+        Bind.Toggle(TemporalGround, "temporal_ground", false);
         Bind.Toggle(FadeOut, "fade_out", true);
+        Bind.Toggle(InlineColor, "inline_color", false);
         Bind.Toggle(Pending, "pending", true);
+        Bind.Toggle(RightClickWithoutFocus, "right_click_without_focus", false);
 
         // 常に翻訳のときだけ働く。ほかの表示モードでは薄く見せる（設定は前もって変えられる）
         Bind.Toggle(Peek, "peek", false);
@@ -97,12 +101,12 @@ public sealed partial class DisplayPage : UserControl
         Prefs.Changed += ShowSample;
         Compare.Checked += (_, _) =>
         {
-            SampleBefore.Opacity = 1;
+            Fade.To(SampleBefore, 1, 300);
             ShowSample();
         };
         Compare.Unchecked += (_, _) =>
         {
-            SampleBefore.Opacity = 0;
+            Fade.To(SampleBefore, 0, 300);
             ShowSample();
         };
         // ポイントしたとき: 標準は訳した後のまま、作り直した所と重ねた広さを強調（開発者向けの頁で、前の見せ方〈訳す前に縞〉も選べる）。
@@ -138,7 +142,25 @@ public sealed partial class DisplayPage : UserControl
         Bind.Toggle(Extend, "extend", true, fit: true);
         Bind.Toggle(Wrap, "wrap", true, fit: true);
         Bind.Choice(Fallback, "fallback", ["normal", "note", "english", "here"], "normal", fit: true);
+
+        // 収め方の優先度（本体の `priority_*`、−2〜+2。スライダーは −20〜20 の 0.1 刻み）
+        foreach (var (slider, text, key) in new[]
+                 {
+                     (PriorityShrink, PriorityShrinkText, "priority_shrink"),
+                     (PriorityWrap, PriorityWrapText, "priority_wrap"),
+                     (PriorityWiden, PriorityWidenText, "priority_widen"),
+                     (PriorityShift, PriorityShiftText, "priority_shift"),
+                     (PriorityOverflow, PriorityOverflowText, "priority_overflow"),
+                 })
+        {
+            var label = text;
+            Bind.Slider(slider, key, 0.0, 0.1, shown: v => label.Text = PriorityLabel(v / 10.0));
+        }
     }
+
+    /// 優先度の見せ方: 0 は「標準」、正は「先に」、負は「後に」（+1 でその手の費用が半分）
+    static string PriorityLabel(double p) =>
+        Math.Abs(p) < 0.05 ? "標準" : p > 0 ? $"先に +{p:0.0}" : $"後に {p:0.0}";
 
     static readonly string[] MotionIds = ["smooth", "predict", "predict_soft", "predict_old", "flow", "jump"];
 
@@ -148,7 +170,7 @@ public sealed partial class DisplayPage : UserControl
         "速さを測って先回りします。最も遅れず、急に止まると少し行き過ぎます。",
         "表示の遅れの分だけ先回りし、行き過ぎやがくつきが少ない動きです。",
         "前の作りの先読みです。新しい先読みと比べるためのものです。",
-        "先読みと同じ見立てで、向きや速さを急に変えずに乗り換えます。がくつきがいちばん少ない動きです。",
+        "速さもなめらかにつなぐ先読みです。がくつきが最も少ない動きです。",
         "原文が動いたら、すぐその位置へ移します。",
     ];
 
@@ -228,9 +250,9 @@ public sealed partial class DisplayPage : UserControl
     /// <summary>ポイントしている間だけ、強調の絵を出す。作り直した所は入っているときだけ、訳文を描く前の背景は右ダブルクリックの後だけ。</summary>
     void ShowHover()
     {
-        SampleHover.Opacity = _hovering ? 1 : 0;
-        SamplePixels.Opacity = _hovering && _pixels ? 1 : 0;
-        SampleErased.Opacity = _hovering && _erased ? 1 : 0;
+        Fade.To(SampleHover, _hovering ? 1 : 0, 450);
+        Fade.To(SamplePixels, _hovering && _pixels ? 1 : 0, 450);
+        Fade.To(SampleErased, _hovering && _erased ? 1 : 0, 350);
     }
 
     /// <summary>

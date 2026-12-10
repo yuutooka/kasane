@@ -2,8 +2,13 @@
 //! 窓の取り込み画像から読む。
 //!
 //! 英語のエンジン（en-US が無ければ en-GB）を使う。日本語のエンジンは英語で誤りが多く 5〜6 倍遅い
-//! （2026-10-03 実測: en-GB は UI 文字で CER 0〜4.6%、全画面 190 ms）。読んだ行は、同じ段落の行を
+//! （2026-10-03 実測: en-GB は UI 文字で CER 0〜4.6%、全画面 190 ms）。読む言語（設定 `source_lang`、lang.rs。試験的）が
+//! 韓国語・中国語なら、その言語のエンジン（言語パックが要る）。読んだ行は、同じ段落の行を
 //! 幾何でまとめてから翻訳に回す（調査 B: DeepL は OCR 行を先に束ねると 79 → 93 点）。
+//!
+//! 行のまとめ方・訳さない行の決まりは英語から始まった（大文字・文の終わりの「.」・語の数・英字の数）。中国語・韓国語の
+//! 字（ハングル・漢字）は `lang` の決まりで数える（1 字を英字 2 字に・空白の無い漢字の並びは 2 字で 1 語に・「。」も
+//! 文の終わりに）。英語の OCR はハングル・漢字を出さないので、英語の画面では前と同じ。
 
 use windows::core::{Result, HSTRING};
 use windows::Globalization::Language;
@@ -12,6 +17,7 @@ use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
 
 use crate::geom::Rect;
+use crate::lang::{self, Source};
 
 /// 読んだ 1 行。座標は渡した絵の中の px。
 #[derive(Clone, Debug)]
@@ -32,23 +38,58 @@ pub struct Word {
 pub struct Ocr {
     engine: OcrEngine,
     pub language: String,
+    /// 読む言語
+    pub source: Source,
 }
 
 impl Ocr {
     /// 英語の OCR エンジンを作る。英語が入っていなければエラー。
     pub fn new() -> Result<Self> {
-        for tag in ["en-US", "en-GB", "en"] {
-            let lang = Language::CreateLanguage(&HSTRING::from(tag))?;
+        Self::for_source(Source::En)
+    }
+
+    /// 言語 `source` の OCR エンジンを作る（`lang::Source::ocr_tags` の、入っている物を前から）。入っていなければエラー。
+    pub fn for_source(source: Source) -> Result<Self> {
+        // 開発用: 英語のほかの言語を、別の入っている OCR で読む（`KASANE_OCR_TAG=ja`。言語パックを入れる前に、漢字の画面の
+        // 流れを日本語の OCR で試す）
+        if let Some(tag) = std::env::var("KASANE_OCR_TAG").ok().filter(|_| source != Source::En) {
+            return Self::for_tags(&[tag.as_str()], source);
+        }
+        if let Ok(e) = Self::for_tags(source.ocr_tags(), source) {
+            return Ok(e);
+        }
+        let why = if source == Source::En {
+            "英語の OCR が入っていません（設定 > 時刻と言語 > 言語 で英語を追加）".to_string()
+        } else {
+            format!(
+                "{}の OCR が入っていません（管理者の PowerShell で Add-WindowsCapability -Online -Name {}）",
+                source.label(),
+                source.ocr_capability()
+            )
+        };
+        Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), why))
+    }
+
+    /// 言語の名前 `tags`（BCP 47）の、入っている物を前から使うエンジン（`source` は覚えておくだけ）
+    pub fn for_tags(tags: &[&str], source: Source) -> Result<Self> {
+        for tag in tags {
+            let lang = Language::CreateLanguage(&HSTRING::from(*tag))?;
             if OcrEngine::IsLanguageSupported(&lang)? {
                 if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
-                    return Ok(Self { engine, language: tag.to_string() });
+                    return Ok(Self { engine, language: tag.to_string(), source });
                 }
             }
         }
-        Err(windows::core::Error::new(
-            windows::core::HRESULT(0x80004005u32 as i32),
-            "英語の OCR が入っていません（設定 > 時刻と言語 > 言語 で英語を追加）",
-        ))
+        Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), "OCR の言語が入っていません"))
+    }
+
+    /// 言語 `source` の OCR が入っているか
+    pub fn available(source: Source) -> bool {
+        source.ocr_tags().iter().any(|tag| {
+            Language::CreateLanguage(&HSTRING::from(*tag))
+                .and_then(|l| OcrEngine::IsLanguageSupported(&l))
+                .unwrap_or(false)
+        })
     }
 
     /// BGRA（上から下）の絵を読む。
@@ -108,7 +149,8 @@ impl Ocr {
             // 語と語の隙間に面の境目（色の違う面・区切りの線）があれば、そこで別の行にする（横に並んだタブ・ボタン）
             for part in split_at_faces(bgra, w as usize, boxes) {
                 let rect = part.iter().skip(1).fold(part[0].rect, |a, w| union(a, w.rect));
-                lines.push(Line { text: part.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "), rect });
+                // 中国語の OCR は 1 字ずつを語として返す: 漢字どうしの間には空白を置かない（`lang::join_words`）
+                lines.push(Line { text: lang::join_words(part.iter().map(|w| w.text.as_str())), rect });
                 all_words.push(part);
             }
         }
@@ -182,11 +224,20 @@ pub fn split_at_faces(bgra: &[u8], w: usize, words: Vec<Word>) -> Vec<Vec<Word>>
     let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
     let em = em_of(&text, rect.h);
     let advance = advance_of(&text, rect.w);
+    let wide = lang::mostly_wide(&text);
     let mut out: Vec<Vec<Word>> = Vec::new();
     for word in words {
         match out.last_mut() {
             Some(run)
-                if !face_boundary(bgra, w, run.last().expect("runs are never empty").rect, word.rect, em, advance) =>
+                if !face_boundary_in(
+                    bgra,
+                    w,
+                    run.last().expect("runs are never empty").rect,
+                    word.rect,
+                    em,
+                    advance,
+                    wide,
+                ) =>
             {
                 run.push(word)
             }
@@ -207,7 +258,19 @@ pub fn split_at_faces(bgra: &[u8], w: usize, words: Vec<Word>) -> Vec<Vec<Word>>
 ///
 /// 両側の地がまだら（絵・写真の上の字: 画素の 6 割が中央値から `FACE_DIFF` 以内に入らない）なら、地が決まらないので
 /// どちらも見ない（境目なしとする）。隙間が無い（重なる・接する）箱も境目なし。
+#[cfg(test)]
 pub fn face_boundary(px: &[u8], pw: usize, a: Rect, b: Rect, em: f32, advance: f32) -> bool {
+    face_boundary_in(px, pw, a, b, em, advance, false)
+}
+
+/// 区切りの線とみなす細い物の幅の上限（em の倍）: ハングル・漢字の行だけ（`face_boundary_in` の `wide_text`）
+const WIDE_SEPARATOR_EM: f32 = 0.2;
+
+/// `face_boundary` に、行がハングル・漢字の文か（`wide_text`）を足した形。OCR が読み落とした漢字が語の隙間に残ると、その字の
+/// 背の高い部分（「統」の糸へん）が 2 の区切りの線に見え、行を切っていた（2026-11-27 合成の繁体字の画面: 「系統設定」を
+/// 「… ” 定」と読み、「定」だけを訳して「系統設」が残った）。ハングル・漢字の行では、区切りの線を幅 `WIDE_SEPARATOR_EM` em
+/// までの物に限る（英字の行は前と同じ）。`wide_text` は行がハングル・漢字の文か
+pub fn face_boundary_in(px: &[u8], pw: usize, a: Rect, b: Rect, em: f32, advance: f32, wide_text: bool) -> bool {
     let ph = (px.len() / 4 / pw.max(1)) as i32;
     let (gx0, gx1) = ((a.x + a.w).max(0), b.x.min(pw as i32));
     let (y0, y1) = (a.y.min(b.y).max(0), (a.y + a.h).max(b.y + b.h).min(ph));
@@ -277,10 +340,13 @@ pub fn face_boundary(px: &[u8], pw: usize, a: Rect, b: Rect, em: f32, advance: f
         mask[start] = false;
         stack.push(start);
         let (mut top, mut bottom, mut count) = (usize::MAX, 0, 0usize);
+        let (mut left, mut right) = (usize::MAX, 0);
         while let Some(i) = stack.pop() {
             let (x, y) = (i % gw, i / gw);
             top = top.min(y);
             bottom = bottom.max(y);
+            left = left.min(x);
+            right = right.max(x);
             count += 1;
             for (dx, dy) in [(-1i32, -1i32), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
                 let (nx, ny) = (x as i32 + dx, y as i32 + dy);
@@ -297,10 +363,12 @@ pub fn face_boundary(px: &[u8], pw: usize, a: Rect, b: Rect, em: f32, advance: f
         let rows = (bottom + 1 - top) as f32;
         let reach = ((y1 - y0) as f32 * 0.15).ceil() as i32;
         let (top, bottom) = (by0 + top as i32, by0 + bottom as i32);
+        let thin = !wide_text || (right + 1 - left) as f32 <= (WIDE_SEPARATOR_EM * em).max(3.0);
         if rows >= 0.8 * line_h
             && (count as f32 / rows) <= 0.35 * line_h
             && top <= y0 + reach
             && bottom >= y1 - 1 - reach
+            && thin
         {
             return true;
         }
@@ -418,9 +486,10 @@ pub fn rejoin_split_words(words: Vec<(String, [f32; 4])>) -> Vec<(String, [f32; 
     out
 }
 
-/// 数だけ・数と単位だけ・英字が 1 字までの行か（それだけでは訳さない。前の行の続きなら文に入れる）。
+/// 数だけ・数と単位だけ・英字が 1 字までの行か（それだけでは訳さない。前の行の続きなら文に入れる）。ハングル・漢字は
+/// 1 字を英字 2 字に数える（`lang::letter_weight`: 1 字の札「攻」も訳す）。
 pub fn value_only(text: &str) -> bool {
-    text.chars().filter(|c| c.is_ascii_alphabetic()).count() < 2 || looks_like_value(text)
+    lang::letter_weight(text) < 2 || looks_like_value(text)
 }
 
 /// キーの名前（設定の画面のキーの割り当ての欄。訳さない）
@@ -449,13 +518,18 @@ pub fn key_names(text: &str) -> bool {
 
 /// 数と単位だけの行か（訳さずに残す: ゲームの数値の欄「45/min」「x2」「12.5 s」「+15 HP」）。数字があり、字は単位らしい
 /// 短い語（4 字以下）が 1 つだけ。「45/min」を訳して「451分」と描いていた。
+/// 数より前にある 2 字以上の語は単位でなく項目の名前（「Drag: 2」「Leg 6」、読み違えた「Thru* 165」）: 訳す。前は
+/// これも数値の欄とみなして英語のまま残し、ステータスの欄で訳された行と英語の行が混ざった（ユーザー 2026-11-27:
+/// 数だけの物だけを外し、語の入った物はふつうに訳す）
 pub fn looks_like_value(text: &str) -> bool {
     let t = text.trim();
-    if !t.chars().any(|c| c.is_ascii_digit()) {
+    let Some(first_digit) = t.find(|c: char| c.is_ascii_digit()) else {
         return false;
-    }
+    };
     let words: Vec<&str> = t.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).collect();
-    words.len() <= 1
+    let label = t[..first_digit].chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2;
+    !label
+        && words.len() <= 1
         && words.iter().all(|w| w.len() <= 4)
         && t.chars().all(|c| c.is_ascii_alphanumeric() || " .,:/%+-*()~".contains(c) || c == '×')
 }
@@ -484,9 +558,11 @@ pub fn looks_like_code(text: &str) -> bool {
     let symbols = t.chars().filter(|c| "{}[]=<>|&*#$\\/_`~^%@".contains(*c)).count();
     let words = t.split_whitespace().count();
     // コードの記号が多いか、空白の無い長い塊（パス・URL・識別子）だけ
-    // 塊の中の「. / \ _ =」だけを見る（文の終わりの「.」は数えない: 「point-and-click adventure.」は文の終わりの行）
+    // 塊の中の「. / \ _ =」だけを見る（文の終わりの「.」は数えない: 「point-and-click adventure.」は文の終わりの行）。
+    // ハングル・漢字のある塊は文（空白の無い中国語の文の「版本1.2」）
     let inner = t.split_whitespace().any(|w| {
-        w.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']).contains(['/', '\\', '_', '.', '='])
+        !w.chars().any(lang::is_wide_letter)
+            && w.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']).contains(['/', '\\', '_', '.', '='])
     });
     symbols * 100 >= total * 15 || (words <= 2 && total >= 16 && inner)
 }
@@ -495,8 +571,12 @@ pub fn looks_like_code(text: &str) -> bool {
 /// 語を返す（2026-11-16: 切れ端「s h」を訳す側が「はぁ」と訳した）
 pub fn letter_spaced(text: &str) -> Option<String> {
     let toks: Vec<&str> = text.split_whitespace().collect();
-    (toks.len() >= 2 && toks.iter().all(|t| t.chars().count() == 1 && t.chars().all(char::is_alphabetic)))
-        .then(|| toks.concat())
+    // ハングル・漢字の 1 字の語（「나 너」・1 字ずつの中国語）は字の間をあけた題ではない
+    (toks.len() >= 2
+        && toks
+            .iter()
+            .all(|t| t.chars().count() == 1 && t.chars().all(|c| c.is_alphabetic() && !lang::is_wide_letter(c))))
+    .then(|| toks.concat())
 }
 
 /// 「キー: 値」の形の行か（YAML・設定の行: 「name: Login to Azure」「with:」「acrName: myregistry」）。キーは空白の無い
@@ -598,12 +678,13 @@ pub fn join_row_continuations(lines: Vec<Line>, apart: &dyn Fn(&Line, &Line) -> 
             let cont = first.is_some_and(char::is_lowercase)
                 || prev.ends_with(',')
                 || prev.ends_with("...")
-                || prev.ends_with('\u{2026}');
+                || prev.ends_with('\u{2026}')
+                || prev.ends_with(lang::WIDE_CONTINUES);
             overlap * 10 >= h * 6 && gap >= 0 && gap <= 2 * a.rect.h.max(l.rect.h) && cont && !apart(a, &l)
         });
         match next.min_by_key(|a| l.rect.x - (a.rect.x + a.rect.w)) {
             Some(a) => {
-                a.text = format!("{} {}", a.text.trim_end(), l.text.trim_start());
+                a.text = lang::join_words([a.text.trim_end(), l.text.trim_start()]);
                 a.rect = union(a.rect, l.rect);
                 joined += 1;
             }
@@ -666,19 +747,34 @@ pub fn group_with(
             let centre = ((2 * a.x + a.w - 2 * b.x - b.w).abs() as f32) <= 1.2 * lh;
             let right = near(a.x + a.w, b.x + b.w);
             let prev = last.text.trim_end();
-            let ends = prev.ends_with(['.', '!', '?', ':']) && !prev.ends_with("...") && !hangs(prev);
-            let cont =
-                l.text.chars().next().is_some_and(|c| c.is_lowercase()) || prev.ends_with(['-', ',']) || hangs(prev);
-            // 1〜2 語の行（名前・見出し・ラベル）のあとに大文字で始まる行が来たら別の文（チャットの名前と本文）
-            let label = prev.split_whitespace().count() <= 2 && !cont;
-            let column = left || ((centre || right) && (cont || prev.split_whitespace().count() >= 5));
+            // 中国語の「。！？：」も文の終わり、「，、」も続きの印（大文字・小文字の無い字は、ほかの手がかりで）
+            let ends = (prev.ends_with(['.', '!', '?', ':']) || prev.ends_with(lang::WIDE_ENDS))
+                && !prev.ends_with("...")
+                && !hangs(prev);
+            let cont = l.text.chars().next().is_some_and(|c| c.is_lowercase())
+                || prev.ends_with(['-', ','])
+                || prev.ends_with(lang::WIDE_CONTINUES)
+                || hangs(prev);
+            // 1〜2 語の行（名前・見出し・ラベル）のあとに大文字で始まる行が来たら別の文（チャットの名前と本文）。語の数は
+            // 空白の無い漢字の並びを 2 字で 1 語に（`lang::word_count`）
+            let label = lang::word_count(prev) <= 2 && !cont;
+            let column = left || ((centre || right) && (cont || lang::word_count(prev) >= 5));
             // 字の大きさが同じくらいか: 箱の高さそのものではなく、行の字から見込む字の大きさで比べる（小文字だけの行
             // 「once more.」は箱が半分ほどの高さになり、前は別の文になって、訳も小さな字になっていた）
             let (ea, eb) = (em_of(&last.text, a.h), em_of(&l.text, b.h));
             let em = ea.max(eb);
             let step = baseline_of(&l.text, b, eb) - baseline_of(&last.text, a, ea);
-            let near_below = dy > 0.0 && step > 0.0 && step <= 1.35 * em + 4.0 && (ea - eb).abs() <= 0.35 * em;
-            let words = |t: &str| t.split_whitespace().count();
+            // 中国語・韓国語の文は行の間が広い（行の送りが 1.5〜1.8 em。英語は 1.2〜1.35 em）
+            let pitch =
+                if lang::mostly_wide(&last.text) && lang::mostly_wide(&l.text) { WIDE_LINE_PITCH } else { 1.35 };
+            // 字の大きさが違っても、文の続きの印（次の行が小文字で始まる・前の行がハイフンか読点で終わる）があれば
+            // 同じ文（大きな色付きの見出しから本文の小さな字へ続く文: 「3 billion people in 190+ counties」→「to the
+            // Manuals content.」。前は大きさの違いで切れて、本文の切れ端だけを訳し、意味が変わった。2026-12-07 の
+            // Web ページ）
+            let lower_next = l.text.chars().next().is_some_and(|c| c.is_lowercase());
+            let sized = (ea - eb).abs() <= 0.35 * em || lower_next || prev.ends_with(['-', ',']);
+            let near_below = dy > 0.0 && step > 0.0 && step <= pitch * em + 4.0 && sized;
+            let words = lang::word_count;
             let item = near_below
                 && g.len() == 1
                 && (left || centre || right)
@@ -693,8 +789,15 @@ pub fn group_with(
             if key_names(&l.text) {
                 continue;
             }
-            let joins = (column && !label && near_below && (!ends || cont) && (!value || cont)) || (item && !value);
-            let marked = l.text.chars().next().is_some_and(|c| c.is_lowercase()) || prev.ends_with(['-', ',']);
+            // 大きい字の短い行（見出し）の下に、小さな字の大文字で始まる行が来たら別の文（見出しと本文）。前は見出しが
+            // 文で終わっていないので本文につながり、「「世界医療知識啓発デー」「世界医療知識啓発デー」は毎年…」と題が
+            // 2 回入った（2026-12-07 の Web ページ: 見出しの大文字は本文より 17% 高い）。小文字で始まる行は続きのまま
+            let heading = ea >= 1.12 * eb && words(prev) <= 12 && !lower_next && !cont;
+            let joins =
+                (column && !label && near_below && (!ends || cont) && (!value || cont) && !heading) || (item && !value);
+            let marked = l.text.chars().next().is_some_and(|c| c.is_lowercase())
+                || prev.ends_with(['-', ','])
+                || prev.ends_with(lang::WIDE_CONTINUES);
             if joins && (marked || !differ(last, l)) {
                 *by_item |= item && !(column && !label && near_below && (!ends || cont) && (!value || cont));
                 g.push(l.clone());
@@ -722,22 +825,30 @@ pub fn group_with(
     out
 }
 
-/// 一覧の 1 行らしいか（`group_with`）: 5 語まで、頭の印（- • * ·）を除いて大文字か数字で始まり、文の終わり・読点・
-/// ハイフン・続く語（`hangs`）で終わらない
+/// ハングル・漢字の行どうしの、同じ段落とみなす行の送りの上限（em の倍。`group_with`）
+const WIDE_LINE_PITCH: f32 = 1.8;
+
+/// 一覧の 1 行らしいか（`group_with`）: 5 語まで、頭の印（- • * ·）を除いて大文字か数字（大文字の無いハングル・漢字は
+/// その字）で始まり、文の終わり・読点・ハイフン・続く語（`hangs`）で終わらない
 fn list_item(text: &str) -> bool {
     let t = text.trim().trim_start_matches(['-', '\u{2022}', '*', '\u{00b7}', ' ']);
-    let words = t.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+    let words: usize =
+        t.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).map(lang::word_count).sum();
     (1..=5).contains(&words)
-        && t.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit())
+        && t.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit() || lang::is_wide_letter(c))
         && !t.ends_with(['.', '!', '?', ',', ';', ':', '-'])
+        && !t.ends_with(lang::WIDE_ENDS)
+        && !t.ends_with(lang::WIDE_CONTINUES)
         && !hangs(t)
 }
 
 /// 行の箱の高さ `h` から見込む字の大きさ（em）。箱は字にぴったりなので、行に背の高い字（大文字・数字・b d f h k l t）
 /// と下に出る字（g j p q y）があるかで、em に対する高さが変わる（両方 0.93・上だけ 0.72・下だけ 0.71・どちらも無い 0.50）。
+/// ハングル・漢字・かなは em の箱のほぼ全部の高さ（両方と同じ）。
 pub fn em_of(text: &str, h: i32) -> f32 {
-    let up = text.chars().any(|c| c.is_uppercase() || c.is_ascii_digit() || "bdfhklt()[]{}/|!?\"'".contains(c));
-    let down = text.chars().any(|c| "gjpqy()[]{}/|,;".contains(c));
+    let wide = text.chars().any(lang::is_wide_letter);
+    let up = wide || text.chars().any(|c| c.is_uppercase() || c.is_ascii_digit() || "bdfhklt()[]{}/|!?\"'".contains(c));
+    let down = wide || text.chars().any(|c| "gjpqy()[]{}/|,;".contains(c));
     let ratio = match (up, down) {
         (true, true) => 0.93,
         (true, false) => 0.72,
@@ -748,7 +859,7 @@ pub fn em_of(text: &str, h: i32) -> f32 {
 }
 
 fn baseline_of(text: &str, r: Rect, em: f32) -> f32 {
-    let down = text.chars().any(|c| "gjpqy()[]{}/|,;".contains(c));
+    let down = text.chars().any(|c| "gjpqy()[]{}/|,;".contains(c) || lang::is_wide_letter(c));
     (r.y + r.h) as f32 - if down { 0.21 * em } else { 0.0 }
 }
 
@@ -834,7 +945,8 @@ pub fn group_wrapped(lines: &[Line]) -> Vec<Vec<Line>> {
     groups
 }
 
-/// まとめた行をつなげた文。行末のハイフンで切れた単語はつなぐ（Whisper- / ing → Whispering）。
+/// まとめた行をつなげた文。行末のハイフンで切れた単語はつなぐ（Whisper- / ing → Whispering）。中国語の行どうしは
+/// 空白を置かずにつなぐ（`lang::space_between`）。
 pub fn join(group: &[Line]) -> String {
     let mut out = String::new();
     for l in group {
@@ -843,7 +955,7 @@ pub fn join(group: &[Line]) -> String {
             out.pop();
             out.push_str(t);
         } else {
-            if !out.is_empty() {
+            if !out.is_empty() && lang::space_between(&out, t) {
                 out.push(' ');
             }
             out.push_str(t);
@@ -987,6 +1099,11 @@ pub(crate) mod tests {
         for t in ["Level 5 boss", "Max Energy", "Save 2 files", "Wave 3 of 10"] {
             assert!(!looks_like_value(t), "{t}");
         }
+        // 数より前の語は項目の名前（ステータスの欄）: 訳す
+        for t in ["Drag: 2", "Leg 6", "Thru* 165", "HP: 50"] {
+            assert!(!looks_like_value(t) && !value_only(t), "{t}");
+        }
+        assert!(value_only("2") && value_only("0.65") && value_only("1,500"));
     }
 
     use super::*;
@@ -1024,6 +1141,30 @@ pub(crate) mod tests {
         assert_eq!(texts.len(), 5, "{texts:?}");
         assert!(texts[2].starts_with("The variable count") && texts[2].ends_with("right now."));
         assert_eq!(texts[3], "On branch main");
+    }
+
+    #[test]
+    fn mixed_sizes_join_on_a_continuation_but_a_heading_stays_apart() {
+        let sized = |text: &str, y: i32, h: i32| Line { text: text.into(), rect: Rect { x: 20, y, w: 300, h } };
+        // 大きな色付きの書き出しから、小さな本文へ続く文
+        let lead = vec![
+            sized("350 medical experts", 100, 30),
+            sized("continually update The Manuals'", 136, 18),
+            sized("content to reflect the most current.", 160, 18),
+        ];
+        let texts: Vec<String> = group(&lead).iter().map(|g| join(g)).collect();
+        assert_eq!(texts, ["350 medical experts continually update The Manuals' content to reflect the most current."]);
+        // 太い見出しと、大文字で始まる本文
+        let titled = vec![
+            sized("Global Medical Knowledge Awareness Day", 100, 22),
+            sized("Global Medical Knowledge Awareness Day takes place", 128, 19),
+            sized("annually on October 15th.", 150, 19),
+        ];
+        let texts: Vec<String> = group(&titled).iter().map(|g| join(g)).collect();
+        assert_eq!(
+            texts,
+            ["Global Medical Knowledge Awareness Day", "Global Medical Knowledge Awareness Day takes place annually on October 15th."]
+        );
     }
 
     #[test]
@@ -1218,6 +1359,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_unread_han_letter_between_two_words_is_not_a_separator() {
+        // 中国語のメニューの項目（字 28 px）: OCR が「系」「定」だけを読み、間の「統設」を読み落とした。間に残った字の
+        // 背の高い部分（糸へんの幅 0.4 em ほどの塊）は、区切りの線ではない。幅 2 px の縦の線は区切り
+        let (w, h) = (300usize, 50usize);
+        let mut px = page(w, h, [30, 22, 40]);
+        let a = Rect { x: 20, y: 10, w: 28, h: 29 };
+        let b = Rect { x: 112, y: 10, w: 28, h: 29 };
+        strokes(&mut px, w, a, [240, 240, 240]);
+        strokes(&mut px, w, b, [240, 240, 240]);
+        let em = em_of("系定", 29);
+        // 読み落とした字: 縦の線 2 本を横の線でつないだ、幅 12 px・箱より少し背の高い塊
+        fill(&mut px, w, Rect { x: 62, y: 8, w: 2, h: 33 }, [240, 240, 240]);
+        fill(&mut px, w, Rect { x: 72, y: 8, w: 2, h: 33 }, [240, 240, 240]);
+        fill(&mut px, w, Rect { x: 62, y: 20, w: 12, h: 2 }, [240, 240, 240]);
+        assert!(face_boundary(&px, w, a, b, em, 0.0), "英字の行では区切りに見える（前のまま）");
+        assert!(!face_boundary_in(&px, w, a, b, em, 0.0, true));
+        let mut line = page(w, h, [30, 22, 40]);
+        strokes(&mut line, w, a, [240, 240, 240]);
+        strokes(&mut line, w, b, [240, 240, 240]);
+        fill(&mut line, w, Rect { x: 80, y: 8, w: 2, h: 33 }, [240, 240, 240]);
+        assert!(face_boundary_in(&line, w, a, b, em, 0.0, true));
+    }
+
+    #[test]
     fn words_of_an_ordinary_sentence_are_not_split() {
         // 一様な地の、ふつうの文の語の間（区切りも面の違いも無い）
         let sentence = |px: &mut Vec<u8>, w: usize, ink: [u8; 3]| {
@@ -1271,6 +1436,43 @@ pub(crate) mod tests {
         let l = |text: &str, x| Line { text: text.into(), rect: Rect { x, y: 100, w: 100, h: 24 } };
         let groups = group_web(&[l("Left column text", 100), l("Right column text", 500)]);
         assert_eq!(groups.len(), 2);
+    }
+
+    #[test]
+    fn chinese_and_korean_dialogue_wraps_into_one_sentence_but_menus_stay_apart() {
+        // 2 行の台詞（行の送り 46 px・字 30 px）: 1 つの文。中国語は空白を置かずにつなぐ
+        let at = |text: &str, x: i32, y: i32, w: i32| Line { text: text.into(), rect: Rect { x, y, w, h: 29 } };
+        let dialogue = [
+            at("欢迎你，年轻的冒险者。听说北边的森林里", 150, 568, 570),
+            at("出现了怪物，大家都很害怕。", 151, 614, 375),
+        ];
+        let g = group(&dialogue);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert_eq!(join(&g[0]), "欢迎你，年轻的冒险者。听说北边的森林里出现了怪物，大家都很害怕。");
+        let korean = [
+            at("어서 오게, 젊은 모험가여. 북쪽 숲에서", 150, 568, 520),
+            at("괴물이 나타났다는 소문을 들었네.", 150, 614, 450),
+        ];
+        let g = group(&korean);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert_eq!(join(&g[0]), "어서 오게, 젊은 모험가여. 북쪽 숲에서 괴물이 나타났다는 소문을 들었네.");
+        // 中央揃えのメニューの項目（1 行ずつ）
+        let menu: Vec<Line> = ["开始游戏", "读取存档", "系统设置", "退出游戏"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Line { text: t.to_string(), rect: Rect { x: 1024, y: 148 + 62 * i as i32, w: 112, h: 28 } })
+            .collect();
+        assert_eq!(group(&menu).len(), 4);
+        let menu: Vec<Line> = ["게임 시작", "불러오기", "환경 설정", "게임 종료"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Line { text: t.to_string(), rect: Rect { x: 1024, y: 148 + 62 * i as i32, w: 112, h: 28 } })
+            .collect();
+        assert_eq!(group(&menu).len(), 4);
+        // 1 字の札・ハングルの札は訳す（数だけの行は訳さない）
+        assert!(!value_only("攻") && !value_only("체력") && value_only("120 / 150"));
+        assert!(!looks_like_code("版本1.2.3已经发布，请更新到最新版本"));
+        assert_eq!(letter_spaced("나 너"), None);
     }
 
     #[test]

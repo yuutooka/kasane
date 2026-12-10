@@ -691,8 +691,240 @@ pub fn erase_with(img: &Rgb, inner: Bx, dil: usize, hint: Hint) -> Erased {
     let m = dilate(&m, w, h, dil);
     let (grain, cv) = band_texture(img, &m);
     let class = classify(sigma, grain, cv);
-    let out = fill(img, &m, class, &pl, grain);
+    let mut out = fill(img, &m, class, &pl, grain);
+    if matches!(hint, Hint::Lines(..) | Hint::Only(_)) {
+        restore_smooth_rows(w, h, inner, &m, |i| img.px[i], |i, colour| out.px[i] = colour);
+    }
     Erased { out, mask: m, class, sigma, plane: pl, grain }
+}
+
+/// Exposed scanlines and visible gaps on the same button. Coordinates are
+/// relative to the analysis crop, so they follow the placement during motion.
+#[derive(Clone)]
+pub(crate) struct ButtonFace {
+    pub area: Bx,
+    lower_donor: usize,
+    gaps: Vec<(usize, usize)>,
+}
+
+fn colour_diff(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+}
+
+impl ButtonFace {
+    pub fn colour(&self, x: usize, y: usize, pixel: impl Fn(usize, usize) -> [f32; 3]) -> [f32; 3] {
+        let top = self.area.1;
+        let a = pixel(x, top);
+        if self.lower_donor == top {
+            return a;
+        }
+        let b = pixel(x, self.lower_donor);
+        let f = (y - top) as f32 / (self.lower_donor - top) as f32;
+        [0, 1, 2].map(|k| a[k] + f * (b[k] - a[k]))
+    }
+
+    pub fn ink_delta(&self, x: usize, y: usize, pixel: impl Fn(usize, usize) -> [f32; 3]) -> f32 {
+        colour_diff(pixel(x, y), self.colour(x, y, pixel))
+    }
+
+    // Measure the curvature left over after interpolating vertically between
+    // the exposed rows. Only use visible gaps which still agree with the face.
+    pub fn gap_correction(&self, pixel: impl Fn(usize, usize) -> [f32; 3] + Copy) -> [f32; 3] {
+        let mut offsets = [[0.0_f32; 8]; 3];
+        let mut used = 0;
+        for &(x, y) in &self.gaps {
+            let expected = self.colour(x, y, pixel);
+            let neighbours = [(x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)];
+            if neighbours.iter().any(|&(u, v)| self.ink_delta(u, v, pixel) > 12.0) {
+                continue;
+            }
+            for k in 0..3 {
+                let mean = neighbours.iter().map(|&(u, v)| pixel(u, v)[k]).sum::<f32>() / 5.0;
+                offsets[k][used] = mean - expected[k];
+            }
+            used += 1;
+        }
+        if used < 3 {
+            return [0.0; 3];
+        }
+        offsets.map(|mut v| {
+            v[..used].sort_unstable_by(f32::total_cmp);
+            v[used / 2]
+        })
+    }
+
+    pub fn fill_colour(
+        &self,
+        x: usize,
+        y: usize,
+        correction: [f32; 3],
+        pixel: impl Fn(usize, usize) -> [f32; 3],
+    ) -> [f32; 3] {
+        let base = self.colour(x, y, pixel);
+        let f = (y - self.area.1) as f32 / (self.area.3 - 1 - self.area.1) as f32;
+        let weight = 4.0 * f * (1.0 - f);
+        [0, 1, 2].map(|k| (base[k] + weight * correction[k]).clamp(0.0, 255.0))
+    }
+
+    pub fn confirmed(&self, pixel: impl Fn(usize, usize) -> [f32; 3] + Copy) -> bool {
+        let (l, top, r, _) = self.area;
+        let matches = self.gaps.iter().filter(|&&(x, y)| self.ink_delta(x, y, pixel) <= 12.0).count();
+        matches * 4 >= self.gaps.len() * 3
+            && [top, self.lower_donor].into_iter().all(|y| smooth_profile(l, r, |x| pixel(x, y)))
+            && (l..r).step_by(3).all(|x| colour_diff(pixel(x, top), pixel(x, self.lower_donor)) <= 48.0)
+    }
+}
+
+fn smooth_profile(l: usize, r: usize, pixel: impl Fn(usize) -> [f32; 3]) -> bool {
+    let mut last = pixel(l);
+    for x in l + 1..r {
+        let p = pixel(x);
+        if colour_diff(p, last) > 14.0 {
+            return false;
+        }
+        last = p;
+    }
+    true
+}
+
+pub(super) fn observed_button_face(img: &Rgb, inner: Bx) -> Option<ButtonFace> {
+    let (l, t, r, b) = inner;
+    let height = b.checked_sub(t)?;
+    if !(8..=140).contains(&height) || r.checked_sub(l)? < 16 || r > img.w || b > img.h {
+        return None;
+    }
+    let pad = (height / 4).clamp(2, 12);
+    let x0 = l.saturating_sub(pad);
+    let x1 = (r + pad).min(img.w);
+    let at = |x, y| img.at(x, y);
+    let smooth = |y| smooth_profile(x0, x1, |x| at(x, y));
+    let lower = b - height / 3..(b + 8).min(img.h);
+    let mut tops: Vec<_> = (t.saturating_sub(9)..t + height / 3).filter(|&y| smooth(y)).collect();
+    tops.sort_by_key(|&y| y.abs_diff(t.saturating_sub(3)));
+    let mut bottoms: Vec<_> = lower.clone().filter(|&y| smooth(y)).collect();
+    bottoms.sort_by_key(|&y| y.abs_diff(b));
+    for top in tops {
+        let agrees = |x, y| colour_diff(at(x, top), at(x, y)) <= 48.0;
+        let clear = bottoms.iter().copied().find(|&y| (x0..x1).all(|x| agrees(x, y)));
+        // A descender can reach the rim with no clean row underneath. Require
+        // exposed colour across all thirds immediately before a hard boundary.
+        let bottom = clear.or_else(|| {
+            lower.clone().find(|&y| {
+                y + 1 < img.h
+                    && (x0..x1).step_by(2).all(|x| colour_diff(at(x, top), at(x, y + 1)) > 30.0)
+                    && (0..3).all(|part| {
+                        let w = x1 - x0;
+                        let xs = x0 + part * w / 3..x0 + (part + 1) * w / 3;
+                        xs.clone().filter(|&x| agrees(x, y)).count() * 2 >= xs.len()
+                    })
+            })
+        });
+        let Some(bottom) = bottom else { continue };
+        if bottom <= top + height / 2 {
+            continue;
+        }
+        let mut face =
+            ButtonFace { area: (x0, top, x1, bottom + 1), lower_donor: clear.unwrap_or(top), gaps: Vec::new() };
+        let mut matches = 0;
+        let mut count = 0;
+        let mut ink = 0;
+        let mut crosses_border = false;
+        for y in (top + 1..bottom).step_by(2) {
+            let mut exposed = 0;
+            for x in (x0..x1).step_by(3) {
+                count += 1;
+                let delta = face.ink_delta(x, y, at);
+                exposed += usize::from(delta <= 12.0);
+                ink += usize::from(delta > 26.0);
+            }
+            if exposed * 10 < (x1 - x0).div_ceil(3) {
+                crosses_border = true;
+                break;
+            }
+            matches += exposed;
+        }
+        if crosses_border || count < 16 || ink < 3 || matches * 100 < count * 52 {
+            continue;
+        }
+        // Distributed witnesses inside the lettering. Require clean neighbours
+        // as well, since an antialiased stroke can match by accident.
+        let mid = (top + bottom) / 2;
+        for part in 0..8 {
+            let left = x0 + (x1 - x0) * part / 8;
+            let right = x0 + (x1 - x0) * (part + 1) / 8;
+            let point = (mid.saturating_sub(height / 6).max(top + 1)..=(mid + height / 6).min(bottom - 1))
+                .step_by(2)
+                .flat_map(|y| (left.max(x0 + 1)..right.min(x1 - 1)).step_by(2).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    [(x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                        .into_iter()
+                        .all(|(u, v)| face.ink_delta(u, v, at) <= 10.0)
+                })
+                .min_by_key(|&(x, y)| y.abs_diff(mid) + x.abs_diff((left + right) / 2));
+            if let Some(p) = point {
+                face.gaps.push(p);
+            }
+        }
+        if face.gaps.len() >= 5 {
+            return Some(face);
+        }
+    }
+    None
+}
+
+/// On a shaded button an average over a square can draw its dark border into a
+/// letter. Copy a nearby exposed row only where it continues the same smooth
+/// colour profile across the hole and agrees with both flanks on this row.
+pub(super) fn restore_smooth_rows(
+    w: usize,
+    h: usize,
+    area: Bx,
+    mask: &[u8],
+    pixel: impl Fn(usize) -> [f32; 3],
+    mut put: impl FnMut(usize, [f32; 3]),
+) {
+    let (x0, y0, x1, y1) = area;
+    for y in y0..y1.min(h) {
+        let mut x = x0;
+        while x < x1.min(w) {
+            if mask[y * w + x] == 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < x1.min(w) && mask[y * w + x] != 0 {
+                x += 1;
+            }
+            if start < 2 || x + 1 >= w || x - start > 96 {
+                continue;
+            }
+            let flanks = [start - 2, start - 1, x, x + 1];
+            if flanks.iter().any(|&k| mask[y * w + k] != 0) {
+                continue;
+            }
+            let left = pixel(y * w + start - 1);
+            let right = pixel(y * w + x);
+            // Require smooth samples on both sides, including the two visible
+            // neighbours of each endpoint. A strong edge is left to normal fill.
+            if dist(left, pixel(y * w + start - 2)) > 5.0 || dist(right, pixel(y * w + x + 1)) > 5.0 {
+                continue;
+            }
+            let donor = [-2isize, 2, -5, 5, -10, 10, -16, 16].into_iter().find_map(|dy| {
+                let row = y.checked_add_signed(dy).filter(|&row| row < h)? * w;
+                if !flanks.iter().all(|&k| mask[row + k] == 0 && dist(pixel(y * w + k), pixel(row + k)) <= 3.0) {
+                    return None;
+                }
+                (start..=x)
+                    .all(|k| mask[row + k] == 0 && dist(pixel(row + k - 1), pixel(row + k)) <= 5.0)
+                    .then_some(row)
+            });
+            if let Some(row) = donor {
+                for k in start..x {
+                    put(y * w + k, pixel(row + k));
+                }
+            }
+        }
+    }
 }
 
 /// The 8-connected components of `m` that overlap `k` somewhere. Unlike cutting `m` pixel by pixel, a glyph
@@ -783,6 +1015,56 @@ pub fn free_extent(img: &Rgb, pl: &[[f32; 3]; 3], sigma: f32, inner: Bx, max: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shaded_button_preserves_gaps_and_tracks_the_current_surface() {
+        let (w, h) = (112, 56);
+        for (base, ink) in [(38.0, 240.0), (170.0, 8.0)] {
+            let mut img = Rgb { w, h, px: vec![[8.0; 3]; w * h] };
+            for y in 6..49 {
+                for x in 0..w {
+                    let gradient = base + x.min(w - 1 - x) as f32 * 0.34 + (y - 6) as f32 * 0.24;
+                    let noise = ((x * 7 + y * 3) % 5) as f32 - 2.0;
+                    let stroke = (14..41).contains(&y) && (x % 18 < 3 || ((y == 15 || y == 39) && x % 18 < 12));
+                    img.px[y * w + x] = [if stroke { ink } else { gradient + noise }; 3];
+                }
+            }
+            let face = observed_button_face(&img, (8, 13, 102, 45)).expect("graded surface");
+            let at = |x, y| img.at(x, y);
+            assert!(face.confirmed(at));
+            assert!(face.ink_delta(43, 25, at) < 12.0, "visible hole");
+            assert!(face.ink_delta(37, 25, at) > 26.0, "stroke");
+            let recoloured = |x, y| img.at(x, y).map(|v| v + 8.0);
+            assert!(face.confirmed(recoloured));
+            assert!((face.colour(37, 25, recoloured)[0] - face.colour(37, 25, at)[0] - 8.0).abs() < 0.01);
+            let covered = |x, y| if face.gaps.contains(&(x, y)) { [ink; 3] } else { at(x, y) };
+            assert!(!face.confirmed(covered));
+        }
+    }
+
+    #[test]
+    fn shaded_face_needs_two_matching_exposed_rows() {
+        let mut img = Rgb { w: 80, h: 44, px: vec![[9.0; 3]; 80 * 44] };
+        for y in 6..36 {
+            for x in 0..80 {
+                let letter = (11..32).contains(&y) && (x % 14 < 3);
+                img.px[y * 80 + x] = if letter { [12.0; 3] } else { [120.0 + x.min(79 - x) as f32; 3] };
+            }
+        }
+        let rect = (6, 10, 76, 33);
+        let face = observed_button_face(&img, rect).unwrap();
+        let area = face.area;
+        assert!(area.1 <= 11 && area.3 >= 32 && area.1 >= 6 && area.3 <= 36);
+        assert_eq!(face.colour(42, 24, |x, y| img.at(x, y)), [157.0; 3]);
+        for y in 32..36 {
+            img.px[y * 80 + 40] = [12.0; 3];
+        }
+        assert_eq!(observed_button_face(&img, (6, 10, 76, 37)).unwrap().area.3, 36);
+        for pixel in &mut img.px[22 * 80..] {
+            pixel[0] += 45.0;
+        }
+        assert!(observed_button_face(&img, rect).is_none());
+    }
 
     /// 粒のある灰色の地に、白い縦線の「文字」と、線から 2 px の薄い画素（地より 20 明るい: 粒の 3σ より小さく 1.5σ より大きい。縁取りの外側のように、
     /// マスクを 1 px 広げても届かない所）。部品の箱（inner）の中、行の箱の外に青いアイコン

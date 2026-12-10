@@ -66,6 +66,9 @@ const FADE_OUT_S: f64 = 0.08;
 const BLOCK_FADE_IN_S: f64 = 0.12;
 /// 訳を片付けるときのフェード（パネルで切れる。切ればすぐ消す）
 const BLOCK_FADE_OUT_S: f64 = 0.15;
+/// 訳を置き換えるとき（組み直し・書き換わった・同じ番号で描き直した）に、前の訳の和文を薄くする長さ。新しい訳が現れきる
+/// まで（`BLOCK_FADE_IN_S` と少し）、前の訳の地は不透明のまま残す
+const SWAP_S: f64 = BLOCK_FADE_IN_S + 0.03;
 /// マウスを乗せたとき・外したときの原文への切り替え（ユーザーの判定: 0.1 秒）
 const HOVER_FADE_S: f64 = 0.1;
 /// 乗せて待ったとき（設定 `peek`）の、和文と地の不透明度: 地を薄くして原文をうっすら見せる。切り替えの長さ
@@ -186,6 +189,11 @@ pub enum Cmd {
         key: u64,
         paused: bool,
     },
+    /// 手前の物に隠れた字の所を、訳から切り抜く（`None` で戻す）。`cut` は窓の枠からの相対（pipeline/occlusion.rs）。
+    Cut {
+        key: u64,
+        cut: Option<Rect>,
+    },
     /// 描き直さずに位置だけずらす（スクロールなど）。見た目は前の位置からなめらかにつなぐ（§17.3）。
     Move {
         key: u64,
@@ -198,15 +206,19 @@ pub enum Cmd {
     Settle {
         key: u64,
     },
-    /// 訳の地の層だけを差し替える（和文はそのまま。§17.2）。`fade` 秒で前の地となじませる（0 ならすぐ）。
+    /// 表示中の訳の地を次の合成で差し替える（§17.2）。
     Ground {
         key: u64,
         w: u32,
         h: u32,
         pixels: Vec<u8>,
-        fade: f64,
     },
     Remove {
+        key: u64,
+    },
+    /// 置き換えで片付ける（新しい訳がすぐあとに同じ所へ出る: 組み直し・書き換わった訳）。新しい訳が現れきるまで、
+    /// 前の訳の地は不透明のまま残し、和文だけを同じ長さで薄くする（地も一緒に薄くすると、途中で原文が透けた）
+    Retire {
         key: u64,
     },
 }
@@ -635,8 +647,6 @@ const CONVERGE_S: f64 = 0.016;
 const BACK_AFTER_S: f64 = 0.03;
 /// 止まったと分かったとき、実際の位置へ戻る長さ
 const SETTLE_S: f64 = 0.03;
-/// 地を差し替えるとき、前の地となじませる長さ（パイプラインが選ぶ。ここでは上限だけ）
-const GROUND_FADE_MAX_S: f64 = 0.5;
 
 /// 動きの試し（`kasane bench motion`）の記録の 1 つ（時刻は lag::now_100ns、位置はオーバーレイの (横, 縦) の px）。
 /// 訳の見えている位置 = 入れ物の位置（`Container` の動き。はじめは `Show` の `oy`）+ 入れ物の中の位置（`Show` の `rel`、
@@ -824,6 +834,20 @@ impl Glide {
         Some(((pick(fit.0, last.0), pick(fit.1, last.1)), dt))
     }
 
+    /// 先読みを始めるときだけ徐々に効かせる。反転した軸は新しい向きの観測から数え直す。
+    fn lead_gain(&self, v: f32, position: fn(&(i64, f32, f32)) -> f32) -> f32 {
+        let h = &self.hist[..self.hist_n];
+        let Some(last) = h.last() else { return 0.0 };
+        let mut first = last.0;
+        for p in h.windows(2).rev() {
+            if (position(&p[1]) - position(&p[0])) * v <= 0.0 {
+                break;
+            }
+            first = p[0].0;
+        }
+        ((last.0 - first) as f32 / 500_000.0).clamp(0.0, 1.0)
+    }
+
     /// 覚えた位置の、撮った時刻に対する一次の当てはめの傾き（px/秒）。2 点・8 ms に満たなければ None。
     fn fit(&self) -> Option<(f32, f32)> {
         let h = &self.hist[..self.hist_n];
@@ -881,8 +905,7 @@ fn predict_curve_with(from: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32, 
 /// 流れるような先読み（`flow`）: 見えている位置から先読みの道へ、位置も速さもつないで移る長さ（2〜3 回の合成）。
 /// 先読み（`predict`）は 1 回の合成のうちに直線で乗り換えるので、新しい位置が届くたびに速さが跳ね、がくんと見える
 const FLOW_CONVERGE_S: f64 = 0.033;
-/// 流れるような先読み: 次の位置が届かないまま進み終えてから、実際の位置へ戻り始めるまでと、戻る長さ
-const FLOW_BACK_AFTER_S: f64 = 0.04;
+/// 流れるような先読み: 次の位置が届かず減速を終えたら、最後に観測した位置へ戻る長さ
 const FLOW_BACK_S: f64 = 0.12;
 /// 流れるような先読み: 止まったと分かったとき、実際の位置へ寄る長さ（速さをつないで寄るので、戻りが跳ねない）
 const FLOW_SETTLE_S: f64 = 0.06;
@@ -897,7 +920,9 @@ fn flow_curve(from: f32, u: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32) 
     let lead = |t: f64| (v * (h + t) as f32).clamp(-cap, cap);
     let mut c = Curve::default();
     // 先読みの道へ: 位置も速さもつなぐ（先読みの量が上限なら、そこでは止まる）
-    let (l1, t1) = (lead(FLOW_CONVERGE_S), FLOW_CONVERGE_S);
+    // 次の観測が通常どおり届く間は減速を始めない。小さな位置補正もこの時間に分散する。
+    let t1 = (1.5 * coast).clamp(FLOW_CONVERGE_S, 0.075);
+    let l1 = lead(t1);
     let v1 = if l1.abs() >= cap { 0.0 } else { v };
     c.hermite(0.0, from, u, to + l1, v1, t1);
     // その先: 次の絵が届くはずの頃まで、速さを 0 まで落としながら進む（止まったのなら、自然に止まって見える）
@@ -911,10 +936,9 @@ fn flow_curve(from: f32, u: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32) 
         c.last = to;
         return c;
     }
-    // 次の位置が届かなければ（止まった・絵が来ない）、少し待って、ゆっくり実際の位置へ戻る
-    c.push(t2, to + l2, 0.0, 0.0);
-    c.hermite(t2 + FLOW_BACK_AFTER_S, to + l2, 0.0, to, 0.0, FLOW_BACK_S);
-    c.end = t2 + FLOW_BACK_AFTER_S + FLOW_BACK_S;
+    // 次の位置が届く猶予は減速区間に含む。止まった先読み位置で足踏みせず、速度 0 から戻る。
+    c.hermite(t2, to + l2, 0.0, to, 0.0, FLOW_BACK_S);
+    c.end = t2 + FLOW_BACK_S;
     c.last = to;
     c
 }
@@ -968,7 +992,9 @@ fn glide(
     }
     if motion.by_capture_time() && at > 0 {
         next.remember(at, to);
-        if let Some((v, gap)) = next.velocity() {
+        if let Some((mut v, gap)) = next.velocity() {
+            v.0 *= next.lead_gain(v.0, |p| p.1);
+            v.1 *= next.lead_gain(v.1, |p| p.2);
             let age = ((crate::lag::now_100ns() - at) as f64 / 1e7).max(0.0);
             let h = (age + until_next).min(PREDICT_MAX_S);
             let s = scale.max(1.0);
@@ -984,7 +1010,7 @@ fn glide(
             let (coast, cap, conv) = if motion == Motion::PredictSoft {
                 (0.0, GLIDE_LEAD_PX * 0.5 * s, 2.0 * CONVERGE_S)
             } else {
-                (gap.clamp(0.008, 0.05), GLIDE_LEAD_PX * s, CONVERGE_S)
+                (gap.clamp(0.008, 0.05), GLIDE_LEAD_PX * s, gap.clamp(CONVERGE_S, 0.05))
             };
             next.x = predict_curve_with(from.0, to.0, v.0, h, coast, cap, conv);
             next.y = predict_curve_with(from.1, to.1, v.1, h, coast, cap, conv);
@@ -1039,15 +1065,20 @@ fn settle(dcomp: &IDCompositionDesktopDevice, vs: &[&IDCompositionVisual2], g: &
     let from = g.at(now);
     let to = g.to;
     if (from.0 - to.0).abs() < 0.5 && (from.1 - to.1).abs() < 0.5 {
-        g.hist_n = 0;
-        return Ok(false);
+        // 目標を通過する瞬間かもしれない。DComp に残っている将来の移動も取り消す。
+        *g = Glide::rest(to);
+        apply_glide(dcomp, vs, g)?;
+        return Ok(true);
     }
     let mut next = Glide { t0: Some(now), to, ..Default::default() };
     if crate::panel::options().motion == Motion::Flow {
         // 流れるような先読み: いまの速さをつないだまま、実際の位置へ寄る（30 ms で戻すと、戻りが跳ねて見える）
         let speed = g.vel(now);
         for (c, a, u, b) in [(&mut next.x, from.0, speed.0, to.0), (&mut next.y, from.1, speed.1, to.1)] {
-            c.hermite(0.0, a, u, b, 0.0, FLOW_SETTLE_S);
+            // 停止が確認できたら、目標から遠ざかる速度は引き継がない。
+            let delta = b - a;
+            let toward = (u * delta.signum()).clamp(0.0, 3.0 * delta.abs() / FLOW_SETTLE_S as f32);
+            c.hermite(0.0, a, toward * delta.signum(), b, 0.0, FLOW_SETTLE_S);
             c.end = FLOW_SETTLE_S;
             c.last = b;
         }
@@ -1089,14 +1120,11 @@ impl Pair {
     }
 }
 
-/// 訳のブロックの地（§17.2）: 親の地の visual の子に置く根と、その子の地（差し替えるとき前の地と重ねてなじませる
-/// ので 2 枚まで）。和文は BlockVisual::visual の中身。根は和文と同じ位置・不透明度で動かす。
+/// 訳の背景を保持し、和文と同じ位置・不透明度で動かす。
 struct Layers {
     ground: IDCompositionVisual2,
     ground3: IDCompositionVisual3,
-    grounds: Vec<(IDCompositionVisual2, IDCompositionVisual3, IDCompositionSurface)>,
-    /// いま見せている地
-    front: usize,
+    _surface: IDCompositionSurface,
 }
 
 /// 出している訳 1 つ。
@@ -1185,6 +1213,25 @@ fn desired(b: &BlockVisual, mode: Mode) -> (bool, bool) {
     }
 }
 
+/// 絵（`w` x `h`）から四角 `cut`（絵の座標）を除いた所を、上・下・左・右の帯（最大 4 つ）で返す。`cut` が絵に
+/// かからなければ、絵の全体 1 つ。
+fn keep_rects(cut: Rect, w: i32, h: i32) -> Vec<Rect> {
+    let all = Rect { x: 0, y: 0, w, h };
+    let i = geom::clip(cut, all);
+    if i.w <= 0 || i.h <= 0 {
+        return vec![all];
+    }
+    [
+        Rect { x: 0, y: 0, w, h: i.y },
+        Rect { x: 0, y: i.y + i.h, w, h: h - (i.y + i.h) },
+        Rect { x: 0, y: i.y, w: i.x, h: i.h },
+        Rect { x: i.x + i.w, y: i.y, w: w - (i.x + i.w), h: i.h },
+    ]
+    .into_iter()
+    .filter(|r| r.w > 0 && r.h > 0)
+    .collect()
+}
+
 /// 見せるべき状態に合わせる（`seconds` 秒でフェード。0 ならすぐ）。変えたら true。Commit は呼び出し側。
 fn sync(dcomp: &IDCompositionDesktopDevice, b: &mut BlockVisual, mode: Mode, seconds: f64) -> bool {
     if matches!(b.kind, Kind::Pending) {
@@ -1261,6 +1308,10 @@ struct State {
     notes_layer: IDCompositionVisual2,
     corners_layer: IDCompositionVisual3,
     blocks: HashMap<u64, BlockVisual>,
+    /// 訳の絵の大きさ（切り抜く所を、絵の中に収めるのに使う）
+    sizes: HashMap<u64, (i32, i32)>,
+    /// 切り抜いている訳: (親の visual, 残す所を見せる子の visual)。親の中身は外してある
+    cuts: HashMap<u64, Vec<(IDCompositionVisual2, IDCompositionVisual2)>>,
     /// 片付ける途中（フェードしている）の訳と、片付ける時刻
     fading: Vec<(Instant, BlockVisual)>,
     /// 入れ物（0 = 窓そのものは持たない。層に直接置く）
@@ -1353,6 +1404,8 @@ impl State {
                 notes_layer,
                 corners_layer,
                 blocks: HashMap::new(),
+                sizes: HashMap::new(),
+                cuts: HashMap::new(),
                 fading: Vec::new(),
                 containers: HashMap::new(),
                 corners: Vec::new(),
@@ -1465,6 +1518,11 @@ impl State {
                     }
                 }
                 Cmd::Pause { key, paused } => self.pause(key, paused),
+                Cmd::Cut { key, cut } => {
+                    if let Err(e) = self.cut(key, cut) {
+                        eprintln!("訳を切り抜けません: {e}");
+                    }
+                }
                 Cmd::Move { key, dx, dy, at } => {
                     let (ox, oy) = self.blocks.get(&key).map_or((0, 0), |b| self.origin(b.container));
                     let scale = self.scale;
@@ -1494,12 +1552,13 @@ impl State {
                         }
                     }
                 }
-                Cmd::Ground { key, w, h, pixels, fade } => {
-                    if let Err(e) = self.ground(key, w, h, &pixels, fade) {
+                Cmd::Ground { key, w, h, pixels } => {
+                    if let Err(e) = self.ground(key, w, h, &pixels) {
                         eprintln!("地を差し替えられません: {e}");
                     }
                 }
                 Cmd::Remove { key } => self.remove(key),
+                Cmd::Retire { key } => self.retire(key),
             }
         }
         self.sweep();
@@ -1580,40 +1639,13 @@ impl State {
         }
     }
 
-    /// 訳の地の層だけを差し替える（§17.2）。`fade` 秒なら、新しい地を前の地の上に重ねて浮かび上がらせ、前の地は
-    /// 消していく（形は同じなので、なじんで替わる）。0 ならいま見せている地の中身だけを替える。
-    fn ground(&mut self, key: u64, w: u32, h: u32, pixels: &[u8], seconds: f64) -> Result<()> {
+    /// 完成した地を同じ visual に載せる。旧・新の不透明度を同時に下げると、途中で原文が透ける。
+    fn ground(&mut self, key: u64, w: u32, h: u32, pixels: &[u8]) -> Result<()> {
         let Some(l) = self.blocks.get_mut(&key).and_then(|b| b.layers.as_mut()) else { return Ok(()) };
         let surface = self.gfx.upload(w, h, pixels)?;
         self.uploads += 1;
-        unsafe {
-            if seconds <= 0.0 {
-                let (v, v3, s) = &mut l.grounds[l.front];
-                v.SetContent(&surface)?;
-                v3.SetOpacity2(1.0)?;
-                *s = surface;
-                return Ok(());
-            }
-            let seconds = seconds.min(GROUND_FADE_MAX_S);
-            let back = 1 - l.front;
-            if l.grounds.len() < 2 {
-                let v = self.gfx.dcomp.CreateVisual()?;
-                let v3: IDCompositionVisual3 = v.cast()?;
-                v3.SetOpacity2(0.0)?;
-                v.SetContent(&surface)?;
-                l.ground.AddVisual(&v, false, None)?;
-                l.grounds.push((v, v3, surface));
-            } else {
-                // 後ろに回っていた方を、いまの地の手前へ移す
-                l.ground.RemoveVisual(&l.grounds[back].0)?;
-                l.ground.AddVisual(&l.grounds[back].0, false, None)?;
-                l.grounds[back].0.SetContent(&surface)?;
-                l.grounds[back].2 = surface;
-            }
-            fade(&self.gfx.dcomp, &l.grounds[back].1, 0.0, 1.0, seconds)?;
-            fade(&self.gfx.dcomp, &l.grounds[l.front].1, 1.0, 0.0, seconds)?;
-            l.front = back;
-        }
+        unsafe { l.ground.SetContent(&surface)?; }
+        l._surface = surface;
         Ok(())
     }
 
@@ -1627,6 +1659,9 @@ impl State {
         container: u32,
     ) -> Result<()> {
         let (x, y) = at;
+        // 切り抜いていた訳の中身を替える: 切り抜きを外してから（まだ隠れていれば、見張りがまた切り抜く）
+        self.uncut(key)?;
+        self.sizes.insert(key, (painted.w as i32, painted.h as i32));
         // 入れ物がまだ無い（作る指示より先に届いた・片付けたあと）なら、窓そのものに置く
         let container = if self.containers.contains_key(&container) { container } else { 0 };
         let surface = self.gfx.upload(painted.w, painted.h, &painted.pixels)?;
@@ -1641,10 +1676,19 @@ impl State {
         let at = ((x - ox) as f32, (y - oy) as f32);
         let new_parent = self.parent(container, top);
         let old_parent = self.blocks.get(&key).map(|b| self.parent(b.container, b.top));
+        // 前の和文の位置（親からの相対）。見えていた訳を描き直すと、前の和文を上に重ねて薄くする
+        let old_at = self.blocks.get(&key).map(|b| {
+            let (px, py) = self.origin(b.container);
+            ((b.x - px) as f32, (b.y - py) as f32)
+        });
         let dcomp = &self.gfx.dcomp;
         unsafe {
             if let Some(b) = self.blocks.get_mut(&key).filter(|b| matches!(b.kind, Kind::Translation)) {
-                // 同じ場所の差し替え: 中身だけ替える（隠していたら戻す）
+                // 同じ場所の差し替え: 中身だけ替える（隠していたら戻す）。見えていた訳は見えたまま替える: 前は
+                // 透明に戻してから現し直していたので、描き直すたび（動く背景の上で地を描き直すたびにも）0.1 秒ほど
+                // 原文が透けてちらついた。前の和文は上に重ねて薄くする（地は同じ visual で替わるので、透けない）
+                let visible = b.shown && !b.paused;
+                let (from_top, from_container, from_xy) = (b.top, b.container, (b.x, b.y));
                 b.paused = false;
                 if b.top != top || b.container != container {
                     // はみ出すようになった / 収まるようになった・入れ物が変わった: 親を移す
@@ -1662,18 +1706,12 @@ impl State {
                     b.container = container;
                 }
                 b.visual.SetContent(&surface)?;
-                b._surface = surface;
+                let old_surface = std::mem::replace(&mut b._surface, surface);
+                let mut remade = false;
                 match (&mut b.layers, ground) {
                     (Some(l), Some(g)) => {
-                        let (v, v3, s) = &mut l.grounds[l.front];
-                        v.SetContent(&g)?;
-                        v3.SetOpacity2(1.0)?;
-                        *s = g;
-                        for (k, (_, v3, _)) in l.grounds.iter().enumerate() {
-                            if k != l.front {
-                                v3.SetOpacity2(0.0)?;
-                            }
-                        }
+                        l.ground.SetContent(&g)?;
+                        l._surface = g;
                     }
                     (layers, ground) => {
                         // 地の有る無しが変わった（ふつうは起きない）: 地を作り直す
@@ -1682,6 +1720,7 @@ impl State {
                         }
                         if let Some(g) = ground {
                             *layers = Some(make_layers(dcomp, &new_parent.grounds, g)?);
+                            remade = true;
                         }
                     }
                 }
@@ -1694,13 +1733,49 @@ impl State {
                 b.x = x;
                 b.y = y;
                 b.hover = hover;
-                // 地の不透明度を和文にそろえ直す（作り直した地は透明から始まる）
-                b.shown = false;
-                b.peeking = false;
-                if let Some(l) = &b.layers {
-                    l.ground3.SetOpacity2(0.0)?;
+                // 作り直した地は透明から始まる: いまの和文の不透明度にそろえる（隠していた訳は、このあと一緒に現れる）
+                if remade && b.shown {
+                    if let Some(l) = &b.layers {
+                        l.ground3.SetOpacity2(if b.peeking { PEEK_GROUND } else { 1.0 })?;
+                    }
                 }
                 sync(dcomp, b, crate::panel::mode(), BLOCK_FADE_IN_S);
+                let ghost = if visible {
+                    let parent = old_parent.as_ref().unwrap_or(&new_parent);
+                    let at = old_at.unwrap_or(at);
+                    let v = dcomp.CreateVisual()?;
+                    let v3: IDCompositionVisual3 = v.cast()?;
+                    v.SetContent(&old_surface)?;
+                    v.SetOffsetX2(at.0)?;
+                    v.SetOffsetY2(at.1)?;
+                    parent.texts.AddVisual(&v, false, None)?;
+                    let _ = fade(dcomp, &v3, 1.0, 0.0, SWAP_S);
+                    Some(BlockVisual {
+                        visual: v,
+                        visual3: v3,
+                        _surface: old_surface,
+                        layers: None,
+                        glide: Glide::rest(at),
+                        x: from_xy.0,
+                        y: from_xy.1,
+                        hover: Rect::default(),
+                        hovered: false,
+                        hover_since: None,
+                        peek: false,
+                        peeking: false,
+                        paused: false,
+                        shown: true,
+                        chip_shown: false,
+                        top: from_top,
+                        container: from_container,
+                        kind: Kind::Translation,
+                    })
+                } else {
+                    None
+                };
+                if let Some(g) = ghost {
+                    self.fading.push((Instant::now() + std::time::Duration::from_secs_f64(SWAP_S), g));
+                }
                 return Ok(());
             }
             let visual = dcomp.CreateVisual()?;
@@ -1852,8 +1927,67 @@ impl State {
         sync(&self.gfx.dcomp, b, crate::panel::mode(), if paused { 0.0 } else { BLOCK_FADE_IN_S });
     }
 
+    /// 手前の物に隠れた所 `cut`（窓の枠からの相対）を、訳の和文と地から切り抜く。残す所（上・下・左・右の帯、
+    /// 最大 4 つ）を、同じ絵を中身にした子の visual で見せ、親の中身は外す（DirectComposition の切り抜きは
+    /// 四角 1 つで、子にも効くので、親を切ると子が見えない）。不透明度・位置は親のものがそのまま効く。
+    fn cut(&mut self, key: u64, cut: Option<Rect>) -> Result<()> {
+        self.uncut(key)?;
+        let Some(cut) = cut else { return Ok(()) };
+        let (Some(&(w, h)), Some(b)) = (self.sizes.get(&key), self.blocks.get(&key)) else { return Ok(()) };
+        if !matches!(b.kind, Kind::Translation) {
+            return Ok(());
+        }
+        let (ox, oy) = self.origin(b.container);
+        let (bx, by) = (b.glide.to.0.round() as i32 + ox, b.glide.to.1.round() as i32 + oy);
+        let local = Rect { x: cut.x - bx, y: cut.y - by, w: cut.w, h: cut.h };
+        let keeps = keep_rects(local, w, h);
+        if keeps.len() == 1 && keeps[0] == (Rect { x: 0, y: 0, w, h }) {
+            return Ok(());
+        }
+        let dcomp = &self.gfx.dcomp;
+        let mut parts = Vec::new();
+        unsafe {
+            let ground = b.layers.as_ref().map(|l| (&l.ground, &l._surface));
+            for (visual, surface) in std::iter::once((&b.visual, &b._surface)).chain(ground) {
+                visual.SetContent(None::<&windows::core::IUnknown>)?;
+                for k in &keeps {
+                    let v = dcomp.CreateVisual()?;
+                    v.SetContent(surface)?;
+                    v.SetClip2(&D2D_RECT_F {
+                        left: k.x as f32,
+                        top: k.y as f32,
+                        right: (k.x + k.w) as f32,
+                        bottom: (k.y + k.h) as f32,
+                    })?;
+                    visual.AddVisual(&v, false, None)?;
+                    parts.push((visual.clone(), v));
+                }
+            }
+        }
+        self.cuts.insert(key, parts);
+        Ok(())
+    }
+
+    /// 切り抜きを外して、和文と地の絵を親に戻す。
+    fn uncut(&mut self, key: u64) -> Result<()> {
+        let Some(parts) = self.cuts.remove(&key) else { return Ok(()) };
+        let Some(b) = self.blocks.get(&key) else { return Ok(()) };
+        unsafe {
+            for (parent, v) in &parts {
+                let _ = parent.RemoveVisual(v);
+            }
+            b.visual.SetContent(&b._surface)?;
+            if let Some(l) = &b.layers {
+                l.ground.SetContent(&l._surface)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 消す指示: 見えている訳は短くフェードしてから片付ける（パネルで切ればすぐ）。
     fn remove(&mut self, key: u64) {
+        let _ = self.uncut(key);
+        self.sizes.remove(&key);
         let soft = crate::panel::options().fade_out;
         let Some(b) = self.blocks.remove(&key) else { return };
         log_motion(MotionEvent::Remove { t: crate::lag::now_100ns(), key });
@@ -1866,6 +2000,18 @@ impl State {
             let _ = fade(&self.gfx.dcomp, v, 1.0, 0.0, BLOCK_FADE_OUT_S);
         }
         self.fading.push((Instant::now() + std::time::Duration::from_secs_f64(BLOCK_FADE_OUT_S), b));
+    }
+
+    /// 置き換えで片付ける（`Cmd::Retire`）: 和文は新しい訳が現れるのと同じ長さで薄くし、地は不透明のまま、新しい訳が
+    /// 現れきってから外す（新しい訳はこれより手前に出る）。見えていない訳はすぐ外す。
+    fn retire(&mut self, key: u64) {
+        let Some(b) = self.blocks.remove(&key) else { return };
+        log_motion(MotionEvent::Remove { t: crate::lag::now_100ns(), key });
+        if !b.shown || !matches!(b.kind, Kind::Translation) {
+            return self.detach(&b);
+        }
+        let _ = fade(&self.gfx.dcomp, &b.visual3, if b.peeking { PEEK_TEXT } else { 1.0 }, 0.0, SWAP_S);
+        self.fading.push((Instant::now() + std::time::Duration::from_secs_f64(SWAP_S), b));
     }
 
     /// フェードし終わった訳を片付ける。
@@ -2088,12 +2234,9 @@ fn make_layers(
         let ground = dcomp.CreateVisual()?;
         let ground3: IDCompositionVisual3 = ground.cast()?;
         ground3.SetOpacity2(0.0)?;
-        let slot = dcomp.CreateVisual()?;
-        let slot3: IDCompositionVisual3 = slot.cast()?;
-        slot.SetContent(&surface)?;
-        ground.AddVisual(&slot, false, None)?;
+        ground.SetContent(&surface)?;
         grounds.AddVisual(&ground, false, None)?;
-        Ok(Layers { ground, ground3, grounds: vec![(slot, slot3, surface)], front: 0 })
+        Ok(Layers { ground, ground3, _surface: surface })
     }
 }
 
@@ -2110,6 +2253,44 @@ fn fade(dcomp: &IDCompositionDesktopDevice, v: &IDCompositionVisual3, from: f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_keeps_pace_until_a_slightly_late_scroll_update() {
+        // 20 Hz の等速スクロール。前回までに表示位置・速度とも合っている。
+        let c = flow_curve(2.0, 100.0, 0.0, 100.0, 0.02, 0.05, 24.0);
+        for ms in 0..=60 {
+            let t = ms as f64 / 1000.0;
+            assert!((c.at(t) - (2.0 + 100.0 * t as f32)).abs() < 0.01);
+            assert!((c.vel(t) - 100.0).abs() < 0.1);
+        }
+        assert_eq!(c.at(1.0), 0.0);
+    }
+
+    #[test]
+    fn flow_returns_as_soon_as_coasting_ends_without_an_observation() {
+        for direction in [-1.0, 1.0] {
+            // 50 ms 間隔で観測。75 ms の接続と 50 ms の減速の先には新しい位置が届かない。
+            let curve = flow_curve(2.0 * direction, 100.0 * direction, 0.0, 100.0 * direction, 0.02, 0.05, 24.0);
+            let turnaround = 0.125;
+            let ahead = curve.at(turnaround) * direction;
+            assert!(ahead > 0.0 && curve.vel(turnaround).abs() < 0.001);
+            // 次の表示フレームでは既に原文へ寄っている。戻り終えたら原文の位置で静止する。
+            let next_frame = curve.at(turnaround + 1.0 / 60.0) * direction;
+            assert!(0.0 < next_frame && next_frame < ahead);
+            assert_eq!(curve.at(turnaround + FLOW_BACK_S), 0.0);
+        }
+    }
+
+    #[test]
+    fn prediction_builds_up_only_on_the_axis_that_keeps_moving() {
+        let mut g = Glide::default();
+        for (i, y) in [0.0, 1.0, 2.0, 1.0].into_iter().enumerate() {
+            g.remember(1_000_000 + 200_000 * i as i64, (i as f32, y));
+        }
+        assert_eq!(g.lead_gain(50.0, |p| p.1), 1.0);
+        assert_eq!(g.lead_gain(50.0, |p| p.2), 0.0);
+        assert!((g.lead_gain(-50.0, |p| p.2) - 0.4).abs() < 0.001);
+    }
 
     #[test]
     fn the_flowing_prediction_keeps_position_and_speed_continuous() {

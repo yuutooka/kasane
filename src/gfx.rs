@@ -49,7 +49,12 @@ pub struct Gfx {
 
 impl Gfx {
     pub fn new() -> Result<Self> {
-        let d3d = create_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_d3d(D3D_DRIVER_TYPE_WARP))?;
+        // KASANE_WARP=1: GPU を使わず、CPU の描き手（WARP）で描く（GPU の弱い・無い PC の試し）
+        let d3d = if warp() {
+            create_d3d(D3D_DRIVER_TYPE_WARP)?
+        } else {
+            create_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_d3d(D3D_DRIVER_TYPE_WARP))?
+        };
         let dxgi: IDXGIDevice = d3d.cast()?;
         unsafe {
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -128,6 +133,11 @@ impl Gfx {
             Ok(Surface { surface, w: size })
         }
     }
+}
+
+/// 試し用: 環境変数 `KASANE_WARP=1` なら、描く所と窓の取り込みの D3D を CPU の描き手（WARP）で作る。
+pub fn warp() -> bool {
+    std::env::var("KASANE_WARP").is_ok_and(|v| v == "1")
 }
 
 fn create_d3d(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
