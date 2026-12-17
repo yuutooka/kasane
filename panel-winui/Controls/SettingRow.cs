@@ -1,5 +1,6 @@
 using Kasane.Panel.Services;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
@@ -10,11 +11,17 @@ namespace Kasane.Panel.Controls;
 public sealed partial class SettingRow : ContentControl
 {
     public static readonly DependencyProperty HeaderProperty =
-        DependencyProperty.Register(nameof(Header), typeof(string), typeof(SettingRow), new PropertyMetadata(""));
+        DependencyProperty.Register(nameof(Header), typeof(string), typeof(SettingRow),
+            new PropertyMetadata("", (d, _) => ((SettingRow)d).NameControls()));
 
     public static readonly DependencyProperty DescriptionProperty =
         DependencyProperty.Register(nameof(Description), typeof(string), typeof(SettingRow),
-            new PropertyMetadata("", (d, _) => ((SettingRow)d).ShowDescription()));
+            new PropertyMetadata("", (d, _) =>
+            {
+                var row = (SettingRow)d;
+                row.ShowDescription();
+                row.NameControls();
+            }));
 
     public string Header
     {
@@ -32,6 +39,64 @@ public sealed partial class SettingRow : ContentControl
     {
         DefaultStyleKey = typeof(SettingRow);
         SizeChanged += (_, e) => Fit(e.NewSize.Width);
+    }
+
+    protected override void OnContentChanged(object oldContent, object newContent)
+    {
+        base.OnContentChanged(oldContent, newContent);
+        NameControls();
+    }
+
+    /// <summary>この行が操作に付けた名前（見出しが変わったら付け直す。ほかで付けた名前は上書きしない）。</summary>
+    string _given = "";
+
+    /// <summary>この行が操作に付けた説明（HelpText）。考え方は名前と同じ。</summary>
+    string _givenHelp = "";
+
+    /// <summary>
+    /// 行の中の操作に、読み上げ用の名前として見出しを付ける。付けないと、読み上げソフトは「トグルスイッチ」のように
+    /// 種類しか読まず、何の設定か分からない（2026-12-16）。字は Header の 1 か所だけに持つ（XAML に二重に書かない）。
+    /// 字のボタン（「追加」「既定に戻す」など）は自分の字が名前になるので、そのまま。名前を別に付けた操作もそのまま。
+    /// </summary>
+    void NameControls()
+    {
+        var header = Header ?? "";
+        var help = Description ?? "";
+        foreach (var control in Inputs(Content))
+        {
+            // 説明は、操作に移ったときに読み上げソフトが名前のあとに読む（HelpText）。字のボタンにも付ける
+            var currentHelp = AutomationProperties.GetHelpText(control);
+            if (currentHelp.Length == 0 || currentHelp == _givenHelp) AutomationProperties.SetHelpText(control, help);
+            if (control is ButtonBase { Content: string text } && text.Length > 0) continue;
+            var current = AutomationProperties.GetName(control);
+            if (current.Length > 0 && current != _given) continue;
+            AutomationProperties.SetName(control, header);
+        }
+        _given = header;
+        _givenHelp = help;
+    }
+
+    /// <summary>行の中身にある、名前の要る操作（パネル・枠の中もたどる）。</summary>
+    internal static IEnumerable<Control> Inputs(object? node)
+    {
+        switch (node)
+        {
+            case ToggleSwitch or ComboBox or Slider or TextBox or PasswordBox or NumberBox or ButtonBase:
+                yield return (Control)node;
+                break;
+            // Panel だけでは名前空間 Kasane.Panel を指してしまうので、種類は全部書く
+            case global::Microsoft.UI.Xaml.Controls.Panel panel:
+                foreach (var child in panel.Children)
+                foreach (var c in Inputs(child))
+                    yield return c;
+                break;
+            case Border border:
+                foreach (var c in Inputs(border.Child)) yield return c;
+                break;
+            case ContentControl wrapper:
+                foreach (var c in Inputs(wrapper.Content)) yield return c;
+                break;
+        }
     }
 
     TextBlock? _description;

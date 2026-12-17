@@ -88,8 +88,8 @@
                             <Run Text="必要なもの" /><Run Text="  " /><Run x:Name="FactNeeds" Foreground="{ThemeResource Text1Brush}" />
                         </TextBlock>
                         <StackPanel x:Name="FactKeyLine" Grid.Column="2" Orientation="Horizontal" Spacing="8">
-                            <TextBlock FontSize="12.5" Foreground="{ThemeResource Text2Brush}" VerticalAlignment="Center">
-                                <Run Text="API キー" /><Run Text="  " /><Run x:Name="FactKey" Foreground="{ThemeResource Text1Brush}" />
+                            <TextBlock x:Name="FactKeyText" FontSize="12.5" Foreground="{ThemeResource Text2Brush}" VerticalAlignment="Center">
+                                <Run Text="API キー" /><Run Text="  " /><Run x:Name="FactKey" Foreground="{ThemeResource Text1Brush}" /><Run x:Name="FactKeyWhere" FontSize="11.5" />
                             </TextBlock>
                             <!-- 行の高さを変えないよう、字だけのリンク（余白なし） -->
                             <HyperlinkButton x:Name="KeyButton" Content="入力…" FontSize="12.5" Padding="0" MinHeight="0"

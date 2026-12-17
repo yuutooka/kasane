@@ -9,6 +9,7 @@
 // 復号は全部（部品・隔絶の面も）写して試験している。本体が今使うのは行だけ（部品・入れ物は段階 5）
 #[allow(dead_code)]
 pub mod decode;
+pub mod host;
 pub mod npu;
 pub mod reader;
 pub mod watcher;
@@ -16,12 +17,12 @@ pub mod watcher;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use decode::{Line, Meta, Placement, Planes};
-use npu::{Input, Npu, Shape};
+use npu::{Info, Input, Npu, Shape, Tensor};
 
 /// 行として使う点数の下限（K2 v2。coordination 2026-10-29 の答え）。
 pub const MIN_SCORE: f32 = 0.6;
@@ -83,18 +84,78 @@ pub fn start() {
     if let Ok(mut s) = SHARED.lock() {
         *s = Shared::Loading;
     }
-    let _ = std::thread::Builder::new().name("kasane-k2-open".into()).spawn(|| {
+    open_later(Duration::ZERO, 0);
+}
+
+/// NPU を子のプロセスで動かすか（既定。`KASANE_NPU_HOST=0` なら前と同じく kasane の中で）。host.rs。
+/// 試験（`cargo test`）では中で: 子に立てる exe が試験の物で、`npu-host` を知らない。
+pub fn use_host() -> bool {
+    !cfg!(test) && !std::env::var("KASANE_NPU_HOST").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "no" | "false"))
+}
+
+/// 子の NPU が落ちた時刻（近いものだけ。立て直すのを待つ長さを決める）
+static LOSSES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+/// 落ちた（開き直せなかった）時刻を足し、立て直すまで待つ長さと、10 分のうち何回目かを返す。続けて落ちるほど
+/// 間を空ける（1 回目はすぐ、2 回目 5 秒、3 回目 30 秒、4 回目 2 分）。5 回目はあきらめる（None）。
+fn next_try() -> Option<(Duration, usize)> {
+    let n = LOSSES.lock().map_or(1, |mut l| {
+        l.retain(|t| t.elapsed() < Duration::from_secs(600));
+        l.push(Instant::now());
+        l.len()
+    });
+    let secs = match n {
+        1 => 0,
+        2 => 5,
+        3 => 30,
+        4 => 120,
+        _ => return None,
+    };
+    Some((Duration::from_secs(secs), n))
+}
+
+/// 子の NPU が落ちた・止めた: 検出器を捨てて、開いている途中に戻し（呼ぶ側は None で、窓全体の OCR だけで読む。
+/// 開き終えたら読み直す）、裏で立て直す。10 分で 5 回落ちたら、kasane を起動し直すまで使わない。
+fn lost(s: &mut Shared, why: &str) {
+    WATCHER_READY.store(false, Ordering::Release);
+    match next_try() {
+        Some((wait, n)) => {
+            *s = Shared::Loading;
+            eprintln!("K2（NPU）を立て直します（{why}。10 分で {n} 回目、{} 秒後）", wait.as_secs());
+            open_later(wait, n);
+        }
+        None => {
+            *s = Shared::Off;
+            eprintln!("K2（NPU）が 10 分で 5 回落ちたので、使うのをやめます（{why}）。窓全体の OCR だけで読みます");
+        }
+    }
+}
+
+/// `wait` だけ待ってから、裏のスレッドで検出器を開き、`SHARED` に置く。`again` は立て直しの何回目か（記録用）。
+fn open_later(wait: Duration, again: usize) {
+    let _ = std::thread::Builder::new().name("kasane-k2-open".into()).spawn(move || {
+        std::thread::sleep(wait);
         // EP の場所を探すのに WinRT（PackageManager）を使う
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let started = Instant::now();
-        let next = match Detector::open() {
+        let opened = if use_host() { Detector::open_host() } else { Detector::open() };
+        let next = match opened {
             Ok(d) => {
-                eprintln!("K2（NPU）を使います: {}（{:.1} 秒）", d.about(), started.elapsed().as_secs_f32());
+                let again = if again > 0 { format!("、立て直し {again} 回目") } else { String::new() };
+                eprintln!("K2（NPU）を使います: {}（{:.1} 秒{again}）", d.about(), started.elapsed().as_secs_f32());
                 WATCHER_READY.store(d.can_watch(), Ordering::Release);
                 Shared::Ready(Box::new(d))
             }
             Err(e) => {
                 eprintln!("K2（NPU）を使えません: {e}");
+                // 立て直しで開けない: 間を空けてもう一度（開いている途中のまま）
+                if again > 0 {
+                    if let Some((wait, n)) = next_try() {
+                        eprintln!("K2（NPU）を {} 秒後にもう一度開きます（10 分で {n} 回目）", wait.as_secs());
+                        open_later(wait, n);
+                        return;
+                    }
+                }
                 Shared::Off
             }
         };
@@ -104,24 +165,42 @@ pub fn start() {
     });
 }
 
+/// NPU を動かす子のプロセスが使った CPU の時間（秒）と、作業セットの最大・いまのコミット（MB）。子が無い
+/// （kasane の中で動かしている・開いていない）なら None。計測用（`kasane bench replay` が本体の分に足す）。
+pub fn host_usage() -> Option<(f64, f64, f64)> {
+    let s = SHARED.lock().ok()?;
+    match &*s {
+        Shared::Ready(d) => match &d.npu {
+            Runner::Host(c) => Some(c.usage()),
+            Runner::Here(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// 鍵を取った検出器で `f` をする。開いていない・使えなければ None。子の NPU が落ちていたら、立て直しを頼んで None。
+fn with_ready<R>(s: &mut Shared, f: impl FnOnce(&mut Detector) -> R) -> Option<R> {
+    let Shared::Ready(d) = s else { return None };
+    let r = f(d);
+    if let Some(why) = d.lost() {
+        lost(s, &why);
+        return None;
+    }
+    Some(r)
+}
+
 /// 検出器が開いていて空いていれば、窓の絵から行を見つける。開いている途中・使えない・ほかの窓が使っている
 /// 途中なら None（待たない。次の回に）。
 pub fn detect(bgra: &[u8], w: usize, h: usize) -> Option<Result<(Vec<Line>, Timing), String>> {
     let mut s = SHARED.try_lock().ok()?;
-    match &mut *s {
-        Shared::Ready(d) => Some(d.detect(bgra, w, h)),
-        Shared::Off | Shared::Loading => None,
-    }
+    with_ready(&mut s, |d| d.detect(bgra, w, h))
 }
 
 /// `detect` と同じだが、ほかが使っている間は待つ（OCR を読む係のスレッド用。見張りのスレッドの W1 が使っていても
 /// あきらめない。見張りのスレッドからは呼ばない）。
 pub fn detect_wait(bgra: &[u8], w: usize, h: usize) -> Option<Result<(Vec<Line>, Timing), String>> {
     let mut s = SHARED.lock().ok()?;
-    match &mut *s {
-        Shared::Ready(d) => Some(d.detect(bgra, w, h)),
-        Shared::Off | Shared::Loading => None,
-    }
+    with_ready(&mut s, |d| d.detect(bgra, w, h))
 }
 
 /// R1 を使えるか（検出器が開いていて R1 がある: Some(true)。ほかが使っている間は待つ。読む係のスレッド用）。
@@ -148,12 +227,12 @@ pub fn read_wait(bgra: &[u8], w: usize, h: usize, lines: &[ReadLine]) -> Option<
     for chunk in lines.chunks(READ_CHUNK) {
         let cut: Vec<_> = chunk.iter().map(|l| Detector::cut(bgra, w, h, l)).collect();
         let mut s = SHARED.lock().ok()?;
-        let Shared::Ready(d) = &mut *s else { return None };
-        for (l, c) in chunk.iter().zip(cut) {
-            match d.read_cut(l, c) {
-                Ok(r) => out.push(r),
-                Err(e) => return Some(Err(e)),
-            }
+        let read = with_ready(&mut s, |d| {
+            chunk.iter().zip(cut).map(|(l, c)| d.read_cut(l, c)).collect::<Result<Vec<_>, _>>()
+        })?;
+        match read {
+            Ok(r) => out.extend(r),
+            Err(e) => return Some(Err(e)),
         }
     }
     Some(Ok(out))
@@ -163,20 +242,20 @@ pub fn read_wait(bgra: &[u8], w: usize, h: usize, lines: &[ReadLine]) -> Option<
 /// 途中なら None。
 pub fn read(bgra: &[u8], w: usize, h: usize, lines: &[ReadLine]) -> Option<Result<Vec<Reading>, String>> {
     let mut s = SHARED.try_lock().ok()?;
-    match &mut *s {
-        Shared::Ready(d) if d.can_read() => Some(d.read(bgra, w, h, lines)),
-        _ => None,
+    if !matches!(&*s, Shared::Ready(d) if d.can_read()) {
+        return None;
     }
+    with_ready(&mut s, |d| d.read(bgra, w, h, lines))
 }
 
 /// 検出器が開いていて空いていれば、W1 に 3 フレームを流す（`Detector::watch`）。開いている途中・W1 が無い・ほかの窓が
 /// 使っている途中なら None。
 pub fn watch(input: &mut [u8]) -> Option<Result<npu::Tensor, String>> {
     let mut s = SHARED.try_lock().ok()?;
-    match &mut *s {
-        Shared::Ready(d) if d.watcher.is_some() => Some(d.watch(input)),
-        _ => None,
+    if !matches!(&*s, Shared::Ready(d) if d.watcher.is_some()) {
+        return None;
     }
+    with_ready(&mut s, |d| d.watch(input))
 }
 
 /// 窓（幅 `w`・高さ `h`）を `tw` x `th` のタイルで覆う枚数（重ね 64 px）。
@@ -316,8 +395,17 @@ impl Reading {
     }
 }
 
+/// NPU を動かす所: kasane の中か、子のプロセスか（host.rs）。
+enum Runner {
+    Here(Npu),
+    Host(host::Client),
+}
+
 pub struct Detector {
-    npu: Npu,
+    npu: Runner,
+    /// 読み込んだモデル（番号は `npu` の物と同じ）
+    models: Vec<Info>,
+    about: String,
     /// 幹（K2）のモデルの番号と、R1・W1 の番号
     trunks: Vec<usize>,
     reader: Option<usize>,
@@ -330,18 +418,47 @@ pub struct Detector {
 }
 
 impl Detector {
+    /// kasane の中で NPU を開く（開発用のコマンド。`KASANE_NPU_HOST=0` のときは本体も）。
     pub fn open() -> Result<Self, String> {
         let npu = Npu::open(&model_paths())?;
-        let trunks: Vec<usize> = (0..npu.models().len()).filter(|&i| npu.models()[i].is_trunk()).collect();
-        let reader = (0..npu.models().len()).find(|&i| npu.models()[i].is_reader());
-        let watcher = (0..npu.models().len()).find(|&i| npu.models()[i].is_watcher());
-        let charset = reader::charset(reader.and_then(|i| npu.models()[i].meta("kasane.charset")));
-        set_thresholds(reader.and_then(|i| npu.models()[i].meta("kasane.thresholds")).as_deref());
-        Ok(Self { npu, trunks, reader, watcher, charset, f32s: Vec::new(), u8s: Vec::new() })
+        let models = npu.models().iter().map(npu::Model::info).collect();
+        let about = npu.about.clone();
+        Ok(Self::of(Runner::Here(npu), models, about))
+    }
+
+    /// NPU を子のプロセスで開く（host.rs。子が落ちても kasane は残る）。
+    pub fn open_host() -> Result<Self, String> {
+        let (client, models, about) = host::Client::open()?;
+        Ok(Self::of(Runner::Host(client), models, about))
+    }
+
+    fn of(npu: Runner, models: Vec<Info>, about: String) -> Self {
+        let trunks: Vec<usize> = (0..models.len()).filter(|&i| models[i].is_trunk()).collect();
+        let reader = (0..models.len()).find(|&i| models[i].is_reader());
+        let watcher = (0..models.len()).find(|&i| models[i].is_watcher());
+        let charset = reader::charset(reader.and_then(|i| models[i].meta("kasane.charset")));
+        set_thresholds(reader.and_then(|i| models[i].meta("kasane.thresholds")).as_deref());
+        Self { npu, models, about, trunks, reader, watcher, charset, f32s: Vec::new(), u8s: Vec::new() }
     }
 
     pub fn about(&self) -> &str {
-        &self.npu.about
+        &self.about
+    }
+
+    /// 子の NPU が落ちた・止めたなら、その理由（以後この検出器は使えない）。
+    fn lost(&self) -> Option<String> {
+        match &self.npu {
+            Runner::Host(c) => c.lost().map(str::to_string),
+            Runner::Here(_) => None,
+        }
+    }
+
+    /// モデル `i` に入力を流し、名前の出力を読む。
+    fn run(&mut self, i: usize, input: Input, outputs: &[&str]) -> Result<Vec<Tensor>, String> {
+        match &mut self.npu {
+            Runner::Here(n) => n.run(i, input, outputs),
+            Runner::Host(c) => c.run(i, input, outputs),
+        }
     }
 
     /// R1 を読み込んだか。
@@ -366,7 +483,7 @@ impl Detector {
         let classes = self.charset.len() + 1;
         let mut logits = Vec::with_capacity(tiles.len());
         for mut t in tiles {
-            let o = self.npu.run(i, Input::F32(&mut t), &["logits"])?.remove(0);
+            let o = self.run(i, Input::F32(&mut t), &["logits"])?.remove(0);
             if o.c != classes || o.w != reader::LINE_W / 4 {
                 return Err(format!("R1 の出力の形が [{}, {}, {}]（字 {classes}）", o.c, o.h, o.w));
             }
@@ -385,12 +502,12 @@ impl Detector {
     /// W1 に 3 フレーム（`watcher::input` の物、uint8 の [9, 192, 320]）を流し、出力 `cells` [11, 24, 40] を返す。
     pub fn watch(&mut self, input: &mut [u8]) -> Result<npu::Tensor, String> {
         let i = self.watcher.ok_or("W1 がありません")?;
-        let s = self.npu.models()[i].shape;
+        let s = self.models[i].shape;
         let o = if s.u8 {
-            self.npu.run(i, Input::U8(input), &["cells"])?
+            self.run(i, Input::U8(input), &["cells"])?
         } else {
             let mut f: Vec<f32> = input.iter().map(|&v| v as f32 / 255.0).collect();
-            self.npu.run(i, Input::F32(&mut f), &["cells"])?
+            self.run(i, Input::F32(&mut f), &["cells"])?
         }
         .remove(0);
         if (o.c, o.h, o.w) != (watcher::CHANNELS, watcher::ROWS, watcher::COLS) {
@@ -405,32 +522,51 @@ impl Detector {
             return Err("K2 の幹がありません".into());
         }
         let models: Vec<(Shape, f32)> =
-            self.trunks.iter().map(|&i| (self.npu.models()[i].shape, self.npu.models()[i].ms)).collect();
+            self.trunks.iter().map(|&i| (self.models[i].shape, self.models[i].ms)).collect();
         let i = self.trunks[pick(&models, w, h)];
-        let s = self.npu.models()[i].shape;
-        let ratios = self.npu.models()[i].ratios;
+        let s = self.models[i].shape;
+        let ratios = self.models[i].ratios;
         let mut timing = Timing { tile: (s.w, s.h), ..Timing::default() };
         let mut lines: Vec<Line> = Vec::new();
         for ty in starts(h, s.h) {
             for tx in starts(w, s.w) {
-                let input = if s.u8 {
-                    self.u8s.resize(3 * s.w * s.h, 0);
-                    tile_input_u8(bgra, w, h, tx, ty, s, &mut self.u8s);
-                    Input::U8(&mut self.u8s)
-                } else {
-                    self.f32s.resize(3 * s.w * s.h, 0.0);
-                    tile_input(bgra, w, h, tx, ty, s, &mut self.f32s);
-                    Input::F32(&mut self.f32s)
+                let fill = |input: Input| match input {
+                    Input::U8(b) => tile_input_u8(bgra, w, h, tx, ty, s, b),
+                    Input::F32(b) => tile_input(bgra, w, h, tx, ty, s, b),
                 };
-                let t = Instant::now();
-                let text = self.npu.run(i, input, &["text"])?.remove(0);
-                timing.npu_ms += t.elapsed().as_secs_f32() * 1000.0;
-                let t = Instant::now();
                 let placement = Placement::Native { x: tx as f32, y: ty as f32 };
                 let meta = Meta { input: (s.w, s.h), placement, ratios };
-                let found = decode::decode_lines(&Planes::new(text.c, text.h, text.w, &text.data), &meta);
+                // 出力は写さず、置き場（ORT か共有の置き場）のまま行に起こす
+                let t = Instant::now();
+                let mut ran = t;
+                let decode = |v: &[npu::View]| {
+                    ran = Instant::now();
+                    let text = v.first().ok_or("K2 の出力がありません")?;
+                    Ok::<_, String>(decode::decode_lines(&Planes::new(text.c, text.h, text.w, text.data), &meta))
+                };
+                let found = match &mut self.npu {
+                    // 子の NPU: タイルを共有の置き場に直に切り出す（写さない）
+                    Runner::Host(c) => {
+                        c.fill(s, fill)?;
+                        c.run_filled(i, s, &["text"], decode)
+                    }
+                    Runner::Here(n) => {
+                        let input = if s.u8 {
+                            self.u8s.resize(3 * s.w * s.h, 0);
+                            fill(Input::U8(&mut self.u8s));
+                            Input::U8(&mut self.u8s)
+                        } else {
+                            self.f32s.resize(3 * s.w * s.h, 0.0);
+                            fill(Input::F32(&mut self.f32s));
+                            Input::F32(&mut self.f32s)
+                        };
+                        n.run_view(i, input, &["text"], decode)
+                    }
+                }??;
+                timing.npu_ms += (ran - t).as_secs_f32() * 1000.0;
+                let t = Instant::now();
                 lines = if lines.is_empty() { found } else { decode::stitch(lines, &found, &ratios) };
-                timing.decode_ms += t.elapsed().as_secs_f32() * 1000.0;
+                timing.decode_ms += (t - ran).as_secs_f32() * 1000.0 + t.elapsed().as_secs_f32() * 1000.0;
                 timing.tiles += 1;
             }
         }

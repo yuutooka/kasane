@@ -14,6 +14,9 @@ public sealed record Engine(
     string[] KeyVariables,
     string? Caution = null);
 
+/// <summary>API キーなどがある所（本体は資格情報マネージャーを環境変数より先に読む: src/keys.rs）。</summary>
+public enum KeySource { None, Credential, Environment }
+
 /// <summary>画面に出す選択肢と言葉（本体の src/panel.rs・src/engine.rs と同じ名前）。</summary>
 public static class Engines
 {
@@ -42,20 +45,29 @@ public static class Engines
 
     public static string Label(string id) => All.FirstOrDefault(e => e.Id == id)?.Name ?? id;
 
-    static readonly ConcurrentDictionary<string, bool> _present = new();
+    static readonly ConcurrentDictionary<string, KeySource> _found = new();
 
     /// <summary>API キーなどがあるか（裏で確かめた物。まだ確かめていなければ null）。</summary>
-    public static bool? Present(string name) => _present.TryGetValue(name, out var on) ? on : null;
+    public static bool? Present(string name) => Where(name) is { } s ? s != KeySource.None : null;
+
+    /// <summary>API キーなどを本体が読む所（裏で確かめた物。まだ確かめていなければ null）。</summary>
+    public static KeySource? Where(string name) => _found.TryGetValue(name, out var s) ? s : null;
 
     /// <summary>
-    /// API キーなどの有無を、裏のスレッドで確かめ直す（ユーザーとこの PC の環境変数はレジストリを読むので、UI のスレッドでは
-    /// 読まない）。終わったら done を UI のスレッドで呼ぶ。
+    /// API キーなどの有無を、裏のスレッドで確かめ直す（資格情報マネージャーと、レジストリにあるユーザーとこの PC の
+    /// 環境変数を読むので、UI のスレッドでは読まない）。終わったら done を UI のスレッドで呼ぶ。
     /// </summary>
     public static void RefreshVariables(DispatcherQueue queue, Action done) => Task.Run(() =>
     {
-        foreach (var name in All.SelectMany(e => e.KeyVariables).Distinct()) _present[name] = HasVariable(name);
+        foreach (var name in All.SelectMany(e => e.KeyVariables).Distinct()) _found[name] = Find(name);
         queue.TryEnqueue(() => done());
     });
+
+    /// <summary>本体と同じ順（資格情報マネージャー、無ければ環境変数）で、ある所を確かめる（値は見ない）。裏のスレッドで呼ぶ。</summary>
+    public static KeySource Find(string name) =>
+        Credentials.Exists(name) ? KeySource.Credential
+        : HasVariable(name) ? KeySource.Environment
+        : KeySource.None;
 
     /// <summary>API キーなどが、この PC のユーザー設定かこのパネルの環境にあるか（値は見せない）。裏のスレッドで呼ぶ。</summary>
     public static bool HasVariable(string name) =>

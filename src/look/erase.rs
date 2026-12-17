@@ -319,11 +319,6 @@ pub fn text_colour_mask(img: &Rgb, lines: &[Bx]) -> Option<Vec<u8>> {
     l.sort_by(f32::total_cmp);
     let at = |q: f32| l[((l.len() - 1) as f32 * q) as usize];
     let (lo, mid, hi) = (at(0.05), at(0.5), at(0.95));
-    let bright = hi - mid >= mid - lo;
-    if (if bright { hi - mid } else { mid - lo }) < 40.0 {
-        return None;
-    }
-    let edge = if bright { at(0.9) } else { at(0.1) };
     let mean = |pick: &dyn Fn(f32) -> bool| {
         let (mut s, mut n) = ([0f32; 3], 0f32);
         for p in px.iter().filter(|p| pick(luma(**p))) {
@@ -332,12 +327,52 @@ pub fn text_colour_mask(img: &Rgb, lines: &[Bx]) -> Option<Vec<u8>> {
         }
         s.map(|v| v / n.max(1.0))
     };
-    let fg = mean(&|v| if bright { v >= edge } else { v <= edge });
     let mut ground = [0f32; 3];
     for k in 0..3 {
         let mut c: Vec<f32> = px.iter().map(|p| p[k]).collect();
         ground[k] = median(&mut c);
     }
+    // 字の側の色（明るい側なら上の 1 割、暗い側なら下の 1 割の平均）
+    let side = |bright: bool| {
+        let edge = if bright { at(0.9) } else { at(0.1) };
+        mean(&|v| if bright { v >= edge } else { v <= edge })
+    };
+    let mut bright = hi - mid >= mid - lo;
+    // 明るい側も暗い側も中央から離れている（絵の上: 明るい物・暗い物がどちらもある）ときは、遠い方ではなく、行の
+    // 箱のまわりに少ない色の側を字とする。字は箱の中にだけあり、地の絵は箱の外へも続く（動画の上の暗い字幕で、
+    // 箱の中に多い明るい黄色の服を字とみなし、字でなく服を消していた。2026-12-16）
+    if hi - mid >= 40.0 && mid - lo >= 40.0 {
+        let pad = lines.iter().map(|b| b.3.saturating_sub(b.1)).max().unwrap_or(0) / 3;
+        let pad = pad.max(4);
+        let inside = |x: usize, y: usize| lines.iter().any(|b| (b.0..b.2).contains(&x) && (b.1..b.3).contains(&y));
+        let mut ring: Vec<[f32; 3]> = Vec::new();
+        for b in lines {
+            let (x0, y0, x1, y1) = clip(b, pad);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if !inside(x, y) {
+                        ring.push(img.at(x, y));
+                    }
+                }
+            }
+        }
+        if ring.len() >= 64 {
+            // 箱の中での割合 − まわりでの割合（字の色ほど大きい）
+            let excess = |c: [f32; 3]| {
+                let near = 0.45 * dist(c, ground);
+                let share = |v: &[[f32; 3]]| v.iter().filter(|p| dist(**p, c) < near).count() as f32 / v.len() as f32;
+                share(&px) - share(&ring)
+            };
+            let (b, d) = (excess(side(true)), excess(side(false)));
+            if b != d {
+                bright = b > d;
+            }
+        }
+    }
+    if (if bright { hi - mid } else { mid - lo }) < 40.0 {
+        return None;
+    }
+    let fg = side(bright);
     let near = 0.45 * dist(fg, ground);
     let mut m = vec![0u8; w * h];
     let (mut area, mut ink) = (0usize, 0usize);
@@ -1134,6 +1169,46 @@ mod tests {
         assert_eq!(m.iter().filter(|&&v| v != 0).count(), glyphs);
         // 字の無い所では決めない
         assert!(text_colour_mask(&img, &[(0, 0, 160, 8)]).is_none());
+    }
+
+    #[test]
+    fn dark_text_over_a_picture_with_bright_patches_is_not_taken_for_the_bright_patches() {
+        // 動画の上の暗い字幕（2026-12-16、黄色い服と顔の上の「HERE'S TO SENIOR」）: 箱の中は、暗い字・明るい黄色・
+        // 中くらいの肌。明るさの中央は肌に寄り、明るい側の方が中央から遠いので、前は黄色を字の色とみなし、字でなく
+        // 周りの黄色を消していた（字がそのまま訳の下に残った）。黄色は箱の外にも広がり、字の色は箱の外にほとんど無い
+        let (w, h) = (160usize, 40usize);
+        let letter = |x: usize, y: usize| (20..140).contains(&x) && (12..28).contains(&y) && x % 6 < 2;
+        let px: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let t = ((x * 37 + y * 91) % 11) as f32;
+                if letter(x, y) {
+                    [25.0 + t, 40.0 + t, 66.0 + t]
+                } else if x < 60 {
+                    [80.0 + t, 165.0 + t, 230.0]
+                } else {
+                    [70.0 + t, 85.0 + t, 140.0 + t]
+                }
+            })
+            .collect();
+        let img = Rgb { w, h, px };
+        let m = text_colour_mask(&img, &[(18, 10, 142, 30)]).expect("mask");
+        let (mut on_letters, mut off_letters) = (0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                if m[y * w + x] == 0 {
+                    continue;
+                }
+                if letter(x, y) {
+                    on_letters += 1;
+                } else {
+                    off_letters += 1;
+                }
+            }
+        }
+        let letters = (0..w * h).filter(|i| letter(i % w, i / w)).count();
+        assert!(on_letters * 10 >= letters * 9, "字 {on_letters}/{letters}");
+        assert!(off_letters * 10 <= letters, "字でない所 {off_letters}");
     }
 
     #[test]

@@ -118,6 +118,8 @@ public sealed partial class EnginePage : UserControl
             Content = content,
             Tag = engine.Id,
         };
+        // 中身が字でなく並べた部品なので、そのままでは読み上げに名前が出ない（「ラジオボタン」とだけ読まれる）
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, engine.Name);
         // 選んだらすぐ選んだ見た目にする。設定は裏で書き、本体は裏で切り替える（その間は前のエンジンで訳す）
         row.Checked += (_, _) =>
         {
@@ -181,8 +183,9 @@ public sealed partial class EnginePage : UserControl
     }
 
     /// <summary>
-    /// API キーを入れる。値はユーザーの環境変数（HKCU\Environment、setx と同じ所）に書き、画面にもファイルにも残さない。
-    /// 本体は環境変数のあとにそこを読むので、起動し直さずに使える。入れたら、そのエンジンを選んで本体に読み直させる。
+    /// API キーを入れる。値は Windows の資格情報マネージャー（kasane:&lt;名前&gt;）に書き、画面にもファイルにも残さない。
+    /// 環境変数には書かない（DEEPL_API_KEY のような名前はほかの道具と共用のことがある）。本体は資格情報マネージャーを
+    /// 環境変数より先に、エンジンを作るたびに読むので、起動し直さずに使える。入れたら、そのエンジンを選んで本体に読み直させる。
     /// 空の欄は変えない（入っている値を消すことはしない）。
     /// </summary>
     async void OnEnterKeys(object sender, RoutedEventArgs args)
@@ -192,7 +195,8 @@ public sealed partial class EnginePage : UserControl
         var stack = new StackPanel { Spacing = 12, MinWidth = 380 };
         stack.Children.Add(new TextBlock
         {
-            Text = "この PC のユーザーの環境変数に保存します（ほかのユーザーからは見えません）。設定済みの項目は、変えるときだけ入力してください。",
+            Text = "Windows の資格情報マネージャーに保存します（この PC のこのユーザーだけが読めます）。同じ名前の環境変数より、こちらが優先されます。"
+                + "設定済みの項目は、変えるときだけ入力してください。",
             TextWrapping = TextWrapping.Wrap,
             Foreground = Look.Brush("Text2Brush"),
         });
@@ -229,28 +233,54 @@ public sealed partial class EnginePage : UserControl
         var values = fields.Select(f => (f.Name, Value: f.Value())).Where(f => f.Value.Length > 0).ToArray();
         if (values.Length == 0) return;
         FactKey.Text = "保存中…";
-        await Task.Run(() =>
+        FactKeyWhere.Text = "";
+        try
         {
-            foreach (var (name, value) in values)
+            await Task.Run(() =>
             {
-                // ユーザーの環境変数（ほかのアプリにも変わったことを知らせる）と、このパネルから起動する本体に渡す分
-                Environment.SetEnvironmentVariable(name, value, EnvironmentVariableTarget.User);
-                Environment.SetEnvironmentVariable(name, value);
-            }
-        });
+                foreach (var (name, value) in values) Credentials.Write(name, value);
+            });
+        }
+        catch (Exception ex)
+        {
+            // 書けなかったら、エンジンは切り替えない（値は出さない。理由だけ）
+            FactKey.Text = "保存できませんでした";
+            FactKeyWhere.Text = "";
+            ToolTipService.SetToolTip(FactKeyText, ex.Message);
+            return;
+        }
         Engines.RefreshVariables(DispatcherQueue, ShowKey);
         // 入れたエンジンを使う。同じエンジンのままでも、本体に作り直させる（前の鍵・鍵の無い状態のままにしない）
         Live.Set("engine", e.Id);
         Live.Send("reload_engine");
     }
 
-    /// <summary>API キーの有無（裏で確かめた物。まだなら「確認中」）。</summary>
+    /// <summary>
+    /// API キーの有無と、本体が読む所（裏で確かめた物。まだなら「確認中」）。読む所は小さく添え、詳しくはツールチップに出す。
+    /// </summary>
     void ShowKey()
     {
         if (_shownEngine is not { } e) return;
-        var known = e.KeyVariables.Select(Engines.Present).ToArray();
-        FactKey.Text = known.Any(k => k is null) ? "確認中…" : known.All(k => k == true) ? "設定済み" : "未設定";
+        var found = e.KeyVariables.Select(Engines.Where).ToArray();
+        if (found.Any(k => k is null))
+        {
+            FactKey.Text = "確認中…";
+            FactKeyWhere.Text = "";
+            return;
+        }
+        var ok = found.All(k => k != KeySource.None);
+        FactKey.Text = ok ? "設定済み" : "未設定";
+        var places = found.Where(k => k != KeySource.None).Select(k => k!.Value).Distinct().Select(Place).ToArray();
+        FactKeyWhere.Text = ok ? $"（{string.Join("・", places)}）" : "";
+        ToolTipService.SetToolTip(FactKeyText, string.Join("\n", e.KeyVariables.Zip(found, (name, k) => k switch
+        {
+            KeySource.Credential => $"{name}: 資格情報マネージャーの {Credentials.Target(name)}",
+            KeySource.Environment => $"{name}: 環境変数",
+            _ => $"{name}: なし",
+        }).Append("両方にあるときは、資格情報マネージャーの物を使います。")));
     }
+
+    static string Place(KeySource source) => source == KeySource.Credential ? "資格情報マネージャー" : "環境変数";
 
     void ShowWell()
     {

@@ -67,6 +67,12 @@ const NPU_SYSTEM: &str = "Translate the user's text from a Windows app or web pa
 /// NPU に送れる長さの目安（英文の文字数。FastFlowLM は 1,024 トークンで打ち切る）。長い文は GPU か諦める。
 const NPU_MAX_CHARS: usize = 1800;
 
+/// 訳したあとで名前を用語帳の訳にそろえるエンジンか（engine::translate_with_terms）: 1 ブロックずつ文脈なしで訳すエンジン
+/// （軽い・速い・NPU）は名前を知らない。質（7B）は画面の全文を背景に読むので、そろえない
+pub fn settles_names(name: &str) -> bool {
+    is_local(name) && name != "local-quality"
+}
+
 /// ローカルのエンジンの名前か。
 pub fn is_local(name: &str) -> bool {
     matches!(name, "local" | "local-npu" | "local-quality" | "local-light")
@@ -304,6 +310,10 @@ fn pool<'a>(
 impl Engine for Local {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn settles_names(&self) -> bool {
+        settles_names(self.name)
     }
 
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
@@ -662,7 +672,7 @@ fn chat(port: u16, what: &str, body: &Value) -> Result<String, String> {
 }
 
 /// サーバーをジョブオブジェクトに入れる。kasane が終わる（落ちる）とジョブが閉じ、サーバーも終わる。
-unsafe fn tie_to_kasane(child: &Child) -> HANDLE {
+pub(crate) unsafe fn tie_to_kasane(child: &Child) -> HANDLE {
     let Ok(job) = CreateJobObjectW(None, None) else { return HANDLE::default() };
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -704,6 +714,135 @@ mod tests {
         assert!(!is_prose(&b("line", "Your branch is ahead of 'origin/main' by 2 commits today.")));
         assert!(is_ui_label(&b("button", "Don't Save")) && is_ui_label(&b("menuitem", "Select All")));
         assert!(!is_ui_label(&b("text", "Save")) && !is_ui_label(&b("button", "Save changes before closing")));
+    }
+
+    /// 名前をそろえる試し（tl::terms。設計 docs/design-context-translation-2026-11-19.md §7・§9）。実際のゲームの文（翻訳
+    /// メモリに DeepL の訳がある文）を、軽いエンジン（`KASANE_TERMS_ENGINE`: local-light（既定）か local）で 1 文 1 依頼ずつ
+    /// 訳して JSON に書く（測る用。ふだんは走らない）:
+    /// - A いまの訳
+    /// - E アプリの用語帳（試す文を除いた、翻訳メモリの強い訳から掘る）で名前をそろえ、名前を落とした訳だけ目印で訳し直す
+    ///   （`engine::translate_with_terms`。翻訳のスレッドの `serve` と同じ道）
+    /// - D 低遅延の下訳の係の形（そろえるだけで、訳し直さない。A の訳から作る: 同じ訳に同じ置き換え）
+    ///
+    /// A と E は文ごとに順を入れ替えて交互に訳し、1 依頼の時間と、翻訳器に渡したブロックの数・入力の語片（FuguMT の
+    /// SentencePiece、文末の印も）を数える。`KASANE_TERMS_NOISE=1` なら A をもう一度訳す（A2: サンプリングする LLM の揺れ）。
+    /// 評価セットの画面（`KASANE_TERMS_EVALSET`、あれば）も A と E で訳す（用語帳は空: 何も変わらないはず）。
+    /// `KASANE_TM=<翻訳メモリの写し> KASANE_TERMS_SET=<items.json> KASANE_TERMS_OUT=<出力> cargo test --release terms_eval -- --ignored`
+    #[test]
+    #[ignore]
+    fn terms_eval() {
+        use crate::tl::terms::{settle_names, terms_in, Glossary, Term};
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+        /// 翻訳器に渡したブロックの文を覚える（数える用）
+        struct Counting<'a> {
+            inner: &'a mut Local,
+            sent: Vec<String>,
+        }
+        impl Engine for Counting<'_> {
+            fn name(&self) -> &'static str {
+                self.inner.name
+            }
+            fn settles_names(&self) -> bool {
+                self.inner.settles_names()
+            }
+            fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+                self.sent.extend(req.blocks.iter().filter(|b| !b.ctx).map(|b| b.text.clone()));
+                self.inner.translate(req, on)
+            }
+        }
+
+        let read = |k: &str| std::fs::read_to_string(std::env::var(k).unwrap()).unwrap();
+        let set: Vec<Value> = serde_json::from_str(&read("KASANE_TERMS_SET")).unwrap();
+        let out = std::env::var("KASANE_TERMS_OUT").unwrap();
+        let name = std::env::var("KASANE_TERMS_ENGINE").unwrap_or_else(|_| "local-light".into());
+        let noise = std::env::var("KASANE_TERMS_NOISE").is_ok_and(|v| v == "1");
+        let tm = crate::tm::Tm::open();
+        let mut engine = Local::new(&name).unwrap();
+        let counter = crate::marian::Marian::open(&models_dir().join(LIGHT_TEXT), 1).unwrap();
+        let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+        let held_out: HashSet<(String, String)> = set.iter().map(|i| (s(i, "app"), s(i, "src"))).collect();
+        let apps: BTreeSet<String> = set.iter().map(|i| s(i, "app")).collect();
+        let mut meta = serde_json::Map::new();
+        let mut glossaries: HashMap<String, Glossary> = HashMap::new();
+        for app in &apps {
+            // 本番の掘る係と同じ段階の下限（pipeline の GLOSSARY_MIN_RANK = 3）。行を集める時間は、翻訳メモリの鍵を持つ時間
+            let t = Instant::now();
+            let all = tm.rows(app, 3);
+            let rows_ms = t.elapsed().as_secs_f64() * 1e3;
+            let rows: Vec<(String, String)> =
+                all.into_iter().filter(|(src, _)| !held_out.contains(&(app.clone(), src.clone()))).collect();
+            let t = Instant::now();
+            let g = Glossary::mine(&rows);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            meta.insert(
+                app.clone(),
+                json!({ "rows": rows.len(), "names": g.len(), "rows_ms": rows_ms, "mine_ms": ms, "glossary": g.entries() }),
+            );
+            glossaries.insert(app.clone(), g);
+        }
+        // 1 依頼で 1 文を訳す: 確定の訳・名前を落としたか（目印で戻せたか）・秒・渡したブロックの数・入力の語片
+        let mut run = |text: &str, terms: Vec<Term>| {
+            let req = Request {
+                process: "eval.exe".into(),
+                title: String::new(),
+                kind: "game",
+                blocks: vec![ReqBlock { id: 1, role: "line", text: text.to_string(), max: None, ctx: false, ja: None }],
+                context: false,
+                source: crate::lang::Source::En,
+                terms,
+            };
+            let mut c = Counting { inner: &mut engine, sent: Vec::new() };
+            let mut got: Option<String> = None;
+            let t = Instant::now();
+            let lost = crate::engine::translate_with_terms(&mut c, &req, true, &mut |_, ja, draft| {
+                if !draft {
+                    got = Some(ja.trim().to_string());
+                }
+            })
+            .unwrap_or_default();
+            let secs = t.elapsed().as_secs_f64();
+            let tokens: usize = c.sent.iter().map(|t| counter.input_tokens(t)).sum();
+            let lost = lost.first().map(|(_, back)| if *back { "restored" } else { "kept" });
+            (got, lost, secs, c.sent.len(), tokens)
+        };
+        let mut items = Vec::new();
+        for (k, it) in set.iter().enumerate() {
+            let (app, src) = (s(it, "app"), s(it, "src"));
+            let terms = terms_in(&src, &glossaries[&app]);
+            // 順を文ごとに入れ替える（温まり・裏の負荷の揺れを両方に分ける）
+            let (a, e) = if k % 2 == 0 {
+                let a = run(&src, Vec::new());
+                (a, run(&src, terms.clone()))
+            } else {
+                let e = run(&src, terms.clone());
+                (run(&src, Vec::new()), e)
+            };
+            let a2 = noise.then(|| run(&src, Vec::new()).0);
+            let d = a.0.as_ref().map(|a| settle_names(&src, a, &terms).unwrap_or_else(|| a.clone()));
+            items.push(json!({
+                "app": app, "src": src, "deepl": s(it, "deepl"), "A": a.0, "E": e.0, "D": d, "A2": a2,
+                "terms": terms.iter().map(|t| json!([t.en, t.ja])).collect::<Vec<_>>(),
+                "lost": e.1, "ta": a.2, "te": e.2, "calls_a": a.3, "calls_e": e.3, "tok_a": a.4, "tok_e": e.4,
+            }));
+        }
+        let mut evalset = serde_json::Map::new();
+        if let Ok(path) = std::env::var("KASANE_TERMS_EVALSET") {
+            let screens: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let none = Glossary::default();
+            for sc in screens.as_array().unwrap() {
+                let mut a = BTreeMap::new();
+                let mut e = BTreeMap::new();
+                for b in sc["blocks"].as_array().unwrap().iter().filter(|b| !b["ctx"].as_bool().unwrap_or(false)) {
+                    let id = b["id"].as_u64().unwrap();
+                    a.insert(id, run(&s(b, "text"), Vec::new()).0);
+                    e.insert(id, run(&s(b, "text"), terms_in(&s(b, "text"), &none)).0);
+                }
+                evalset.insert(s(sc, "sid"), json!({ "A": a, "E": e }));
+            }
+        }
+        let result = json!({ "engine": name, "meta": meta, "items": items, "evalset": evalset });
+        std::fs::write(out, result.to_string()).unwrap();
     }
 
     /// `local-light` で評価セットを訳し、訳と時間を JSON に書く（測る用。ふだんは走らない）:
@@ -749,6 +888,7 @@ mod tests {
                 blocks,
                 context: false,
                 source: crate::lang::Source::En,
+                terms: Vec::new(),
             };
             let t = Instant::now();
             let mut first = None;

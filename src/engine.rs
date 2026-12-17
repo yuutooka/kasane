@@ -6,14 +6,18 @@
 //! | DeepL Free（文脈つき） | 94.7 | 1 画面 約 1 秒、全部まとめて届く | 無料版は送った文が保存されうる |
 //! | Sarashina（sarashina3-translate） | 未測定 | 1 画面 0.5〜1.4 秒、まとめて届く | 無料版は送った文が学習に使われる |
 //! | Azure AI Translator（F0） | 未測定。文は自然、短い札は苦手 | 1 画面 0.2〜0.5 秒、まとめて届く | 月 200 万字まで無料。送った文は保存されない |
-//! | ローカル（`local`: Hy-MT2-1.8B） | 68.2 | 短い札 0.2 秒、文 1〜2 秒 | ネットに送らない（local.rs） |
+//! | ローカル（`local`: 札・コード混じりは NPU の Hy-MT2-1.8B、文章は GPU の LFM2-350M。NPU が無ければ札も GPU の Hy-MT2-1.8B） | 64〜67 | 短い札 0.2 秒、段落 0.55 秒 | ネットに送らない（local.rs） |
+//! | ローカル（`local-npu`: 全部 NPU の Hy-MT2-1.8B） | 67.5 | 短い札 0.2 秒、段落 1.5〜3 秒 | 〃。GPU を使わない |
 //! | ローカル（`local-quality`: Hy-MT2-7B） | 86.2 | 1 画面 8 秒前後 | 〃 |
-//! | ローカル（`local-light`: FuguMT＋opus-mt、CPU） | 61.5 | 短い札 0.035 秒、段落 0.38 秒 | 〃。いちばん軽い。GPU・NPU を使わず、裏のサーバーも無い（marian.rs） |
+//! | ローカル（`local-light`: FuguMT＋opus-mt、CPU） | 61.5 | 短い札 0.035 秒、段落 0.38 秒 | 〃。いちばん軽い。GPU・NPU を使わず、裏のサーバーも無い（marian.rs）。低遅延の下訳の係にも使う（pipeline.rs） |
 //! | Mock | – | すぐ | 自動テスト用。決まった訳を返す |
 //!
 //! 指示文と例は調査 B のもの（tl/system_prompt.txt, tl/examples.json）。
+//!
+//! 名前を知らない軽いエンジン（`local-light`・`local`・`local-npu`）の訳は、アプリの用語帳（翻訳メモリの強い訳から掘る）で
+//! 名前をそろえてから届ける（`translate_with_terms`、tl/terms.rs）。翻訳器に渡す文は変えない。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -21,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::net;
 use crate::tl::stream::EntryScanner;
+use crate::{keys, net};
 
 const SYSTEM_PROMPT: &str = include_str!("tl/system_prompt.txt");
 const EXAMPLES: &str = include_str!("tl/examples.json");
@@ -52,6 +56,9 @@ pub struct Request {
     /// 窓の読む言語（設定 `source_lang`。lang.rs）。中国語・韓国語の窓でも、ハングル・漢字の無いブロックは英語として
     /// 訳す（`Request::source_of`）
     pub source: crate::lang::Source,
+    /// 訳す文の中の名前と、アプリの用語帳の訳（tl::terms）。名前を知らない軽いエンジン（`Engine::settles_names`）の訳は、
+    /// 訳したあとで名前をそろえる（`translate_with_terms`）。翻訳器に渡す文・JSON は変えない
+    pub terms: Vec<crate::tl::terms::Term>,
 }
 
 impl Request {
@@ -111,6 +118,84 @@ pub trait Engine: Send {
     /// 訳す。訳が 1 つ届くたびに `on(ids, ja, draft)` を呼ぶ（ids は束ねられたブロックの番号）。
     /// `draft` は下訳（速いエンジンの仮の訳。あとで同じ番号の確定の訳が届いて差し替わる）。
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String>;
+    /// 訳したあとで名前を用語帳の訳にそろえるか（`translate_with_terms`）: 名前を知らず、文脈も読めない軽いエンジン
+    fn settles_names(&self) -> bool {
+        false
+    }
+}
+
+/// 訳す（`Engine::translate` の代わりに呼ぶ）。名前を知らない軽いエンジン（`settles_names`）の訳は、`req.terms` の名前を
+/// 用語帳の訳にそろえてから知らせる（tl::terms::settle_names: 英語のまま・ゆれたかなを替える。文字の置き換えだけで、待たない）。
+/// 名前を落とした・別の語にした訳は、`retry` なら依頼が終わったあと、名前を目印（X1…）にした文で訳し直して目印を戻す（戻せなければ
+/// 最初の訳）。`retry` でなければ（低遅延の下訳の係: 確定の訳があとで来る）そのまま知らせる。はじめから目印にしないのは、軽い
+/// モデルが目印を人と分からず、まわりの訳が崩れるから（設計 docs/design-context-translation-2026-11-19.md §7）。名前を落とした訳の
+/// ブロックの番号と、目印で訳し直して戻せたかを返す。
+pub fn translate_with_terms(
+    engine: &mut dyn Engine,
+    req: &Request,
+    retry: bool,
+    on: &mut dyn FnMut(&[u32], &str, bool),
+) -> Result<Vec<(u32, bool)>, String> {
+    use crate::tl::terms;
+    if !engine.settles_names() || req.terms.is_empty() {
+        return engine.translate(req, on).map(|_| Vec::new());
+    }
+    // 番号 → 原文と、原文に出る名前
+    let names: HashMap<u32, (&str, Vec<terms::Term>)> = req
+        .blocks
+        .iter()
+        .filter(|b| !b.ctx)
+        .map(|b| (b.id, (b.text.as_str(), terms::present(&b.text, &req.terms))))
+        .filter(|(_, (_, ts))| !ts.is_empty())
+        .collect();
+    let mut lost: Vec<(u32, String)> = Vec::new();
+    let mut kept: Vec<(u32, bool)> = Vec::new();
+    let result = engine.translate(req, &mut |ids, ja, draft| match (ids, ids.first().and_then(|id| names.get(id))) {
+        ([id], Some((src, ts))) => match terms::settle_names(src, ja, ts) {
+            Some(fixed) => on(ids, &fixed, draft),
+            // 下訳はそのまま（確定の訳が来る）
+            None if draft => on(ids, ja, draft),
+            // 訳し直さない依頼（低遅延の下訳の係: 確定の訳が来る）もそのまま
+            None if !retry => {
+                kept.push((*id, false));
+                on(ids, ja, draft)
+            }
+            None => lost.push((*id, ja.to_string())),
+        },
+        _ => on(ids, ja, draft),
+    });
+    if lost.is_empty() {
+        return result.map(|_| kept);
+    }
+    let marks: HashMap<u32, terms::Marked> = lost
+        .iter()
+        .filter_map(|(id, _)| {
+            let b = req.blocks.iter().find(|b| b.id == *id)?;
+            Some((*id, terms::mark_names(&b.text, &names.get(id)?.1)?))
+        })
+        .collect();
+    let blocks: Vec<ReqBlock> = req
+        .blocks
+        .iter()
+        .filter_map(|b| Some(ReqBlock { text: marks.get(&b.id)?.text.clone(), ..b.clone() }))
+        .collect();
+    let mut again: HashMap<u32, String> = HashMap::new();
+    if !blocks.is_empty() {
+        let _ = engine.translate(&Request { blocks, terms: Vec::new(), ..req.clone() }, &mut |ids, ja, draft| {
+            if let ([id], false) = (ids, draft) {
+                if let Some(back) = marks.get(id).and_then(|m| m.restore(ja)) {
+                    again.insert(*id, back);
+                }
+            }
+        });
+    }
+    let mut report = Vec::new();
+    for (id, first) in lost {
+        let back = again.remove(&id);
+        report.push((id, back.is_some()));
+        on(&[id], back.as_deref().unwrap_or(&first), false);
+    }
+    result.map(|_| report)
 }
 
 /// 名前からエンジンを作る（claude / deepl / sarashina / azure / local / local-npu / local-quality / local-light / mock）。
@@ -274,7 +359,7 @@ pub struct DeepL {
 
 impl DeepL {
     pub fn new() -> Result<Self, String> {
-        let key = net::user_env("DEEPL_API_KEY").ok_or("環境変数 DEEPL_API_KEY がありません")?;
+        let key = keys::require("DEEPL_API_KEY")?;
         let host = if key.ends_with(":fx") { "api-free.deepl.com" } else { "api.deepl.com" };
         Ok(Self { key, host })
     }
@@ -406,7 +491,7 @@ const SARASHINA_MAX_CHARS: usize = 4500;
 
 impl Sarashina {
     pub fn new() -> Result<Self, String> {
-        let key = net::user_env("SARASHINA_API_KEY").ok_or("環境変数 SARASHINA_API_KEY がありません")?;
+        let key = keys::require("SARASHINA_API_KEY")?;
         Ok(Self { auth: format!("Bearer {key}"), sent: VecDeque::new() })
     }
 
@@ -528,6 +613,7 @@ fn batches(lens: &[usize], max: usize) -> Vec<std::ops::Range<usize>> {
 /// - 文脈・役割・丁寧さは渡せない。短い札を取り違えやすい（View → 眺め、Settings → 舞台設定、OK → わかった）。
 ///   HTML の訳さない印で「〜ボタン」などの文脈を付けても、良くならなかった（救うな・貯めるな、になった）。
 /// - キーは `AZURE_TRANSLATOR_KEY`、地域は `AZURE_TRANSLATOR_REGION`（地域のキーなら要る。無ければ global）。
+///   どちらも資格情報マネージャー、無ければ環境変数から読む（`keys`）。
 pub struct Azure {
     key: String,
     region: String,
@@ -542,8 +628,8 @@ const AZURE_MAX_ITEMS: usize = 1000;
 
 impl Azure {
     pub fn new() -> Result<Self, String> {
-        let key = net::user_env("AZURE_TRANSLATOR_KEY").ok_or("環境変数 AZURE_TRANSLATOR_KEY がありません")?;
-        let region = net::user_env("AZURE_TRANSLATOR_REGION").unwrap_or_else(|| "global".into());
+        let key = keys::require("AZURE_TRANSLATOR_KEY")?;
+        let region = keys::get("AZURE_TRANSLATOR_REGION").unwrap_or_else(|| "global".into());
         Ok(Self { key, region })
     }
 
@@ -765,6 +851,88 @@ mod tests {
         assert_eq!(strip_stray_tail("Plain", "普通の訳"), "普通の訳");
     }
 
+    /// 名前を知らない軽いエンジンのまね: 原文ごとに決まった訳を返し、渡された原文を覚える
+    struct Light {
+        table: Vec<(&'static str, &'static str)>,
+        sent: Vec<String>,
+    }
+
+    impl Engine for Light {
+        fn name(&self) -> &'static str {
+            "light"
+        }
+        fn settles_names(&self) -> bool {
+            true
+        }
+        fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+            for b in req.blocks.iter().filter(|b| !b.ctx) {
+                self.sent.push(b.text.clone());
+                let ja = self.table.iter().find(|(en, _)| *en == b.text).map_or("?", |(_, ja)| *ja);
+                on(&[b.id], ja, false);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn light_translations_get_the_glossary_names() {
+        use crate::tl::terms::Term;
+        let table = vec![
+            ("Bruno is here.", "Bruno はここにいる。"),
+            ("Constantine came back.", "コンスタンティヌスが戻ってきた。"),
+            ("Sandra left.", "砂丘は去った。"),
+            ("X1 left.", "X1 は去った。"),
+            ("Open the door.", "ドアを開ける。"),
+        ];
+        let block =
+            |id: u32, text: &str| ReqBlock { id, role: "line", text: text.into(), max: None, ctx: false, ja: None };
+        let req = Request {
+            process: "Game.exe".into(),
+            title: String::new(),
+            kind: "game",
+            blocks: vec![
+                block(1, "Bruno is here."),
+                block(2, "Constantine came back."),
+                block(3, "Sandra left."),
+                block(4, "Open the door."),
+            ],
+            context: false,
+            source: crate::lang::Source::En,
+            terms: ["Bruno:ブルーノ", "Constantine:コンスタンティン", "Sandra:サンドラ"]
+                .iter()
+                .map(|t| t.split_once(':').unwrap())
+                .map(|(en, ja)| Term { en: en.into(), ja: Some(ja.into()) })
+                .collect(),
+        };
+        let run = |retry: bool| {
+            let mut engine = Light { table: table.clone(), sent: Vec::new() };
+            let mut got: Vec<(u32, String)> = Vec::new();
+            let report =
+                translate_with_terms(&mut engine, &req, retry, &mut |ids, ja, _| got.push((ids[0], ja.to_string())))
+                    .unwrap();
+            got.sort();
+            (got, report, engine.sent)
+        };
+        // 翻訳のスレッド: 英語のまま・ゆれたかなはそろえ、名前を別の語にした訳は名前を目印にして訳し直す
+        let (got, report, sent) = run(true);
+        let want = ["ブルーノはここにいる。", "コンスタンティンが戻ってきた。", "サンドラは去った。", "ドアを開ける。"];
+        assert_eq!(got, want.iter().enumerate().map(|(i, ja)| (i as u32 + 1, ja.to_string())).collect::<Vec<_>>());
+        assert_eq!(report, [(3, true)]);
+        assert_eq!(sent.last().map(String::as_str), Some("X1 left."));
+        // 低遅延の下訳の係: そろえるだけで、訳し直さない（待たせない）
+        let (got, report, sent) = run(false);
+        assert_eq!(got[2], (3, "砂丘は去った。".to_string()));
+        assert_eq!(got[0], (1, "ブルーノはここにいる。".to_string()));
+        assert_eq!(report, [(3, false)]);
+        assert_eq!(sent.len(), 4);
+        // 名前の無い依頼・名前をそろえないエンジンは、そのまま訳す
+        let plain = Request { terms: Vec::new(), ..req.clone() };
+        let mut engine = Light { table: table.clone(), sent: Vec::new() };
+        let mut got = Vec::new();
+        translate_with_terms(&mut engine, &plain, true, &mut |_, ja, _| got.push(ja.to_string())).unwrap();
+        assert_eq!(got[0], "Bruno はここにいる。");
+    }
+
     #[test]
     fn without_context_the_window_title_is_not_sent() {
         let block = ReqBlock { id: 1, role: "button", text: "Save".into(), max: None, ctx: false, ja: None };
@@ -775,12 +943,18 @@ mod tests {
             blocks: vec![block],
             context: true,
             source: crate::lang::Source::En,
+            terms: Vec::new(),
         };
         assert!(req.screen_json().contains("Secret project"));
         req.context = false;
         let json = req.screen_json();
         assert!(!json.contains("Secret project") && !json.contains("Game.exe"), "{json}");
         assert!(json.contains("\"kind\":\"game\"") && json.contains("Save"), "{json}");
+        // 用語帳の名前は、翻訳器に渡す JSON を変えない（そろえるのは軽いエンジンの訳のあと）
+        req.context = true;
+        let before = req.screen_json();
+        req.terms = vec![crate::tl::terms::Term { en: "Bruno".into(), ja: Some("ブルーノ".into()) }];
+        assert_eq!(req.screen_json(), before);
     }
 
     use super::*;
@@ -795,6 +969,7 @@ mod tests {
             blocks: vec![b(1, "开始游戏"), b(2, "OPTIONS"), b(3, "退出")],
             context: false,
             source: crate::lang::Source::ZhHans,
+            terms: Vec::new(),
         };
         let groups: Vec<(crate::lang::Source, Vec<u32>)> =
             req.by_source().into_iter().map(|(s, v)| (s, v.iter().map(|b| b.id).collect())).collect();

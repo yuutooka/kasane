@@ -501,6 +501,20 @@ public static class Prefs
         }
     }
 
+    /// <summary>
+    /// 見本の窓（パネルの横に出す英文の窓。本体が今の設定で本当に訳す）を出すか。標準は出さない
+    /// （訳すと翻訳エンジンを使うので、入れたときだけ）。Services/SampleWindow.cs
+    /// </summary>
+    public static bool SampleWindow
+    {
+        get => Live.Bool(Read(), "sample_window", false);
+        set
+        {
+            Change(p => p["sample_window"] = value);
+            Changed?.Invoke();
+        }
+    }
+
     /// <summary>見本にポイントしたとき、作り直した所を強調するか（見本の右クリックで入り切り）。</summary>
     public static bool SamplePixels
     {
@@ -615,6 +629,18 @@ public static class Prefs
     {
         get => Live.Str(Read(), "dev_part", "kasane") == "panel" ? "panel" : "kasane";
         set => Change(p => p["dev_part"] = value);
+    }
+
+    /// <summary>表示の頁で、どのタブを見ているか: "how"（表示のしかた）・"look"（訳文の見た目）・"fit"（収まらないとき）。</summary>
+    public static string DisplayPart
+    {
+        get => Live.Str(Read(), "display_part", "how") switch
+        {
+            "look" => "look",
+            "fit" => "fit",
+            _ => "how",
+        };
+        set => Change(p => p["display_part"] = value);
     }
 
     /// <summary>

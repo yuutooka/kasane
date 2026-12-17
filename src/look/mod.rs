@@ -13,3 +13,4 @@ pub mod render;
 pub mod style;
 pub mod temporal;
 pub mod typeset;
+pub mod veil;

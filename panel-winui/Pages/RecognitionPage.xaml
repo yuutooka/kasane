@@ -25,7 +25,7 @@
                         <x:String>自動（英語・韓国語・中国語）</x:String>
                     </ComboBox>
                 </c:SettingRow>
-                <c:SettingRow Header="UI オートメーションで読む" Description="読み取りが遅いアプリでオフにすると、画面の文字を OCR だけで読みます。">
+                <c:SettingRow Header="UI オートメーションで読む" Description="標準はオフです。オンにすると、アプリが知らせる文字も手がかりにします。誤った文字を返すアプリや、読み取りが遅くなるアプリがあります。">
                     <ToggleSwitch x:Name="Uia" />
                 </c:SettingRow>
                 <c:SettingRow Header="NPU で文字を検出する" Description="OCR が見落とした文字（模様の上の文字や飾り文字など）を補います。">

@@ -24,10 +24,13 @@ public readonly record struct Samples(string Dir, string Prefix, bool Real)
     }
 
     /// <summary>名前（before / soft / soft-highlight / soft-zebra など）の絵。</summary>
-    public BitmapImage? Load(string name)
+    public BitmapImage? Load(string name) => PathOf(name) is { } path ? new BitmapImage(new Uri(path)) : null;
+
+    /// <summary>名前の絵の置き場所（無ければ null）。</summary>
+    public string? PathOf(string name)
     {
         var path = Path.Combine(Dir, Prefix + name + ".png");
-        return File.Exists(path) ? new BitmapImage(new Uri(path)) : null;
+        return File.Exists(path) ? path : null;
     }
 }
 
@@ -84,6 +87,16 @@ public sealed partial class DisplayPage : UserControl
         Bind.Toggle(FadeOut, "fade_out", true);
         Bind.Toggle(InlineColor, "inline_color", false);
         Bind.Toggle(Pending, "pending", true);
+        Bind.Choice(PendingStyleChoice, "pending_style", ["bar", "veil", "slip"], "bar");
+        Bind.Choice(PendingToneChoice, "pending_tone", PendingToneIds, "dark");
+        Bind.Toggle(PendingToneAuto, "pending_tone_auto", false);
+        // 選んでいる色の説明を、行の説明に出す
+        PendingToneChoice.SelectionChanged += (_, _) => { ShowPendingTone(); ShowPendingRows(); };
+        ShowPendingTone();
+        // 印の形・矩形の色は、印を出して、矩形を選んでいるときだけ働く（設定は前もって変えられる）
+        Pending.Toggled += (_, _) => ShowPendingRows();
+        PendingStyleChoice.SelectionChanged += (_, _) => ShowPendingRows();
+        Live.Changed += ShowPendingRows;
         Bind.Toggle(RightClickWithoutFocus, "right_click_without_focus", false);
 
         // 常に翻訳のときだけ働く。ほかの表示モードでは薄く見せる（設定は前もって変えられる）
@@ -92,10 +105,22 @@ public sealed partial class DisplayPage : UserControl
         Peek.Toggled += (_, _) => PeekWaitRow.IsEnabled = Peek.IsOn;
         Live.Changed += ShowPeek;
 
-        Bind.Radios([ShapeSoft, ShapeRect, ShapeBrush], "shape", ["soft", "rect", "brush"], "soft");
+        Bind.Radios([ShapeSoft, ShapeRect, ShapeBrush, ShapeSlip], "shape", ["soft", "rect", "brush", "slip"], "soft");
+        // 形ごとの一言: 選んでいる形のものを下に小さく、ほかはポイントで（気にさせない程度に）
+        foreach (var (radio, line) in ShapeLines())
+        {
+            ToolTipService.SetToolTip(radio, line);
+            radio.Checked += (_, _) => ShapeLine.Text = line;
+            if (radio.IsChecked == true) ShapeLine.Text = line;
+        }
+        // 札の色と濃さ（札を選んでいるときだけ働く。設定は前もって変えられる）
+        Bind.Choice(SlipToneChoice, "slip_tone", ["auto", "dark", "light"], "auto");
+        Bind.Slider(SlipOpacity, "slip_opacity", 0.6, 0.01, shown: v => SlipOpacityText.Text = $"{v:0.00}");
+        Live.Changed += ShowSlipRows;
+        ShowSlipRows();
         _samples = Samples.Find();
         if (_samples.Real)
-            SampleNote.Text = "原文を隠す背景の形です。見本は kasane が実際に処理した画面で、ポイントすると、字を消して作り直した所と、背景を重ねた広さ（薄く）を表示します。";
+            SampleNote.Text = "原文を隠す背景の形です。見本は kasane が実際に処理した画面で、点線は背景を重ねた広さです。ポイントすると、消している原文を薄く重ね、字を消して作り直した所も表示します。";
         _pixels = Prefs.SamplePixels;
         Live.Changed += ShowSample;
         Prefs.Changed += ShowSample;
@@ -109,7 +134,8 @@ public sealed partial class DisplayPage : UserControl
             Fade.To(SampleBefore, 0, 300);
             ShowSample();
         };
-        // ポイントしたとき: 標準は訳した後のまま、作り直した所と重ねた広さを強調（開発者向けの頁で、前の見せ方〈訳す前に縞〉も選べる）。
+        // 重ねた広さは、いつも点線で。ポイントしたとき: 標準は訳した後のまま、消している原文を薄く重ね、作り直した所を強調
+        // （開発者向けの頁で、前の見せ方〈訳す前に縞〉も選べる）。
         // 右クリックで作り直した所の強調を入り切り、右ダブルクリックで訳文を描く前の背景。外れると戻る
         Sample.PointerEntered += (_, _) =>
         {
@@ -156,6 +182,58 @@ public sealed partial class DisplayPage : UserControl
             var label = text;
             Bind.Slider(slider, key, 0.0, 0.1, shown: v => label.Text = PriorityLabel(v / 10.0));
         }
+        // 読み上げソフトの設定は「読み上げ」のページ（ReaderPage）へ移した
+
+        // 見本の窓（パネルの横の英文の窓を、本体が今の設定で訳す）。出し入れは Services/SampleWindow.cs
+        SampleWindowSwitch.IsOn = Prefs.SampleWindow;
+        SampleWindowSwitch.Toggled += (_, _) =>
+        {
+            if (Prefs.SampleWindow != SampleWindowSwitch.IsOn) Prefs.SampleWindow = SampleWindowSwitch.IsOn;
+        };
+
+        // タブは前に見ていたものを開く。余白は頁の幅で決める
+        ShowPart(Prefs.DisplayPart);
+        SizeChanged += (_, e) => Arrange(e.NewSize.Width);
+    }
+
+    /// <summary>タブを開く（"how" 表示のしかた・"look" 訳文の見た目・"fit" 収まらないとき）。--layout-check からも使う。</summary>
+    public void ShowPart(string part) =>
+        Part.SelectedItem = part switch { "look" => LookItem, "fit" => FitItem, _ => HowItem };
+
+    /// <summary>タブを切り替える（選んだタブは次に開いたときも同じ。スクロールは先頭へ戻す）。</summary>
+    void OnPart(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
+    {
+        if (HowPart is null || LookPart is null || FitPart is null) return;
+        var part = sender.SelectedItem == LookItem ? "look" : sender.SelectedItem == FitItem ? "fit" : "how";
+        HowPart.Visibility = part == "how" ? Visibility.Visible : Visibility.Collapsed;
+        LookPart.Visibility = part == "look" ? Visibility.Visible : Visibility.Collapsed;
+        FitPart.Visibility = part == "fit" ? Visibility.Visible : Visibility.Collapsed;
+        PageScroller?.ChangeView(null, 0, null, true);
+        if (Prefs.DisplayPart != part) Prefs.DisplayPart = part;
+    }
+
+    /// <summary>背景の形ごとの一言（ユーザーと決めた言葉。2026-12-15。気にさせない程度に短く）。</summary>
+    (RadioButton, string)[] ShapeLines() =>
+    [
+        (ShapeSoft, "字の形に沿って細く覆う。後ろの絵がよく見える。動きの多い場面では後ろが透けやすい。"),
+        (ShapeRect, "行や文のまとまりを四角で覆う。メニューや字幕のように行がそろう所で読みやすい。"),
+        (ShapeBrush, "字のまわりを広く覆う。後ろが透けにくいので、単色の背景でスクロールや動きの多い 2D の場面に向く。"),
+        (ShapeSlip, "文ごとに札を敷く。色と濃さを下で変えられる。"),
+    ];
+
+    /// <summary>
+    /// 頁の幅に合わせて余白を決める。狭いときは頁の説明を隠して縦の幅を空ける。
+    /// </summary>
+    void Arrange(double width)
+    {
+        if (width <= 0) return;
+        var small = width < 600;
+        var left = small ? 16 : 36;
+        var right = small ? 16 : 40;
+        Head.Padding = new Thickness(left, small ? 16 : 22, right, 0);
+        Body.Padding = new Thickness(left, 4, right, small ? 32 : 40);
+        Lead.Visibility = small ? Visibility.Collapsed : Visibility.Visible;
+        SampleBox.Height = small ? 160 : 210;
     }
 
     /// 優先度の見せ方: 0 は「標準」、正は「先に」、負は「後に」（+1 でその手の費用が半分）
@@ -186,6 +264,41 @@ public sealed partial class DisplayPage : UserControl
         PeekRow.Opacity = always ? 1 : 0.5;
         PeekWaitRow.Opacity = always ? 1 : 0.5;
         PeekWaitRow.IsEnabled = Peek.IsOn;
+    }
+
+    static readonly string[] PendingToneIds = ["dark", "light", "system", "system_inverse", "blend"];
+
+    static readonly string[] PendingToneNotes =
+    [
+        "黒寄りには、外側に 1 ピクセルの白い縁が付きます。",
+        "白に近い薄い色を重ねます。縁は付きません。",
+        "Windows がダークモードなら黒寄り、ライトモードなら白寄りにします。",
+        "Windows がダークモードなら白寄り、ライトモードなら黒寄りにします。",
+        "暗い背景には黒寄り、明るい背景には白寄りを重ねて、目立たなくします。",
+    ];
+
+    void ShowPendingTone()
+    {
+        var i = PendingToneChoice.SelectedIndex;
+        PendingToneRow.Description = i >= 0 && i < PendingToneNotes.Length ? PendingToneNotes[i] : PendingToneNotes[0];
+    }
+
+    void ShowPendingRows()
+    {
+        var on = Pending.IsOn;
+        // 薄い矩形と札は、どちらも同じ色の設定を使う
+        var veil = on && PendingStyleChoice.SelectedIndex >= 1;
+        // 背景になじむはそれ自体が背景で色を選ぶので、「背景の明るさで選ぶ」は働かない
+        var blend = PendingToneChoice.SelectedIndex == Array.IndexOf(PendingToneIds, "blend");
+        PendingStyleRow.Opacity = on ? 1 : 0.5;
+        PendingToneRow.Opacity = veil ? 1 : 0.5;
+        PendingToneAutoRow.Opacity = veil && !blend ? 1 : 0.5;
+    }
+
+    void ShowSlipRows()
+    {
+        var slip = Live.Str(Live.Settings, "shape", "soft") == "slip";
+        SlipRows.Opacity = slip ? 1 : 0.5;
     }
 
     void ShowCycle()
@@ -232,8 +345,14 @@ public sealed partial class DisplayPage : UserControl
     bool _hovering;
     bool _pixels = true;
     bool _erased;
+    bool _zebraHover;
+    string _rangeShape = "";
+    readonly Dictionary<string, WriteableBitmap?> _ranges = new();
     long _lastRight = -1_000_000;
     string _lastAction = "";
+
+    /// ポイントしたときに重ねる原文の濃さ（和文は読めたまま、消している字が透けて見える）
+    const double OriginalOpacity = 0.35;
 
     [DllImport("user32.dll")]
     static extern uint GetDoubleClickTime();
@@ -247,11 +366,15 @@ public sealed partial class DisplayPage : UserControl
         ShowHover();
     }
 
-    /// <summary>ポイントしている間だけ、強調の絵を出す。作り直した所は入っているときだけ、訳文を描く前の背景は右ダブルクリックの後だけ。</summary>
+    /// <summary>
+    /// ポイントしている間だけ、消している原文を薄く重ね（訳す前を出しているときはそのまま見えるので重ねない）、強調の絵を出す。
+    /// 作り直した所は入っているときだけ、訳文を描く前の背景は右ダブルクリックの後だけ。重ねた広さの点線はいつも（ShowRange）。
+    /// </summary>
     void ShowHover()
     {
-        Fade.To(SampleHover, _hovering ? 1 : 0, 450);
+        Fade.To(SampleHover, _hovering && _zebraHover ? 1 : 0, 450);
         Fade.To(SamplePixels, _hovering && _pixels ? 1 : 0, 450);
+        Fade.To(SampleOriginal, _hovering && !_zebraHover && Compare.IsChecked != true ? OriginalOpacity : 0, 450);
         Fade.To(SampleErased, _hovering && _erased ? 1 : 0, 350);
     }
 
@@ -304,6 +427,8 @@ public sealed partial class DisplayPage : UserControl
     void ShowSample()
     {
         var shape = Live.Str(Live.Settings, "shape", "soft");
+        // 札の見本の絵はまだ無いので、地の作り方が同じ四角形の絵で見せる
+        if (shape == "slip") shape = "rect";
         if (shape is not ("soft" or "rect" or "brush")) shape = "soft";
         var zebra = Prefs.SampleHover == "zebra";
         var before = Compare.IsChecked == true;
@@ -314,14 +439,40 @@ public sealed partial class DisplayPage : UserControl
         SampleAfter.Source = _samples.Load(shape);
         SampleBefore.Source = _samples.Load("before");
         SampleErased.Source = _samples.Load($"{shape}-erased");
-        // ポイントしたとき: 標準は、いま見ている画面（訳した後か、訳す前か）のまま、重ねた広さ（-cover）をごく薄く、
-        // その上に作り直した所（-highlight。水色か青）。作り直した所の絵が無い前の見本では、-highlight だけ。
-        // 前の見せ方（訳す前に縞）も設定で選べる
+        // ポイントしたとき: 標準は、いま見ている画面（訳した後か、訳す前か）のまま、作り直した所（-highlight。水色か青）。
+        // 前の見せ方（訳す前に縞）も設定で選べる。重ねた広さはいつも点線で出すので、重ねた広さだけの絵（-cover）は使わない。作り直した所の絵が無い前の見本では、
+        // -highlight（重ねた広さを薄く）を、作り直した所の代わりに右クリックで入り切りする
         var view = before ? $"{shape}-before" : shape;
         var lit = _samples.Load(color == "blue" ? $"{view}-highlight-blue" : $"{view}-highlight")
             ?? _samples.Load($"{view}-highlight") ?? _samples.Load($"{shape}-highlight");
-        var cover = zebra ? null : _samples.Load($"{view}-cover");
-        SampleHover.Source = zebra ? _samples.Load($"{shape}-zebra") : cover ?? lit;
-        SamplePixels.Source = cover is null ? null : lit;
+        _zebraHover = zebra;
+        SampleHover.Source = zebra ? _samples.Load($"{shape}-zebra") : null;
+        SamplePixels.Source = zebra ? null : lit;
+        SampleOriginal.Source = SampleBefore.Source;
+        ShowRange(shape);
+        ShowHover();
+    }
+
+    /// <summary>重ねた広さの点線をいつも出す（形ごとに 1 度だけ作る。作れない見本では出さない）。</summary>
+    async void ShowRange(string shape)
+    {
+        _rangeShape = shape;
+        try
+        {
+            if (!_ranges.TryGetValue(shape, out var range))
+            {
+                var zebra = _samples.PathOf($"{shape}-zebra");
+                var before = _samples.PathOf("before");
+                range = zebra is null || before is null ? null : await RangeOutline.MakeAsync(zebra, before);
+                _ranges[shape] = range;
+            }
+            if (shape != _rangeShape) return; // 作っている間に形が変わった
+            SampleRange.Source = range;
+            Fade.To(SampleRange, range is null ? 0 : 1, 300);
+        }
+        catch (Exception)
+        {
+            // 点線は見本の飾り。作れなければ出さないだけ
+        }
     }
 }

@@ -119,9 +119,12 @@ pub(super) fn judge(
         w: 3 * size,
         h: 3 * size,
     };
-    let medians = |r: Rect| -> Option<(i32, i32)> {
+    // ますごとに作り直さず使い回す。中央値は並べ替えずに選ぶ（同じ値: 2026-12-11、字の多いページで判定 1 回に数 ms）
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut medians = |r: Rect| -> Option<(i32, i32)> {
         let r = clip(r, v);
-        let (mut a, mut b) = (Vec::new(), Vec::new());
+        a.clear();
+        b.clear();
         for y in r.y..r.y + r.h {
             for x in r.x..r.x + r.w {
                 let j = then_at(x, y);
@@ -135,9 +138,8 @@ pub(super) fn judge(
         if a.len() < 8 {
             return None;
         }
-        a.sort_unstable();
-        b.sort_unstable();
-        Some((a[a.len() / 2], b[b.len() / 2]))
+        let (ma, mb) = (a.len() / 2, b.len() / 2);
+        Some((*a.select_nth_unstable(ma).1, *b.select_nth_unstable(mb).1))
     };
 
     let mut cells = vec![Cell::default(); cols * rows];

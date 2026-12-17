@@ -23,6 +23,7 @@ public sealed partial class MainWindow : Window
         AppWindow.Title = "kasane";
         var icon = Path.Combine(AppContext.BaseDirectory, "Assets", "kasane.ico");
         if (File.Exists(icon)) AppWindow.SetIcon(icon);
+        ShowTitleIcon(File.Exists(icon) ? icon : Environment.ProcessPath);
 
         PlaceWindow();
         Look.Flat = _args.Contains("--flat");
@@ -46,12 +47,15 @@ public sealed partial class MainWindow : Window
             _paneReady = true;
         });
         Root.SizeChanged += (_, _) => FitPane();
+        Root.SizeChanged += (_, _) => RedrawIconsLater();
         // 確かめる用: --hover-text 字。その字の行を見える所へ出し、マウスを乗せたときと同じ見せ方をする（画像を撮るため。
         // 本物のカーソルは動かさない）
         if (Arg("--hover-text") is { } hover) HoverLater(hover);
         FitPagePadding();
 
         Live.Start(DispatcherQueue);
+        // 見本の窓（表示の頁の「見本の窓」を入れたとき、パネルが前にある間だけ横に出す英文の窓）
+        SamplePreview.Attach(this);
         // 配った形のスタートメニュー・インストールの終わりから: 本体が動いていなければ、いっしょに起動する
         if (_args.Contains("--start")) HomePage.StartIfStopped();
         Root.Loaded += (_, _) =>
@@ -63,6 +67,7 @@ public sealed partial class MainWindow : Window
         if (Arg("--layout-check") is { } output) LayoutCheck.Run(this, output);
         if (Arg("--full-shots") is { } shots) LayoutCheck.FullShots(this, shots);
         if (Arg("--engine-check") is { } engineOut) EngineCheck.Run(this, engineOut);
+        if (Arg("--a11y-check") is { } a11yOut) A11yCheck.Run(this, a11yOut);
         if (_args.Contains("--toggle-pane"))
         {
             var timer = DispatcherQueue.CreateTimer();
@@ -314,6 +319,49 @@ public sealed partial class MainWindow : Window
     /// <summary>板の縁から字までの間（DIP）。</summary>
     const double LabelInset = 16;
 
+    Microsoft.UI.Dispatching.DispatcherQueueTimer? _iconTimer;
+
+    /// <summary>
+    /// 窓の大きさが変わったら（とくに、タイトルバーを画面の上の縁へ持っていくスナップの最大化）、左の列のアイコンを
+    /// 描き直させる。そのままだと、アイコンが前の大きさの切り抜きのまま描かれ、右端が欠けて黒く見えることがあった
+    /// （マウスを乗せると、その項目だけ描き直されて直る。2026-12-15）。大きさが変わり続ける間は待ち、落ち着いてから一度だけ。
+    /// </summary>
+    void RedrawIconsLater()
+    {
+        if (_iconTimer is null)
+        {
+            _iconTimer = DispatcherQueue.CreateTimer();
+            _iconTimer.Interval = TimeSpan.FromMilliseconds(250);
+            _iconTimer.IsRepeating = false;
+            _iconTimer.Tick += (_, _) => RedrawIcons();
+        }
+        _iconTimer.Stop();
+        _iconTimer.Start();
+    }
+
+    /// <summary>
+    /// マウスを乗せたときと同じく、字の色を置き換えて字形を描き直させる。今と同じ色の別の筆を一度置き、次の番で
+    /// 外す（色は変わらず、選択や乗せたときの色は WinUI の型に戻る）。色を自分で決めているアイコンは触らない。
+    /// </summary>
+    void RedrawIcons()
+    {
+        var icons = new List<FontIcon>();
+        foreach (var item in Nav.MenuItems.Concat(Nav.FooterMenuItems).OfType<NavigationViewItem>())
+        {
+            if (item.Icon is not FontIcon icon) continue;
+            if (icon.ReadLocalValue(IconElement.ForegroundProperty) != DependencyProperty.UnsetValue) continue;
+            if (icon.Foreground is not SolidColorBrush { Color: var color }) continue;
+            icon.Foreground = new SolidColorBrush(color);
+            icon.InvalidateMeasure();
+            icons.Add(icon);
+        }
+        if (icons.Count == 0) return;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            foreach (var icon in icons) icon.ClearValue(IconElement.ForegroundProperty);
+        });
+    }
+
     void HoverLater(string text)
     {
         var timer = DispatcherQueue.CreateTimer();
@@ -363,7 +411,7 @@ public sealed partial class MainWindow : Window
         if (args.SelectedItem is NavigationViewItem { Tag: string tag }) Show(tag);
     }
 
-    /// <summary>頁を開く（名前は Tag: home / engine / display / recognition / learning / developer）。</summary>
+    /// <summary>頁を開く（名前は Tag: home / engine / display / recognition / learning / developer / lab）。</summary>
     public void Go(string tag)
     {
         foreach (var item in Nav.MenuItems.OfType<NavigationViewItem>())
@@ -383,7 +431,7 @@ public sealed partial class MainWindow : Window
         // 落ちたら Windows に開き直してもらう（同じページで）。WinUI 自身がポインターの処理の中で落ちることがあり
         // （2026-12-10 までの 30 日で 51 回、Microsoft.UI.Xaml.dll）、パネルの側では止められないため。
         // 起動から 60 秒たつまでは Windows は開き直さない（すぐ落ち続けるのを防ぐ）。試験の起動では登録しない。
-        if (!_args.Any(a => a is "--layout-check" or "--full-shots" or "--engine-check"))
+        if (!_args.Any(a => a is "--layout-check" or "--full-shots" or "--engine-check" or "--a11y-check"))
             RegisterApplicationRestart($"--page {tag}", RestartNoPatch | RestartNoReboot);
     }
 

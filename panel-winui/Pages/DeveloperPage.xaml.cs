@@ -36,6 +36,7 @@ public sealed partial class DeveloperPage : UserControl
         };
         Bind.Toggle(Tilted, "tilted_text", TiltedDefault);
         Bind.Toggle(StakeKeep, "stake_keep", false);
+        Bind.Toggle(SrFrontOnly, "screen_reader_front_only", true);
         SampleHover.SelectedIndex = Prefs.SampleHover == "zebra" ? 1 : 0;
         SampleHover.SelectionChanged += (_, _) =>
         {
@@ -248,6 +249,9 @@ public sealed partial class DeveloperPage : UserControl
             HorizontalAlignment = HorizontalAlignment.Right,
         };
         reset.Click += (_, _) => Live.Set(key, null);
+        // 読み上げには、どの項目の操作かを名前で伝える（編集の部品は名前が無く、「既定」はどの行も同じ字）
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(editor, key);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(reset, $"{key} を既定に戻す");
         Grid.SetColumn(reset, 3);
         grid.Children.Add(name);
         grid.Children.Add(where);

@@ -1,7 +1,8 @@
 //! 訳の地（architecture-next §17.2）: 元の字を隠す層。和文（透明な地に字だけ）とは別の層にして、背景が変わったら
 //! 地だけを作り直す（和文は描き直さない）。
 //! - 形（`shape`）: 四角（和文の行の四角まで不透明）・柔らかい縁（元の字の形に沿って、縁を数 px かけて透明へ）・
-//!   刷毛（字の並びに沿って塗ったような帯）。地を作り直しても形は替えない（替わるときに跳ねないように）
+//!   刷毛（字の並びに沿って塗ったような帯）・札（四角と同じく塗り、和文の行ごとに角のある半透明の札を重ねる。札は
+//!   和文の層に描く: look/render.rs）。地を作り直しても形は替えない（替わるときに跳ねないように）
 //! - すぐの地（`quick`）: 今の絵の字の所を、周りの地の画素の平均で埋める（積分画像で、毎フレームでも軽い）
 //! - じっくりの地（`careful`）: 今の消す処理（面・push-pull・粒）で、最初と同じマスクを埋める
 use super::erase::{self, dilate, Bx, Rgb};
@@ -15,6 +16,88 @@ pub enum Shape {
     Soft,
     /// 字の並びに沿って刷毛で塗ったような帯（縁は少し不揃い、行の端は細く）
     Brush,
+    /// 札: 地は四角と同じ（元の字と札の四角を不透明に、ぼかさない）。和文の行ごとに、文字の幅ぴったりの角のある
+    /// 半透明の札を和文の層に描く（縁なし。白い札に黒い字・黒い札に白い字）
+    Slip(Slip),
+}
+
+/// 札の色（設定 `slip_tone`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlipTone {
+    /// 字の色の逆（明るい字なら黒い札、暗い字なら白い札）。字の色は元のまま（標準）
+    Auto,
+    /// 黒い札に白い字
+    Dark,
+    /// 白い札に黒い字
+    Light,
+}
+
+impl SlipTone {
+    pub fn from_name(s: &str) -> Option<SlipTone> {
+        match s {
+            "auto" => Some(SlipTone::Auto),
+            "dark" => Some(SlipTone::Dark),
+            "light" => Some(SlipTone::Light),
+            _ => None,
+        }
+    }
+}
+
+/// 札の設定（`shape = "slip"` のとき）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slip {
+    pub tone: SlipTone,
+    /// 札の不透明度（百分率。設定 `slip_opacity` の 0.2〜0.95 を 20〜95 に）
+    pub opacity: u8,
+}
+
+impl Default for Slip {
+    fn default() -> Self {
+        Slip { tone: SlipTone::Auto, opacity: 60 }
+    }
+}
+
+/// 札の黒・白（RGB）。真っ黒・真っ白にはしない（待ちの矩形 look/veil.rs と同じ）。
+pub const SLIP_DARK: [u8; 3] = [22, 24, 30];
+pub const SLIP_LIGHT: [u8; 3] = [236, 239, 244];
+
+/// 札の色を決める: 黒い札か（true）白い札か、字の色。`fg` と答えの字の色は BGR（0〜255。描き手の字の色と同じ並び）。
+/// 自動は字の明るさの逆の札にし、字の色は元のまま。黒・白を選んだときは、字を札と逆の色にする（読めるように）。
+pub fn slip_colours(tone: SlipTone, fg: [f32; 3]) -> (bool, [f32; 3]) {
+    let luma = (0.0722 * fg[0] + 0.7152 * fg[1] + 0.2126 * fg[2]) / 255.0;
+    let to_f = |[r, g, b]: [u8; 3]| [b, g, r].map(f32::from);
+    match tone {
+        SlipTone::Auto => (luma >= 0.5, fg),
+        SlipTone::Dark => (true, to_f(SLIP_LIGHT)),
+        SlipTone::Light => (false, to_f(SLIP_DARK)),
+    }
+}
+
+/// 札の四角（取り込んだ範囲の座標。和文の行ごと）。`lines` は和文の行の箱（block::line_boxes。em 箱 + 2 px）。
+/// 左右に `pad_x`、上下に `pad_y` だけ広げ、上の札と重なる所は下の札の上端を削る（重なった所が濃くならないように）。
+/// 位置は整数の px なので、角も辺もにじまない。
+pub fn slip_boxes(lines: &[Bx], w: usize, h: usize, pad_x: usize, pad_y: usize) -> Vec<Bx> {
+    let mut out: Vec<Bx> = Vec::with_capacity(lines.len());
+    let mut sorted = lines.to_vec();
+    sorted.sort_by_key(|b| (b.1, b.0));
+    for (x0, y0, x1, y1) in sorted {
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (x0, x1) = (x0.saturating_sub(pad_x), (x1 + pad_x).min(w));
+        let mut y0 = y0.saturating_sub(pad_y);
+        let y1 = (y1 + pad_y).min(h);
+        // 横に重なる、上にある札の下端より下から始める
+        for p in &out {
+            if p.0 < x1 && x0 < p.2 && p.1 <= y0 && y0 < p.3 {
+                y0 = p.3;
+            }
+        }
+        if y0 < y1 && x0 < x1 {
+            out.push((x0, y0, x1, y1));
+        }
+    }
+    out
 }
 
 /// 地を作り直すのに要る物（最初に描いたときに決める）。座標は取り込んだ範囲（w x h）の中。
@@ -63,13 +146,14 @@ pub fn shape(i: &ShapeInput) -> Vec<u8> {
     // 保護する自分の字の周囲にも使う）
     let own = dilate(i.mask, w, h, 2);
     let mut a: Vec<f32> = match i.kind {
-        Shape::Rect => {
+        // 札は、札の四角（`ja_boxes` に札の四角が来る）を不透明にする。札の下は地の色で塗った面になる
+        Shape::Rect | Shape::Slip(_) => {
             let mut m = own.clone();
             for b in i.ja_boxes.iter().chain(i.solid.as_ref()) {
                 fill_box(&mut m, w, h, *b);
             }
-            // 1 px だけ半分の濃さで縁取る（前の作りと同じ）
-            let outer = dilate(&m, w, h, 1);
+            // 1 px だけ半分の濃さで縁取る（前の作りと同じ）。札は縁なし（札の外に薄い縁を出さない）
+            let outer = if matches!(i.kind, Shape::Slip(_)) { m.clone() } else { dilate(&m, w, h, 1) };
             (0..w * h)
                 .map(|k| {
                     if m[k] != 0 {
@@ -526,11 +610,11 @@ mod tests {
     #[test]
     fn every_shape_covers_the_text_and_only_the_rect_covers_the_japanese_boxes() {
         let (_, mask) = picture(200);
-        for kind in [Shape::Rect, Shape::Soft, Shape::Brush] {
+        for kind in [Shape::Rect, Shape::Soft, Shape::Brush, Shape::Slip(Slip::default())] {
             let a = shape(&input(&mask, kind, &[]));
             assert!((0..W * H).filter(|&k| mask[k] != 0).all(|k| a[k] == 255), "{kind:?}");
-            // 和文の行の四角の隅（字から離れた所）は、四角の形だけ塗る
-            assert_eq!(a[7 * W + 68] == 255, kind == Shape::Rect, "{kind:?}");
+            // 和文の行の四角の隅（字から離れた所）は、四角と札の形だけ塗る
+            assert_eq!(a[7 * W + 68] == 255, matches!(kind, Shape::Rect | Shape::Slip(_)), "{kind:?}");
         }
         // 柔らかい縁: 字から離れるほど薄く、遠くは透明
         let a = shape(&input(&mask, Shape::Soft, &[]));
@@ -549,7 +633,7 @@ mod tests {
         let (_, mask) = picture(200);
         // 下半分（y 15 より下）に隣の行の文字の箱
         let keep = [(0, 15, W, H)];
-        for kind in [Shape::Rect, Shape::Soft, Shape::Brush] {
+        for kind in [Shape::Rect, Shape::Soft, Shape::Brush, Shape::Slip(Slip::default())] {
             let a = shape(&input(&mask, kind, &keep));
             assert_eq!(a[17 * W + 12], 255, "{kind:?}: 自分の字は塗る");
             assert_eq!(a[17 * W + 65], 0, "{kind:?}: 隣の箱の中は透明");
@@ -577,5 +661,48 @@ mod tests {
             assert_eq!(g[k + 3], 255);
             assert!((g[k] as i32 - 120).abs() <= 2, "careful={careful_fill}: {}", g[k]);
         }
+    }
+
+    #[test]
+    fn the_slip_ground_has_no_half_tone_rim() {
+        let (_, mask) = picture(200);
+        let rect = shape(&input(&mask, Shape::Rect, &[]));
+        let slip = shape(&input(&mask, Shape::Slip(Slip::default()), &[]));
+        // 四角は 1 px の半分の濃さの縁がある。札は 0 か 255 だけ（角も辺もぼかさない）
+        assert!(rect.iter().any(|&v| v != 0 && v != 255));
+        assert!(slip.iter().all(|&v| v == 0 || v == 255));
+        // 不透明な所は、四角の不透明な所と同じ
+        assert!(rect.iter().zip(&slip).all(|(&r, &s)| (r == 255) == (s == 255)));
+    }
+
+    #[test]
+    fn slips_hug_each_line_and_never_overlap() {
+        // 2 行: 上は長く、下は短い。広げると上下が重なる
+        let lines = [(20, 30, 60, 44), (10, 10, 90, 24)];
+        let s = slip_boxes(&lines, 100, 50, 3, 4);
+        // 上から順に、行の幅にそれぞれの余白
+        assert_eq!(s[0], (7, 6, 93, 28));
+        // 下の札は上の札の下端から（重なった所が濃くならない）。幅は自分の行だけ
+        assert_eq!(s[1], (17, 28, 63, 48));
+        // 絵の端で止める、空の行は飛ばす
+        assert_eq!(slip_boxes(&[(0, 0, 100, 50), (5, 5, 5, 9)], 100, 50, 3, 4), vec![(0, 0, 100, 50)]);
+    }
+
+    #[test]
+    fn slip_colours_contrast_with_the_letters() {
+        let white = [250.0, 250.0, 250.0];
+        let ink = [20.0, 20.0, 30.0];
+        // 自動: 明るい字には黒い札、暗い字には白い札。字の色はそのまま
+        assert_eq!(slip_colours(SlipTone::Auto, white), (true, white));
+        assert_eq!(slip_colours(SlipTone::Auto, ink), (false, ink));
+        // 黒・白を選ぶと、字は札と逆の色（白い札に黒い字・黒い札に白い字）
+        let (dark, fg) = slip_colours(SlipTone::Dark, ink);
+        assert!(dark && fg.iter().all(|&c| c > 200.0));
+        let (dark, fg) = slip_colours(SlipTone::Light, white);
+        assert!(!dark && fg.iter().all(|&c| c < 60.0));
+        for name in ["auto", "dark", "light"] {
+            assert!(SlipTone::from_name(name).is_some());
+        }
+        assert_eq!(SlipTone::from_name("red"), None);
     }
 }

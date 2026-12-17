@@ -6,12 +6,16 @@
 //!   和文を詰めて描いてもらい、描けた画素をオーバーレイへ送る（描いている間も見張りは止まらない）。
 //!   オーバーレイのスレッドは貼るだけ（相手のアプリと入力キューがつながっているので軽く保つ）。
 
+mod edge;
+mod edit;
 mod occlusion;
 mod painter;
+mod probe;
+mod snapshot_take;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,7 +36,7 @@ use crate::overlay::{Cmd, Feeder};
 use crate::paint::{self, em_px, width_budget, Miss, Missed, Rendered};
 use crate::picker;
 use crate::stake_keep::ReadPatch;
-use crate::tl::jastyle;
+use crate::tl::{jastyle, terms};
 use crate::tm::Tm;
 use crate::trace::{self, Stage};
 use crate::uia::{LineHint, UiaBlock};
@@ -44,6 +48,9 @@ const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 const BACKOFF: Duration = Duration::from_secs(5);
 /// 依頼に添える、訳し済みの文脈の数の上限。
 const MAX_CONTEXT: usize = 40;
+/// アプリの用語帳（tl::terms）を翻訳メモリから掘り直す間と、掘る訳の質の段階の下限（local-quality・DeepL・Azure など）
+const GLOSSARY_EVERY: Duration = Duration::from_secs(600);
+const GLOSSARY_MIN_RANK: u8 = 3;
 /// 文書の見えている所のすぐ下の段落を先に訳すとき、1 回の依頼に足す数と字数の上限
 const MAX_PREFETCH_BLOCKS: usize = 8;
 const MAX_PREFETCH_CHARS: usize = 8_000;
@@ -253,6 +260,8 @@ pub enum ReaderMsg {
     Stop,
     /// やり直し: 出している訳を全部消して読み直し、諦めた文もやり直す
     Refresh,
+    /// 右ダブルクリックの記録（snapshot.rs）: やり直しの前に、いまの状態と元の画面を残す（pipeline/snapshot_take.rs）
+    Snapshot,
     /// 表示の設定（文字の大きさ・吹き出し）が変わった: 出している訳をその場で描き直す（消さない）
     Restyle,
     Entry {
@@ -361,7 +370,8 @@ impl DraftLane {
                     }
                     let (gen, reply, finished) = (job.gen, job.reply.clone(), job.finished.clone());
                     let source = |id: u32| job.req.blocks.iter().find(|b| b.id == id && !b.ctx).map(|b| b.text.as_str());
-                    let _ = engine::Engine::translate(&mut light, &job.req, &mut |ids, ja, _| {
+                    // 名前は用語帳の訳にそろえる（確定の訳と同じ名前で先に出す）。名前を落とした下訳は訳し直さない（待たせない）
+                    let _ = engine::translate_with_terms(&mut light, &job.req, false, &mut |ids, ja, _| {
                         if finished.load(Ordering::Acquire) {
                             return;
                         }
@@ -383,6 +393,87 @@ impl DraftLane {
 /// 下訳の係を付けるエンジンか（ネットの向こうの翻訳器。ローカルのエンジンは、そのものが速いか、自分で下訳を出す）。
 fn wants_draft(engine: &str) -> bool {
     !crate::local::is_local(engine) && engine != "none"
+}
+
+/// アプリの用語帳を使うか: 名前をそろえる軽いローカルのエンジン（tl::terms）か、低遅延の下訳の係（local-light）を付ける
+/// エンジン。ほかのエンジン（DeepL・Azure の標準、local-quality など）は用語帳を掘らない（翻訳メモリの鍵を取らない）
+fn needs_glossary(engine: &str) -> bool {
+    crate::local::settles_names(engine) || (crate::lag::low_latency() && wants_draft(engine))
+}
+
+/// アプリの用語帳（翻訳メモリの強い訳から掘った名前の訳。tl::terms）と、掘っている途中の係。翻訳メモリの世代
+/// （`Tm::generation`）つき: 翻訳メモリを消したら、前の世代の用語帳も、前の世代から掘った結果も使わない（消した訳の名前が
+/// 用語帳に残って、訳にまた入り、翻訳メモリに戻るのを防ぐ）
+#[derive(Default)]
+struct GlossaryCache {
+    /// 用語帳・掘り終えた時刻・掘った世代
+    ready: Option<(Instant, u64, Arc<terms::Glossary>)>,
+    job: Option<JoinHandle<Mined>>,
+}
+
+/// 掘った結果と、記録する物（行の数・かかった ms）、掘った翻訳メモリの世代
+struct Mined {
+    glossary: terms::Glossary,
+    rows: usize,
+    ms: f64,
+    generation: u64,
+}
+
+impl GlossaryCache {
+    /// 世代 `generation` の用語帳（前の世代の物は無いことにする）。
+    fn get(&self, generation: u64) -> Option<&Arc<terms::Glossary>> {
+        self.ready.as_ref().filter(|(_, g, _)| *g == generation).map(|(_, _, glossary)| glossary)
+    }
+
+    /// 前の世代の用語帳を捨て、掘り終えた結果を受け取る。受け取ったら記録する物（行の数・名前の数・ms）を返す。前の世代から
+    /// 掘った結果は捨てる（すぐ掘り直す）。
+    fn collect(&mut self, generation: u64) -> Option<(usize, usize, f64)> {
+        if self.ready.as_ref().is_some_and(|(_, g, _)| *g != generation) {
+            self.ready = None;
+        }
+        if !self.job.as_ref().is_some_and(|j| j.is_finished()) {
+            return None;
+        }
+        match self.job.take().map(JoinHandle::join) {
+            Some(Ok(m)) if m.generation != generation => None,
+            Some(Ok(m)) => {
+                let note = (m.rows, m.glossary.len(), m.ms);
+                self.ready = Some((Instant::now(), generation, Arc::new(m.glossary)));
+                Some(note)
+            }
+            // 掘る係が落ちた: 次の間まで用語帳なしで（読み直しのたびに掘り直さない）
+            _ => {
+                self.ready = Some((Instant::now(), generation, Arc::default()));
+                None
+            }
+        }
+    }
+
+    /// 掘り直す時か: 掘っている途中でなく、いまの世代の用語帳が無いか、掘ってから `GLOSSARY_EVERY` たった。
+    fn due(&self, generation: u64) -> bool {
+        self.job.is_none()
+            && self.ready.as_ref().is_none_or(|(at, g, _)| *g != generation || at.elapsed() >= GLOSSARY_EVERY)
+    }
+
+    /// 別のスレッドで掘り始める（強い訳 2 万行のアプリで 0.13 秒ほど。翻訳メモリの鍵を持つのは行を集める 12 ms ほど）。世代は
+    /// 行を集めるのと同じ鍵の中で読む（集めたあとで消されたら、その結果は前の世代として捨てられる）。
+    fn start(&mut self, tm: Arc<Mutex<Tm>>, app: String) {
+        self.job = std::thread::Builder::new()
+            .name("kasane-glossary".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let (rows, generation) = tm
+                    .lock()
+                    .map(|tm| {
+                        let generation = tm.generation().load(std::sync::atomic::Ordering::Acquire);
+                        (tm.rows(&app, GLOSSARY_MIN_RANK), generation)
+                    })
+                    .unwrap_or_default();
+                let glossary = terms::Glossary::mine(&rows);
+                Mined { glossary, rows: rows.len(), ms: started.elapsed().as_secs_f64() * 1e3, generation }
+            })
+            .ok();
+    }
 }
 
 /// 動いているエンジン 1 つ（翻訳のスレッドへの送り口と名前）。送り口を捨てるとスレッドは終わる。
@@ -592,7 +683,8 @@ fn serve(engine: &mut dyn engine::Engine, job: Job) {
     // 数を落とした・変えた訳（読み手は描かない）は、すぐには送らず、数を目印にして訳し直す
     let mut dropped: Vec<(u32, String)> = Vec::new();
     let source = |id: u32| job.req.blocks.iter().find(|b| b.id == id && !b.ctx).map(|b| b.text.as_str());
-    let result = engine.translate(&job.req, &mut |ids, ja, draft| {
+    // 名前を知らない軽いエンジンの訳は、名前を用語帳の訳にそろえる（tl::terms。名前を落とした訳は目印で訳し直す）
+    let result = engine::translate_with_terms(engine, &job.req, true, &mut |ids, ja, draft| {
         if let ([id], false) = (ids, draft) {
             if source(*id).is_some_and(|src| !jastyle::numbers_kept(src, ja)) {
                 dropped.push((*id, ja.to_string()));
@@ -633,7 +725,8 @@ fn retry_numbers(
     let mut again: HashMap<u32, String> = HashMap::new();
     if !blocks.is_empty() {
         let retry = engine::Request { blocks, ..req.clone() };
-        let _ = engine.translate(&retry, &mut |ids, ja, draft| {
+        // 名前を落として名前の目印で訳し直すときは、数の目印（X）と別の字になる（tl::terms::mark_names）
+        let _ = engine::translate_with_terms(engine, &retry, true, &mut |ids, ja, draft| {
             if let ([id], false) = (ids, draft) {
                 again.insert(*id, ja.to_string());
             }
@@ -662,6 +755,7 @@ struct OcrJob {
     px: Vec<u8>,
     area: Rect,
     k2: bool,
+    rechecks: Vec<(Rect, bool)>,
     /// 読む言語の設定（`source_lang`。自動なら、読む係が窓の言語を選ぶ: `OcrLangs`）
     source: crate::lang::SourceLang,
 }
@@ -669,6 +763,8 @@ struct OcrJob {
 /// 読んだ結果（絵は返してもらう: 行をつなぐときに使う）。
 struct OcrDone {
     px: Vec<u8>,
+    /// Rectangles actually modified for this read, in OCR input coordinates.
+    lifted: Vec<Rect>,
     lines: std::result::Result<Vec<ocr::Line>, String>,
     /// 行ごとの語（`lines` と同じ数・同じ順。`px` の中の座標）
     words: Vec<Vec<ocr::Word>>,
@@ -805,6 +901,18 @@ impl OcrWorker {
                     let started = Instant::now();
                     let (w, h) = (job.area.w as u32, job.area.h as u32);
                     let source = langs.choose(job.source, &job.px, w, h);
+                    memo.rechecks.clear();
+                    let mut job = job;
+                    let mut original = Vec::new();
+                    let mut lifted = Vec::new();
+                    for (r, color) in job.rechecks {
+                        memo.rechecks.push(r);
+                        if color {
+                            let before = original.len();
+                            edit::lift_chroma(&mut job.px, job.area, r, &mut original);
+                            if original.len() > before { lifted.push(r); }
+                        }
+                    }
                     let engine = langs.engine(source);
                     // K2・R1（ラテン文字で学んだ NPU の行の検出と読み）は英語のときだけ: 漢字の行を日本語として捨て、
                     // ハングルを英字に読み替えるおそれがある（lang.rs）
@@ -831,7 +939,11 @@ impl OcrWorker {
                     };
                     let k2_loading = k2_on && k2.is_none() && crate::k2::loading();
                     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    let done = OcrDone { px: job.px, lines, words, k2, k2_loading, source, ocr_ms, total_ms };
+                    // Retain the raw capture for ground, motion and freshness checks.
+                    for (i, bgr) in original.into_iter().rev() {
+                        job.px[i..i + 3].copy_from_slice(&bgr);
+                    }
+                    let done = OcrDone { px: job.px, lifted, lines, words, k2, k2_loading, source, ocr_ms, total_ms };
                     if out.send(done).is_err() {
                         break;
                     }
@@ -926,6 +1038,14 @@ impl Readers {
     pub fn refresh(&self, target: isize) {
         if let Some(h) = self.live.get(&target) {
             let _ = h.tx.send(ReaderMsg::Refresh);
+        }
+    }
+
+    /// 右ダブルクリックの記録（snapshot.rs）: 窓 `target` のいまの状態と元の画面を残す。次に送るやり直しより先に
+    /// 読み取りのスレッドが受け取る（同じ口なので順は変わらない）。
+    pub fn snapshot(&self, target: isize) {
+        if let Some(h) = self.live.get(&target) {
+            let _ = h.tx.send(ReaderMsg::Snapshot);
         }
     }
 
@@ -1116,6 +1236,8 @@ struct Reader {
     retyping: Vec<u64>,
     /// 仲間の見た目にそろえるのを、描き手が描き終えるまで待っている（読み直しの終わりに決められなかった）
     harmonize_due: bool,
+    /// 待ちの薄い矩形の色を、この窓の地の明るさで選ぶ（設定 `pending_tone_auto`。look/veil.rs）
+    veil_tone: crate::look::veil::ToneChooser,
     /// 窓の取り込み（使えなければ BitBlt で画面から読む）
     wgc: Option<WindowCapture>,
     /// OCR（英語が入っていなければ無し）
@@ -1209,6 +1331,7 @@ struct Reader {
     ocr_area: Option<Rect>,
     /// 採用した OCR の入力。次の読み取り中や結果を捨てた直後は空（容量は使い回す）。
     ocr_spare: Vec<u8>,
+    chroma_reads: Vec<edit::ChromaRead>,
     /// いま見えている文字の矩形（訳すもの・訳さないもの）。消す範囲を隣の文字にかからないように詰める
     obstacles: Arc<Vec<Rect>>,
     /// 動きの段が訳をずらしてから、まだ OCR で読み直していない（OCR のブロックの位置が古い。使わない）
@@ -1245,6 +1368,18 @@ struct Reader {
     early_misses: u32,
     /// OCR で読んだ文が出きっていたかを確かめる時刻（読んでから `CONFIRM`。読み直しを待たずに確かめる）
     confirm_at: Option<Instant>,
+    /// アプリの用語帳と、掘っている途中の係（tl::terms。翻訳メモリの世代つき）
+    glossary: GlossaryCache,
+    /// 翻訳メモリの世代（`Tm::generation`。鍵を取らずに読む）
+    tm_generation: Arc<AtomicU64>,
+    /// 読み上げソフトに出している物（出しているか・木の中身。変わったときだけ重ねの窓へ送る: screen_reader.rs）
+    sr_sent: (bool, Vec<crate::screen_reader::Line>),
+    /// 新しく出た字のうち、何を読み上げさせるかの見立て
+    sr_brain: crate::screen_reader::Brain,
+    /// UIA の読み取り（設定 `uia`）が見つけたパスワード欄（画面の座標）。重なる字は読み上げソフトに出さない
+    sr_password: Vec<Rect>,
+    /// 自動で出すときの「前面か」（短い外れでは切らない: screen_reader.rs の `FrontHold`）
+    sr_front: crate::screen_reader::FrontHold,
 }
 
 impl Reader {
@@ -1267,6 +1402,7 @@ impl Reader {
         };
         let ocr = OcrWorker::start();
         let process = picker::process_name(t);
+        let tm_generation = tm.lock().map(|tm| tm.generation()).unwrap_or_default();
         Ok(Self {
             t,
             feeder,
@@ -1283,6 +1419,7 @@ impl Reader {
             last_watch: Instant::now(),
             retyping: Vec::new(),
             harmonize_due: false,
+            veil_tone: crate::look::veil::ToneChooser::default(),
             wgc,
             ocr,
             ocr_job: None,
@@ -1337,6 +1474,7 @@ impl Reader {
             sampler: learn::Sampler::new(),
             ocr_area: None,
             ocr_spare: Vec::new(),
+            chroma_reads: Vec::new(),
             obstacles: Arc::new(Vec::new()),
             ocr_stale: false,
             ocr_changed: false,
@@ -1357,6 +1495,12 @@ impl Reader {
             shift_at_read: HashMap::new(),
             early_misses: 0,
             confirm_at: None,
+            glossary: GlossaryCache::default(),
+            tm_generation,
+            sr_sent: (false, Vec::new()),
+            sr_brain: Default::default(),
+            sr_password: Vec::new(),
+            sr_front: Default::default(),
         })
     }
 
@@ -1422,6 +1566,96 @@ impl Reader {
         }
     }
 
+    /// 読み上げソフトに出す木を、いま重ねている字に合わせる（変わったときだけ送る）。設定が切・プライベート・
+    /// チャットのアプリ・選んだアプリの外（自動のときは、窓が前面に無い）・パスワード欄に入力中なら出さない
+    /// （出していた物も切る）。前面かどうかは、動きの審判と同じく根の窓どうしで比べる。
+    fn sync_screen_reader(&mut self) {
+        use crate::screen_reader as sr;
+        let o = crate::panel::options().screen_reader;
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_root = unsafe { GetAncestor(fg, GA_ROOT) };
+        let raw_front = fg_root == unsafe { GetAncestor(self.t, GA_ROOT) };
+        let front = self.sr_front.update(raw_front, Instant::now());
+        let allowed = sr::allowed(&o, &self.app, crate::panel::private(), self.kind, front);
+        let password = allowed && sr::password_focused(self.t);
+        let on = allowed && !password;
+        // 調べ用（KASANE_UIA_TRACE のときだけ。決め手が変わったときに 1 行）
+        sr::trace_decision(|| {
+            format!(
+                "decide app={} kind={} setting={} private={} auto={} front_only={} front={} (raw={} fg={:?} root={:?} class={} exe={}) apps={} password={} placements={} -> on={on}",
+                self.app,
+                self.kind,
+                o.on,
+                crate::panel::private(),
+                o.auto,
+                o.front_only,
+                front,
+                raw_front,
+                fg.0,
+                fg_root.0,
+                crate::snapshot::class_name(fg_root),
+                crate::picker::process_name(fg_root),
+                o.apps.len(),
+                password,
+                self.map.placements.len(),
+            )
+        });
+        if !on && !self.sr_sent.0 {
+            return;
+        }
+        let lines = if on {
+            let frame = self.frame;
+            let password = &self.sr_password;
+            let items: Vec<sr::Item> = self
+                .map
+                .placements
+                .iter()
+                .filter(|s| !s.paused)
+                .filter(|s| {
+                    let at = abs_of(s.rel, frame);
+                    !password.iter().any(|p| {
+                        let c = clip(*p, at);
+                        c.w > 0 && c.h > 0
+                    })
+                })
+                .map(|s| sr::Item { id: s.id, original: &s.text, translation: &s.ja, rel: s.rel })
+                .collect();
+            sr::arrange(&items, o.text, (frame.x, frame.y))
+        } else {
+            Vec::new()
+        };
+        if on == self.sr_sent.0 && lines == self.sr_sent.1 {
+            return;
+        }
+        if self.feeder.send(Cmd::Expose { on, lines: lines.clone() }) {
+            self.sr_sent = (on, lines);
+        }
+    }
+
+    /// 新しく出した字 `id` を、せりふらしければ読み上げソフトに知らせる（木に出している字だけ。見立ては
+    /// screen_reader.rs の `Brain`）。下訳から確定の訳への差し替えでは呼ばない（同じせりふを 2 回読まない）。
+    fn announce(&mut self, id: u64) {
+        self.sync_screen_reader();
+        if !self.sr_sent.0 {
+            return;
+        }
+        let Some(line) = self.sr_sent.1.iter().find(|l| l.id == id) else { return };
+        let Some(s) = self.map.placements.iter().find(|s| s.id == id) else { return };
+        let say = crate::panel::options().screen_reader.say;
+        let cand = crate::screen_reader::Cand {
+            role: s.role,
+            original: &s.text,
+            rel: s.rel,
+            frame: (self.frame.w, self.frame.h),
+        };
+        let yes = self.sr_brain.judge(&cand, say, Instant::now());
+        crate::screen_reader::trace(|| format!("announce id={id} role={} say={say:?} judge={yes}", s.role));
+        if yes {
+            let text = line.name.clone();
+            self.feeder.send(Cmd::Say { text });
+        }
+    }
+
     fn run(&mut self, rx: Receiver<ReaderMsg>) {
         let mut next = Instant::now();
         loop {
@@ -1429,6 +1663,8 @@ impl Reader {
             if self.painter.guard() {
                 self.lag.painter_raised();
             }
+            // 読み上げソフトに出す字を、重ねた字に合わせる（消えた・動いた・設定やプライベートが変わった）
+            self.sync_screen_reader();
             let wake = next.min(Instant::now() + crate::lag::pick(WATCH_INTERVAL, WATCH_FAST));
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                 Ok(ReaderMsg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
@@ -1436,6 +1672,7 @@ impl Reader {
                     eprintln!("読み取りを止めます（訳を描く準備ができません）: {e}");
                     break;
                 }
+                Ok(ReaderMsg::Snapshot) => self.take_snapshot(),
                 Ok(ReaderMsg::Refresh) => {
                     self.refresh();
                     if !self.scan() {
@@ -1545,7 +1782,8 @@ impl Reader {
         self.judge();
         prof.mark("judge");
         prof.report("judge");
-        if self.watch() || self.map.placements.iter().any(|s| s.paused) {
+        // 隠している訳があれば早めに読み直す（端の外へ全部出たので隠した訳は、読んでも見えないので数えない）
+        if self.watch() || self.map.placements.iter().any(|s| s.paused && s.edge.is_none()) {
             if let Some(t) = self.changed_at {
                 *next = (*next).min((t + settle()).max(Instant::now()));
             }
@@ -1801,7 +2039,23 @@ impl Reader {
         let started = Instant::now();
         self.last_watch = started;
         let mut prof = crate::lag::Prof::new();
-        let paused = self.follow();
+        let mut paused = self.follow();
+        // WGC may stop delivering frames on a static screen. Also expire
+        // the grace period on a tick without a new capture.
+        for s in &mut self.map.placements {
+            if !s.paused && s.edge.is_none() && s.cut.is_none() && !s.covered
+                && s.edit.as_ref().is_some_and(|e| e.since.elapsed() >= Duration::from_millis(50))
+                && self.feeder.send(Cmd::Pause { key: s.id, paused: true })
+            {
+                trace::record(&self.app, self.watched, Stage::Motion, "pause_changed", s.id, &s.text,
+                    Some(s.rel), "local_edit".into());
+                s.paused = true;
+                s.paused_at = Some(Instant::now());
+                s.ground_history = GroundHistory::default();
+                self.lag.hidden();
+                paused = true;
+            }
+        }
         prof.mark("follow");
         self.redraw_ground();
         prof.mark("ground");
@@ -1860,6 +2114,7 @@ impl Reader {
     /// じっくりの地をなじませて、そうでなければすぐの地をすぐに。作り直せなければ false。
     fn reground(&mut self, i: usize, careful: bool) -> bool {
         let s = &self.map.placements[i];
+        if s.edit.is_some() { return false; }
         let Some(recipe) = s.recipe.as_ref() else { return false };
         // 地の形は取り込んだ範囲の全体で決めてある。範囲が窓の絵からはみ出していたら（右の空きまで取った範囲は窓の
         // 右端まであり、字が 1 px 右へ揺れただけではみ出す）、はみ出した所は描いたときの画素のままにして、中だけ
@@ -2169,7 +2424,9 @@ impl Reader {
         self.frame_time = img.time;
         let thumb = Thumb::of(img);
         prof.mark("thumb");
-        if let Some(d) = self.watch_thumb.as_ref().map(|p| p.diff(&thumb)).filter(|d| *d >= STABLE_DIFF) {
+        // 前に見た絵から変わった割合（縮めた絵で。端の外の訳を運ぶかを決めるのにも使う: pipeline/edge.rs）
+        let whole_diff = self.watch_thumb.as_ref().map(|p| p.diff(&thumb));
+        if let Some(d) = whole_diff.filter(|d| *d >= STABLE_DIFF) {
             if std::env::var_os("KASANE_DEBUG").is_some() {
                 eprintln!("  （窓の絵が動いた: {:.2}%）", d * 100.0);
             }
@@ -2314,6 +2571,10 @@ impl Reader {
         let retrying = |s: &Placement| s.paused && s.paused_at.is_some_and(|t| t.elapsed() < RETRY_FOR);
         let mut changed: Vec<usize> = Vec::new();
         let mut restored: Vec<usize> = Vec::new();
+        // 見えている範囲の端の外にかかった訳（pipeline/edge.rs）: この回に分かったこと（入れ物ごとのずれなど）で、
+        // ずらさなかった訳を運ぶ・隠す
+        let mut edges = edge::Seen::default();
+        let had_edges = self.map.placements.iter().any(|s| s.edge.is_some());
         // 元の文字の箱の外に描いた訳（右へ伸ばした・下へ置いた）の下に、新しい字が出てきた
         let mut covering: Vec<usize> = Vec::new();
         // そのうち、前に誤って隠した所なので、隠さずに読み直しを待つ訳
@@ -2338,12 +2599,31 @@ impl Reader {
                 s.covered = false;
                 s.occluded_at = None;
             }
+            // 端の外へ出たまま長くたった訳も、運ぶのをやめる（隠していれば、ふだんの隠した訳: 読み直しに任せる）。見えて
+            // いる所で字を確かめられる訳（1/4 以上が見えている: `compare`）は、端にかかったままでもやめない
+            if s.edge.is_some_and(|t| t.elapsed() >= edge::EDGE_KEEP)
+                && (s.paused || !edge::checkable(abs_of(clip(s.rel, s.region), frame), area_of(s, frame), img.bounds()))
+            {
+                s.edge = None;
+            }
         }
         let mut near_moves: Vec<(usize, (i32, i32))> = Vec::new();
+        // 速い道（下）: この回に見つけた入れ物ごとのずれ、ページと一緒に動いたと分かった訳（ずれと、自分で探して
+        // 見つけたか）、目印で当たりを付けた結果（探し直しで同じことをしない）
+        let mut frame_shifts: Vec<(Rect, (i32, i32))> = Vec::new();
+        let mut pre_moves: Vec<(usize, (i32, i32), bool)> = Vec::new();
+        let mut probed: Vec<(usize, Option<(i32, i32)>)> = Vec::new();
         let mut digit_frames = Vec::new();
+        let mut edits = Vec::new();
         let mut settled_back: Vec<usize> = Vec::new();
-        for (i, s) in self.map.placements.iter().enumerate() {
-            if (s.paused && !retrying(s) && !s.covered) || s.sample.is_empty() || !placement_touched(s, frame, dirty) {
+        // 出している訳を先に、隠している訳（見直す間・手前の物に隠れた訳）をあとに見る: 先に見る訳でこの回のずれが
+        // 分かれば、隠している訳（多くは見えている範囲の外へ出ていった）は、そのずれで確かめるだけで済む（速い道）
+        let order: Vec<usize> = (0..self.map.placements.len())
+            .filter(|&i| !self.map.placements[i].paused)
+            .chain((0..self.map.placements.len()).filter(|&i| self.map.placements[i].paused))
+            .collect();
+        for (i, s) in order.into_iter().map(|i| (i, &self.map.placements[i])) {
+            if (s.paused && !retrying(s) && !s.covered && s.edit.is_none()) || s.sample.is_empty() || !placement_touched(s, frame, dirty) {
                 continue;
             }
             // 取り込んだ範囲のうち窓の絵の中にある所で、さらに入れ物の見えている所だけで比べる（端で切れた訳は、
@@ -2351,11 +2631,53 @@ impl Reader {
             let Some(part) = inside(s.region, frame, img.bounds()) else { continue };
             // 比べるのは元の文字の箱と、和文を描いた所だけ。取り込んだ範囲は右の空きまで（窓の右端まで）あるので、
             // 全体を写すと小さな札 1 つに 1800 px 幅の写しを毎フレーム作っていた
-            let used = clip(part, geom::union(s.rel, s.footprint));
+            let used = clip(part, geom::union(edit::area(s), s.footprint));
             let part = if used.w > 0 && used.h > 0 { used } else { part };
-            let Some(px) = img.crop(abs_of(part, frame)) else { continue };
             let view = relative(area_of(s, frame), frame);
+            // 速い道（2026-12-11）: ページが動いた回は、全部の訳の字が変わって見え、字の多いページでは段落 1 つに
+            // 数十 ms かかっていた（今の所で比べる・手前の物の判定・ずれ探し: docs/follow-cost-2026-12-11.md）。
+            // この回にほかの訳で見つけたずれ（同じ入れ物）があれば、先にそのずれで、ページと一緒に動いたかを確かめる
+            // （合えば、今の所との比べは要らない）。まだ無ければ、今の所で比べて字が変わって見えた訳を、目印の点で
+            // 当たりを付けて探す（`probe`）。動いていれば、手前の物の判定・杭・小さな動きは要らない（どれも動いていない
+            // 字のための物）。手前の物に隠れている訳は、いままでどおり（隠れた形かを見る）
+            let quick = !s.note && !s.covered && s.cut.is_none() && s.occluded_at.is_none();
+            let area = area_of(s, frame);
+            let core = clip(s.rel, s.region);
+            let stays = |d: (i32, i32)| !o.stake_keep || same_after_shift(s, img, frame, part, view, d);
+            let known = frame_shifts.iter().rev().find(|(a, _)| *a == area).map(|&(_, d)| d);
+            if let Some(d) = known.filter(|_| quick) {
+                let sample = sub_image(&s.sample, s.region, core);
+                if matches!(fit_at(img, abs_of(core, frame), &sample, area, d, (0, 0)), Some(Ok(()))) && stays(d) {
+                    pre_moves.push((i, d, false));
+                    changed.push(i);
+                    continue;
+                }
+            }
+            let Some(px) = img.crop(abs_of(part, frame)) else { continue };
             let Some(c) = compare(s, &px, part, view) else { continue };
+            // 端の外にかかった訳で、見えている所の字が今の所で描いたときと同じ: 動いていない（同じ範囲のほかの訳が動いても、
+            // 入れ物のずれで運ばない: pipeline/edge.rs。窓の端で切れた、止まっている帯の字など）
+            if s.edge.is_some() && !c.text_changed() {
+                edges.done.push(s.id);
+            }
+            // この回のずれで見えている範囲の外へ出ていく訳（字が変わって見えた）: 手前の物の判定などは要らない
+            // （ずれ探しも飛ばし、下の `leaving` で扱う）
+            let at = abs_of(core, frame);
+            if quick && c.text_changed() && known.is_some_and(|d| leaves_view(at, d, area, img.bounds())) {
+                changed.push(i);
+                continue;
+            }
+            if quick && known.is_none() && c.text_changed() && probed.len() < PROBES && probe::pays(core) {
+                let sample = sub_image(&s.sample, s.region, core);
+                let r = probe::probe_shift(img, abs_of(core, frame), &sample, area, true);
+                probed.push((i, r));
+                if let Some(d) = r.filter(|&d| stays(d)) {
+                    frame_shifts.push((area, d));
+                    pre_moves.push((i, d, true));
+                    changed.push(i);
+                    continue;
+                }
+            }
             if s.zero_digit_frame.is_some() && !c.text_changed() {
                 digit_frames.push((i, None));
             }
@@ -2390,7 +2712,31 @@ impl Reader {
                     }
                 }
             }
-            let kept = o.stake_keep && c.text_changed() && stake_confirms(s, &px, part, view, &mut stake_budget);
+            // Compare the shape before zero displacement, a calm W1 map or
+            // a same-text redraw can accept this as the old reading.
+            if self.ocr.is_some() && (!s.paused || s.edit.is_some()) {
+                if s.edit.as_ref().is_some_and(|e| edit::unchanged(e, &px, part, view)) {
+                    continue;
+                }
+                // A moved line can extend beyond the old paint footprint.
+                let bounds = relative(img.bounds(), frame);
+                if let Some(edit::Evidence { area: r, chroma }) = edit::detect(s, &img.bgra, bounds, view) {
+                    if o.k2 && self.k2_text.is_some() && needs_zero_digit_read(s, c) {
+                        let sample = sub_image(&s.sample, s.region, core);
+                        let mask = if o.stake_keep { sub_mask(&s.ink, s.region, core) } else { Vec::new() };
+                        if local_shift_masked(img, abs_of(core, frame), &sample, &mask, area) == Some((0, 0)) {
+                            digit_frames.push((i, Some(img.id)));
+                        }
+                    }
+                    edits.push((i, Some((r, sub_image(&px, part, r), chroma))));
+                    continue;
+                }
+                if s.edit.is_some() {
+                    edits.push((i, None));
+                }
+            }
+            let kept = o.stake_keep && c.text_changed() && (edit::anchored(s, &px, part, view)
+                || stake_confirms(s, &px, part, view, &mut stake_budget));
             if o.stake_keep && s.block.ocr && c.text_changed() && !kept && !stake_budget.is_zero() {
                 if let Some(stakes) = &s.stakes {
                     let started = Instant::now();
@@ -2494,6 +2840,30 @@ impl Reader {
                 self.ground_due.push(s.id);
             }
         }
+        for (i, evidence) in edits {
+            let s = &mut self.map.placements[i];
+            let Some((area, pixels, chroma)) = evidence else {
+                s.edit = None;
+                continue;
+            };
+            if s.edit.is_none() {
+                s.held_at = None;
+                s.edit = Some(crate::map::PendingEdit {
+                    frame: img.id, since: Instant::now(), area, pixels, chroma, verified: false, retried: false,
+                });
+                trace::record(&self.app, img.id, Stage::Motion, "local_edit", s.id, &s.text, Some(s.rel), String::new());
+                self.early = true;
+                self.confirm_at = Some(Instant::now());
+            } else if let Some(e) = &mut s.edit {
+                // A second, different raster while the first job is in flight.
+                // Keep the original deadline, reject its now-stale answer.
+                e.verified = false;
+                e.frame = img.id;
+                e.pixels = pixels;
+                e.area = area;
+                e.chroma = chroma;
+            }
+        }
         for (i, first) in digit_frames {
             self.map.placements[i].zero_digit_frame = first;
             if first.is_some_and(|id| !self.ocr_job.as_ref().is_some_and(|job| job.frame_id >= id)) {
@@ -2574,6 +2944,14 @@ impl Reader {
         }
         prof.mark("compare");
         if changed.is_empty() {
+            // 端の外の訳: 範囲が止まっていればそのまま、大きく変わったのに確かめられた訳が無ければ隠す
+            if had_edges {
+                let (feeder, places, moving) = (&self.feeder, &mut self.map.placements, &mut self.moved_now);
+                let whole = whole_diff.unwrap_or(1.0);
+                if edge::carry(feeder, places, moving, &edges, frame, img.bounds(), whole, self.frame_time, &app, fno) {
+                    self.lag.hidden();
+                }
+            }
             return !covering.is_empty();
         }
         // FULL_SEARCHES で 1 フレームの探索回数を抑える一方、毎回同じ先頭だけが
@@ -2599,36 +2977,74 @@ impl Reader {
             let part = if used.w > 0 && used.h > 0 { used } else { part };
             same_after_shift(s, img, frame, part, relative(area_of(s, frame), frame), d)
         };
+        // 見つからない訳を探し直すのに使ってよい時間（見張り 1 回）。使い切ったら、残りはほかの訳のずれだけ試す。数える
+        // のは見つからなかった探索の時間だけ（見張りの始まりから数えていたときは、揺れるメニューでヒントの確かめなどに
+        // 時間を使い切り、10 px 揺れただけですぐ見つかる項目まで探さずに隠していた）。1 回の探索も残りの時間で打ち切る
+        let budget = crate::lag::pick(SEARCH_BUDGET, SEARCH_BUDGET_FAST);
+        let mut lost = Duration::ZERO;
+        let bounds = img.bounds();
         let shifts: Vec<Option<(i32, i32)>> = changed
             .iter()
             .map(|&i| {
                 let s = &self.map.placements[i];
-                let core = clip(s.rel, s.region);
                 let area = area_of(s, frame);
-                let missed = misses.iter().find(|(a, _)| *a == area).map_or(0, |(_, n)| *n);
-                let full = missed < FULL_SEARCHES;
-                let at = abs_of(core, frame);
-                let sample = sub_image(&s.sample, s.region, core);
+                // 速い道で、ページと一緒に動いたと分かった訳（自分で探して見つけたものは、全部探したのと同じに扱う）
+                if let Some(&(_, d, searched)) = pre_moves.iter().find(|(j, _, _)| *j == i) {
+                    full_scans.push(searched);
+                    hint = Some(d);
+                    frame_shifts.push((area, d));
+                    return Some(d);
+                }
                 // 小さな動き: 近くでいちばん合うずれ（その訳の画素だけで決めたので、全部探したのと同じに扱う）
                 if let Some(&(_, d)) = near_moves.iter().find(|(j, _)| *j == i) {
                     full_scans.push(true);
                     hint = Some(d);
+                    frame_shifts.push((area, d));
                     return Some(d);
                 }
+                let core = clip(s.rel, s.region);
+                let missed = misses.iter().find(|(a, _)| *a == area).map_or(0, |(_, n)| *n);
+                let at = abs_of(core, frame);
+                let sample = sub_image(&s.sample, s.region, core);
                 // 他のラベルからのヒントが当たっただけでは、個体固有の候補と見なさない。
                 // ヒントで見つからなかった時だけ、候補自身の全探索を行う。
                 let hinted =
                     hint.and_then(|h| find_shift(img, at, &sample, area, Some(h), false)).filter(|&d| stays(i, d));
                 // ほかの訳でずれが見つかっていれば（窓全体がそろって動いた分はヒントで見つかる）、近くだけを探す
                 let far = hint.is_none();
+                // 同じ入れ物のほかの訳と同じだけ動いたなら見えている範囲の外へ出ていく訳は、探さない（見えないから
+                // 見つからない: 下の `leaving`。全部の候補を比べて 0.4〜2 秒かかっていた）
+                let gone = hinted.is_none()
+                    && frame_shifts.iter().any(|&(a, d)| a == area && leaves_view(at, d, area, bounds));
+                let full = missed < FULL_SEARCHES && !gone && lost < budget;
+                let started = Instant::now();
                 let d = hinted.or_else(|| {
-                    full.then(|| find_shift_in(img, at, &sample, area, None, true, far))
-                        .flatten()
-                        .filter(|&d| stays(i, d))
+                    full.then(|| {
+                        // 目印で当たりを付けてから（速い道で付けていれば、その結果。小さな箱は付けない）、見つからなければ
+                        // いままでの探し方で
+                        let known = probed.iter().find(|(j, _)| *j == i).map(|&(_, r)| r);
+                        let probe =
+                            || probe::pays(at).then(|| probe::probe_shift(img, at, &sample, area, far)).flatten();
+                        known
+                            .unwrap_or_else(probe)
+                            .or_else(|| {
+                                let until = started + budget.saturating_sub(lost);
+                                find_shift_until(img, at, &sample, area, None, true, far, Some(until))
+                            })
+                    })
+                    .flatten()
+                    .filter(|&d| stays(i, d))
                 });
+                if full && hinted.is_none() && d.is_none() {
+                    lost += started.elapsed();
+                }
                 full_scans.push(full && hinted.is_none());
                 match d {
-                    Some(_) => hint = d,
+                    Some(d) => {
+                        hint = Some(d);
+                        frame_shifts.push((area, d));
+                    }
+                    None if gone => {}
                     None => match misses.iter_mut().find(|(a, _)| *a == area) {
                         Some((_, n)) => *n += 1,
                         None => misses.push((area, 1)),
@@ -2644,10 +3060,10 @@ impl Reader {
         }
         // 3. 入れ物（いまは見えている範囲: ページの表示域か窓）ごとの多数決で、ずらすか隠すかを決める
         let areas: Vec<Rect> = changed.iter().map(|&i| area_of(&self.map.placements[i], frame)).collect();
+        edges.changed = areas.clone();
         // 見えている範囲の端から出ていく訳（ずれが見つからず、同じ範囲のほかの訳のずれでずらすと半分以上が範囲の外）は、
         // 見えないから見つからないだけなので、票に数えない（訳が 2 つのとき、1 つが端から出ていくと、残りの 1 つは
         // ずれが見つかっているのに 1 票で隠し、読み直すまで 0.3 秒ほど消えていた）
-        let bounds = img.bounds();
         let leaving: Vec<bool> = (0..changed.len())
             .map(|k| {
                 let s = &self.map.placements[changed[k]];
@@ -2713,8 +3129,14 @@ impl Reader {
             let Some(d) = votes.iter().copied().max_by_key(|d| votes.iter().filter(|e| *e == d).count()) else {
                 continue;
             };
+            // 入れ物の見えている訳が全部変わったか（見えている範囲の端の外にかかった訳は数えない: 端から出ていく訳は
+            // 一緒にずらし、外枠で切る。前は、外にかかったまま出している訳があると、そろって動いても入れ物ごとずらさなかった）
+            let changed_shown = members
+                .iter()
+                .filter(|&&k| in_view(&self.map.placements[changed[k]], areas[k]))
+                .count();
             if members.len() < 2
-                || members.len() != shown
+                || changed_shown != shown
                 || voters.iter().any(|&k| !moves[k].is_some_and(|e| near_shift(e, d)))
             {
                 continue;
@@ -2736,6 +3158,7 @@ impl Reader {
             if let Some(k) = self.map.container_mut(c) {
                 k.offset = (k.offset.0 + dx, k.offset.1 + dy);
             }
+            edges.moved.extend(members.iter().map(|&k| (areas[k], d)));
             for (i, s) in self.map.placements.iter_mut().enumerate().filter(|(_, s)| s.container == c) {
                 self.w1_labels.push((s.id, crate::w1data::Label::Moved { dx, dy, support: voters.len() }));
                 s.move_by(dx, dy);
@@ -2747,12 +3170,19 @@ impl Reader {
                 if s.note {
                     self.feeder.send(Cmd::Move { key: s.id, dx, dy, at: 0 });
                 }
-                // 手前の物に全部隠れている訳は戻さない（ずらした先で見直す: `recheck`）
-                let retry = s.paused && !s.covered && s.paused_at.is_some_and(|t| t.elapsed() < RETRY_FOR);
+                // 手前の物に全部隠れている訳は戻さない（ずらした先で見直す: `recheck`）。端の外へ出て隠した訳は、
+                // ずらした先で見えている所があれば戻す（下の `settle`）
+                let retry = s.paused && !s.covered && s.edge.is_none()
+                    && s.paused_at.is_some_and(|t| t.elapsed() < RETRY_FOR);
                 if retry && self.feeder.send(Cmd::Pause { key: s.id, paused: false }) {
+                    // 記録にも残す（前は残さず、記録からは隠したままに見えた）
+                    trace::record(&app, fno, Stage::Motion, "resume_same", s.id, &s.text, Some(s.rel), "moved".into());
                     s.paused = false;
                     s.paused_at = None;
                 }
+                // 見えている範囲の端の外にかかったら、入れ物のずれで運ぶ訳にする（全部出たら隠す）
+                edge::settle(&self.feeder, s, frame, bounds, &app, fno);
+                edges.done.push(s.id);
             }
             for k in members {
                 done[k] = true;
@@ -2789,7 +3219,47 @@ impl Reader {
                         s.paused = false;
                         s.paused_at = None;
                     }
+                    edges.moved.push((areas[k], (dx, dy)));
+                    edge::settle(&self.feeder, s, frame, bounds, &app, fno);
                     continue;
+                }
+            }
+            // 端から出ていく訳（`leaving`: 半分以上が見えている範囲の外へ出て、自分の画素ではもう追えない。追跡としては
+            // 出ていく訳のまま、票にも数えない）: 同じ範囲のほかの訳がそろって動いたなら、表示はそのずれで運び続け、
+            // 見えている所は出したままにする（外の所はオーバーレイが入れ物の外枠で切る。全部出たら隠す: pipeline/edge.rs）。
+            // 出している訳と、端の外へ出たので隠した訳だけ（ほかの理由で隠した訳は、運んでも出さない）
+            if leaving[k] && !s.note && !s.covered && s.cut.is_none() && (!s.paused || s.edge.is_some()) {
+                if let Some((dx, dy)) = area_move(k) {
+                    if self.feeder.send(Cmd::Move { key: s.id, dx, dy, at: self.frame_time }) {
+                        let code = if s.paused { "edge_carry" } else { "scroll_move" };
+                        let detail = format!("dx={dx} dy={dy} leaving");
+                        trace::record(&app, fno, Stage::Motion, code, s.id, &s.text, Some(s.rel), detail);
+                        self.w1_labels.push((s.id, crate::w1data::Label::Leaving));
+                        if !s.paused {
+                            self.moved_now.push(Moving::Key(s.id));
+                        }
+                        edge::carry_by(s, dx, dy);
+                        s.edge.get_or_insert_with(Instant::now);
+                        edge::settle(&self.feeder, s, frame, bounds, &app, fno);
+                        continue;
+                    }
+                }
+            }
+            // 端の外にかかった訳（`edge`）で、同じ範囲のほかの訳はそろって動いていない（止まった）: 運んできたずれの端数が
+            // たまって 1〜2 px ずれた（見えている所が半分より少ないと、自分の画素では探せない: `fit_at`）。運んできた所の
+            // 近くだけを、見えている所で確かめて直す（`edge::fit_near`。前は、止まってから見つからずに隠していた）
+            if s.edge.is_some() && !s.paused && !s.note && s.cut.is_none() && shifts[k].is_none() && area_move(k).is_none() {
+                let core = clip(s.rel, s.region);
+                let sample = sub_image(&s.sample, s.region, core);
+                if let Some((dx, dy)) = edge::fit_near(img, abs_of(core, frame), &sample, areas[k]) {
+                    if self.feeder.send(Cmd::Move { key: s.id, dx, dy, at: self.frame_time }) {
+                        let detail = format!("dx={dx} dy={dy} edge_near");
+                        trace::record(&app, fno, Stage::Motion, "scroll_move", s.id, &s.text, Some(s.rel), detail);
+                        self.moved_now.push(Moving::Key(s.id));
+                        s.move_by(dx, dy);
+                        edge::settle(&self.feeder, s, frame, bounds, &app, fno);
+                        continue;
+                    }
                 }
             }
             // ずれが見つからなくても、同じ範囲のほかの訳がそろって動いたなら、その分ずらした所で、手前の物に隠れた
@@ -2828,6 +3298,7 @@ impl Reader {
             }
             let s = &mut self.map.placements[i];
             if s.paused {
+                s.edge = None;
                 continue; // 見直しても動いた先が分からない: 隠したまま（読み直しで確かめる）
             }
             // 少しだけ変わって見えた: すぐ隠さずに、読み直しで確かめるまで待つ（`HOLD_FOR`）。前に誤って隠した所
@@ -2844,6 +3315,8 @@ impl Reader {
                 continue;
             }
             s.held_at = None;
+            // 隠す訳は、端の外の訳として運ぶのもやめる（入れ物のずれが分からない: 前どおり `leaving`）
+            s.edge = None;
             if self.feeder.send(Cmd::Pause { key: s.id, paused: true }) {
                 event("隠す", &s.text);
                 // ずれが見つからない・同じ入れ物のほかの訳とずれがそろわない
@@ -2884,6 +3357,16 @@ impl Reader {
                         s.paused_at = None;
                     }
                 }
+            }
+        }
+        // 端の外の訳のうち、この回にずらしていない訳を、入れ物のずれで運ぶ（ずれが分からなければ隠す）
+        if had_edges {
+            edges.done.extend(changed.iter().map(|&i| self.map.placements[i].id));
+            let (feeder, places, moving) = (&self.feeder, &mut self.map.placements, &mut self.moved_now);
+            let whole = whole_diff.unwrap_or(1.0);
+            if edge::carry(feeder, places, moving, &edges, frame, bounds, whole, self.frame_time, &app, fno) {
+                self.lag.hidden();
+                paused = true;
             }
         }
         if moved {
@@ -2999,6 +3482,7 @@ impl Reader {
         // 読み直しで見つかった行だけが動き、端で切れて読めなかった行が取り残されて隠れる）
         self.watch();
         let inputs: Vec<Rect> = masked.iter().map(|(r, _)| *r).collect();
+        self.sr_password = masked.iter().filter(|(_, kind)| *kind == "password").map(|(r, _)| *r).collect();
         prof.mark("before_ocr");
         self.read_ocr(&blocks, &documents, &covered, &inputs);
         // 同じ OCR 結果を再利用する回にも、確認済みの現在位置で地図と障害物を組み直す。
@@ -3141,6 +3625,21 @@ impl Reader {
                     }
                     continue;
                 }
+                // 見えている範囲の端の外にかかった訳（`edge`）の、見えている所だけを読んだ切れ端も、新しい文にしない（訳は
+                // そのまま。横の端で切れた段落は、行ごとに頭か終わりが欠けて読める: pipeline/edge.rs）
+                if let Some(i) = (0..self.map.placements.len()).find(|&i| {
+                    let s = &self.map.placements[i];
+                    s.edge.is_some() && !s.paused && occlusion::mostly_inside(rel, s.rel) && edge::fragment_of(&b.text, &s.text)
+                }) {
+                    matched[i] = true;
+                    let s = &mut self.map.placements[i];
+                    s.misses = 0;
+                    s.unread = 0;
+                    if self.misreads.insert(s.id.rotate_left(13) ^ trace::fingerprint(&b.text)) {
+                        trace::record(&self.app, fno, Stage::Fuse, "edge_part", s.id, &b.text, Some(rel), String::new());
+                    }
+                    continue;
+                }
             }
             // 画素が変わっていない字の読みは変えない（設計 wave3 §1.1）: ほぼ同じ場所に出している OCR の訳の、元の字の箱の
             // 画素が描いたときと同じなら、違う読みが来ても文を差し替えない（窓全体を読み直すたびに、止まった字の読みが少し
@@ -3179,7 +3678,7 @@ impl Reader {
                             }
                             same
                         });
-                    if keep_reading(&s.block, b, same_px) {
+                    if !edit::verified(s) && keep_reading(&s.block, b, same_px) {
                         matched[i] = true;
                         let s = &mut self.map.placements[i];
                         s.misses = 0;
@@ -3211,7 +3710,7 @@ impl Reader {
                 let usual = iou(s.rel, rel) >= 0.6
                     && b.sure_words() <= s.block.sure_words()
                     && !s.needs_retypeset(b, self.scale);
-                base && (usual || (stake_keep && iou(s.rel, rel) >= 0.5 && letters(&b.text) <= letters(&s.text)))
+                !edit::verified(s) && base && (usual || (stake_keep && iou(s.rel, rel) >= 0.5 && letters(&b.text) <= letters(&s.text)))
             }) {
                 matched[i] = true;
                 self.map.placements[i].misses = 0;
@@ -3233,6 +3732,25 @@ impl Reader {
             }) {
                 matched[i] = true;
                 let fno = self.frame_no();
+                // A noisy read can duplicate a whole menu at a common
+                // offset. Don't move the only copy onto bare background
+                // if K2 sees it only here and its stroke edges still match.
+                let s = &self.map.placements[i];
+                if stake_keep && unique && b.ocr && s.block.ocr && !self.ocr_stale
+                    && self.k2_text.as_ref().is_some_and(|lines| {
+                        k2_line_at(lines, abs_of(s.rel, frame), 1) && !k2_line_at(lines, abs_of(rel, frame), 1)
+                    })
+                    && self.grab_part(s.rel).is_some_and(|(px, part)| {
+                        edit::anchored(s, &px, part, relative(area_of(s, frame), frame))
+                    })
+                {
+                    trace::record(&self.app, fno, Stage::Fuse, "read_kept", s.id, &s.text, Some(s.rel), "stationary".into());
+                    let s = &mut self.map.placements[i];
+                    s.misses = 0;
+                    s.unread = 0;
+                    s.piece = *key;
+                    continue;
+                }
                 let s = &mut self.map.placements[i];
                 let (dx, dy) = (rel.x - s.rel.x, rel.y - s.rel.y);
                 trace::record(
@@ -3297,6 +3815,15 @@ impl Reader {
                 kept.push(s);
                 continue;
             }
+            // 見えている範囲の端の外にかかった訳（pipeline/edge.rs）: 全部か一部が外にあって読めない。入れ物のずれで運んで
+            // いる間は消さない（`EDGE_KEEP` まで。運べなくなったら、見張りが `edge` をやめる）
+            if !matched[i] && s.edge.is_some_and(|t| t.elapsed() < edge::EDGE_KEEP) {
+                if self.misreads.insert(s.id.rotate_left(17) ^ 0xed6e_0de0) {
+                    self.record(Stage::Fuse, "edge_kept", s.id, &s.text, Some(s.rel), String::new());
+                }
+                kept.push(s);
+                continue;
+            }
             // 手前の物に隠れている訳（pipeline/occlusion.rs）: 隠れている間は、読めなくても消さない（`COVER_KEEP` まで）
             if !matched[i] && s.occluded_at.is_some_and(|t| t.elapsed() < COVER_KEEP) {
                 if self.misreads.insert(s.id.rotate_left(11) ^ 0x0cc1_0de0) {
@@ -3313,12 +3840,7 @@ impl Reader {
             // 見張りが字が変わって見えたので待っている訳（`held_at`）は、読めなければ字が無い（画素と OCR の両方がそう言う）
             if !matched[i] && stake_keep && s.block.ocr && s.unread < UNREAD_KEEP && s.held_at.is_none() {
                 let core = abs_of(s.rel, frame);
-                let k2_line = self.k2_text.as_deref().is_some_and(|t| {
-                    t.iter().any(|k| {
-                        let c = clip(*k, core);
-                        c.w * 2 >= core.w.min(k.w) && c.h * 2 >= (core.h / s.block.lines.len().max(1) as i32).min(k.h)
-                    })
-                });
+                let k2_line = self.k2_text.as_deref().is_some_and(|t| k2_line_at(t, core, s.block.lines.len()));
                 let other_here = fresh.iter().any(|(_, b)| {
                     let c = clip(relative(b.bounds(), frame), s.rel);
                     c.w > 0 && c.h > 0 && c.w * c.h * 4 >= s.rel.w * s.rel.h
@@ -3384,6 +3906,7 @@ impl Reader {
             self.misreads.clear();
         }
 
+        self.refresh_glossary();
         let mut misses: Vec<UiaBlock> = Vec::new();
         let todo: Vec<(PieceId, UiaBlock)> =
             self.map.fresh.iter().filter(|(k, _)| !self.map.gave_up(*k)).cloned().collect();
@@ -3562,6 +4085,17 @@ impl Reader {
                 }
             }
         }
+        // 訳す文の中の、用語帳にある名前（軽いエンジンの訳をそろえる。tl::terms）。いまの世代の用語帳だけ
+        let generation = self.tm_generation.load(std::sync::atomic::Ordering::Acquire);
+        let mut names: Vec<terms::Term> = Vec::new();
+        if let Some(glossary) = self.glossary.get(generation).filter(|_| needs_glossary(self.translator.engine())) {
+            for t in misses.iter().flat_map(|b| terms::terms_in(&b.text, glossary)) {
+                if !names.iter().any(|n| n.en == t.en) {
+                    names.push(t);
+                }
+            }
+        }
+        let n_names = names.len();
         let req = Request {
             process: self.process.clone(),
             title: picker::title(self.t),
@@ -3569,12 +4103,13 @@ impl Reader {
             blocks,
             context,
             source: self.source,
+            terms: names,
         };
         let ahead = ids.len() - visible;
         let note = if ahead > 0 { format!("（先に訳す {ahead} 件）") } else { String::new() };
         println!("[{}] 新しく {visible} 件を {} で訳します{note}", self.process, self.translator.engine());
         let detail = format!(
-            "gen={} n={visible} prefetch={ahead} ctx={} engine={}",
+            "gen={} n={visible} prefetch={ahead} ctx={} engine={} names={n_names}",
             self.gen,
             req.blocks.len() - ids.len(),
             self.translator.engine()
@@ -3614,6 +4149,21 @@ impl Reader {
             }
             return;
         }
+        let opts = crate::panel::options();
+        // 札（slip）は矩形と同じ出し方で、角を立てて縁を付けないだけ
+        let sharp = opts.pending_style == crate::panel::PendingStyle::Slip;
+        let veil = sharp || opts.pending_style == crate::panel::PendingStyle::Veil;
+        let setting = opts.pending_tone;
+        // 地になじむは矩形ごとに地を測るので、目立つ色を選ぶ自動は重ねない
+        let blend = setting == crate::look::veil::ToneSetting::Blend;
+        let auto = opts.pending_tone_auto && !blend;
+        // Windows のモードは、従う・逆を選んでいるときだけ見る（数秒ごとに読み直すので、切り替えると次の矩形から変わる）
+        let dark_mode = veil && setting.follows_system() && crate::theme::apps_dark_mode();
+        let base = setting.base(dark_mode);
+        if veil && auto {
+            self.observe_veil_ground(base);
+        }
+        let tone = if auto { self.veil_tone.tone(base) } else { base };
         let scale = self.scale;
         let tickets = &self.tickets;
         let due: Vec<(PieceId, UiaBlock)> = self
@@ -3627,13 +4177,55 @@ impl Reader {
             })
             .cloned()
             .collect();
-        // 線の絵は描き手に頼む（描けたら `bar_painted` で出す）
-        for (key, b) in due {
-            let w = b.bounds().w.max(1) as u32;
-            if let Some(seq) = self.painter.submit(painter::Work::Bar { w, scale }) {
+        // 地になじむ: 矩形ごとに、出すこの時に 1 回だけ、その下の地の明るさを測る（最後に取り込んだ窓の絵から。取り込み直さない）
+        let tones: Vec<crate::look::veil::Tone> = if veil && blend {
+            let img = self.wgc.as_ref().and_then(|c| c.last());
+            due.iter()
+                .map(|(_, b)| {
+                    let luma = img.and_then(|img| {
+                        let r = b.bounds();
+                        let (x, y) = (r.x - img.origin.0, r.y - img.origin.1);
+                        crate::look::veil::mean_luma(&img.bgra, img.w as usize, img.h as usize, x, y, r.w, r.h)
+                    });
+                    crate::look::veil::blended(luma, base)
+                })
+                .collect()
+        } else {
+            vec![tone; due.len()]
+        };
+        // 印の絵は描き手に頼む（描けたら `bar_painted` / `veil_painted` で出す）。矩形の色は出す時に決め、出ている間は変えない
+        for ((key, b), tone) in due.into_iter().zip(tones) {
+            let r = b.bounds();
+            let w = r.w.max(1) as u32;
+            let work = if veil {
+                painter::Work::Veil { w, h: r.h.max(1) as u32, scale, tone, sharp }
+            } else {
+                painter::Work::Bar { w, scale }
+            };
+            if let Some(seq) = self.painter.submit(work) {
                 let t = self.ticket(seq, Want::Bar, key, &b, "", None);
                 self.tickets.push(t);
             }
+        }
+    }
+
+    /// 自動の色: 待っている文の下の地の明るさを見る（最後に取り込んだ窓の絵から。逆の明るさが続いたら次の矩形から変える）。
+    fn observe_veil_ground(&mut self, base: crate::look::veil::Tone) {
+        let Some(img) = self.wgc.as_ref().and_then(|c| c.last()) else { return };
+        let (mut sum, mut n) = (0f32, 0f32);
+        for (k, b) in &self.map.fresh {
+            if self.map.units.get(k).and_then(|u| u.waiting.as_ref()).is_none() {
+                continue;
+            }
+            let r = b.bounds();
+            let (x, y) = (r.x - img.origin.0, r.y - img.origin.1);
+            if let Some(l) = crate::look::veil::mean_luma(&img.bgra, img.w as usize, img.h as usize, x, y, r.w, r.h) {
+                sum += l;
+                n += 1.0;
+            }
+        }
+        if n > 0.0 {
+            self.veil_tone.observe(crate::look::veil::wanted(Some(sum / n), base), Instant::now());
         }
     }
 
@@ -3786,6 +4378,19 @@ impl Reader {
             MAX_INFLIGHT
         } else {
             1
+        }
+    }
+
+    /// アプリの用語帳を、翻訳メモリの強いエンジンの訳から掘る（`GLOSSARY_EVERY` ごとに掘り直す。別のスレッドで: 見張りを
+    /// 止めない。tl::terms）。掘り終わるまでは前の用語帳のまま（初めは用語帳なし: 名前をそろえない）。翻訳メモリを消したら、
+    /// 前の用語帳を捨てて掘り直す（`GlossaryCache`）。用語帳を使わないエンジンのときは掘らない（`needs_glossary`）。
+    fn refresh_glossary(&mut self) {
+        let generation = self.tm_generation.load(std::sync::atomic::Ordering::Acquire);
+        if let Some((rows, names, ms)) = self.glossary.collect(generation) {
+            self.record(Stage::Translate, "glossary", 0, "", None, format!("rows={rows} names={names} ms={ms:.1}"));
+        }
+        if self.glossary.due(generation) && needs_glossary(self.translator.engine()) {
+            self.glossary.start(self.tm.clone(), self.app.clone());
         }
     }
 
@@ -4235,6 +4840,7 @@ impl Reader {
             painter::Out::Block { block, ja, result: Err(m), .. } => self.paint_missed(t, block, ja, m),
             painter::Out::Note { block, ja, plan } => self.note_painted(t, block, ja, plan),
             painter::Out::Bar(Some(p)) => self.bar_painted(t, p),
+            painter::Out::Veil(art) => self.veil_painted(t, art),
             painter::Out::Bar(None) | painter::Out::Skipped => {}
         }
         if self.harmonize_due && !self.tickets.iter().any(Ticket::is_block) {
@@ -4311,6 +4917,16 @@ impl Reader {
                 };
                 let s = &self.map.placements[i];
                 // 描いている間に隠した（字が変わって、動いた先も見つからなかった）: 描けた絵は古い
+                if s.edit.is_some() {
+                    return self.dropped(&t, "local_edit");
+                }
+                // A same-text retype may have been requested using a read
+                // taken before this hold. Don't plant it on the changed line.
+                if matches!(t.want, Want::Retype { .. }) && s.block.ocr
+                    && s.held_at.is_some_and(|h| self.ocr_at.is_none_or(|read| read <= h))
+                {
+                    return self.dropped(&t, "changed_since_read");
+                }
                 if s.paused && s.paused_at != paused_at {
                     self.dropped(&t, "hidden");
                     return self.paint_again(t);
@@ -4422,12 +5038,14 @@ impl Reader {
                 paused_at: None,
                 moved_at: shifted.then_some(now),
                 last_step: (0, 0),
+                edit: None,
                 zero_digit_frame: None,
                 held_at: None,
                 cut: None,
                 cut_seen: None,
                 occluded_at: None,
                 covered: false,
+                edge: None,
                 resize_seen: None,
                 ground: ground_px,
                 seen: true,
@@ -4450,6 +5068,12 @@ impl Reader {
             if let Some(newer) = t.newer.filter(|n| *n != ja) {
                 let i = self.map.placements.len() - 1;
                 self.paint_block(Want::Replace, key, &block, &newer, Some(i));
+            }
+            // 組み直し（前の訳があった）は新しいせりふではないので、読み上げソフトには知らせない（木は合わせる）
+            if matches!(t.want, Want::Retype { .. }) {
+                self.sync_screen_reader();
+            } else {
+                self.announce(id);
             }
             return;
         };
@@ -4629,12 +5253,14 @@ impl Reader {
                 paused_at: None,
                 moved_at: None,
                 last_step: (0, 0),
+                edit: None,
                 zero_digit_frame: None,
                 held_at: None,
                 cut: None,
                 cut_seen: None,
                 occluded_at: None,
                 covered: false,
+                edge: None,
                 resize_seen: None,
                 ground: Vec::new(),
                 seen: true,
@@ -4643,6 +5269,7 @@ impl Reader {
             });
             self.map.fresh.retain(|(k, _)| *k != key);
             self.map.unit(key).retries = 0;
+            self.announce(id);
         }
     }
 
@@ -4658,6 +5285,25 @@ impl Reader {
         let rel = relative(t.bounds, t.frame);
         let bar = PENDING_BIT | (key & !PENDING_BIT);
         if self.feeder.send(Cmd::Pending { key: bar, x: rel.x, y: rel.y + rel.h + 1, painted }) {
+            if let Some(w) = self.map.units.get_mut(&key).and_then(|u| u.waiting.as_mut()) {
+                w.bar = Some(bar);
+            }
+        }
+    }
+
+    /// 待ちの薄い矩形が描けた: まだ待っていれば、文に重ねて出す。
+    fn veil_painted(&mut self, t: Ticket, art: crate::look::veil::VeilArt) {
+        if !crate::panel::options().pending || crate::panel::mode() == crate::panel::Mode::Off {
+            return;
+        }
+        let key = t.key;
+        if !self.map.units.get(&key).and_then(|u| u.waiting.as_ref()).is_some_and(|w| w.bar.is_none()) {
+            return;
+        }
+        let rel = relative(t.bounds, t.frame);
+        let bar = PENDING_BIT | (key & !PENDING_BIT);
+        let (x, y) = (rel.x - art.pad, rel.y - art.pad);
+        if self.feeder.send(Cmd::Veil { key: bar, x, y, art: Box::new(art) }) {
             if let Some(w) = self.map.units.get_mut(&key).and_then(|u| u.waiting.as_mut()) {
                 w.bar = Some(bar);
             }
@@ -4801,7 +5447,11 @@ impl Reader {
             return;
         }
         mask_ocr_pixels(&mut px, area, inputs);
-        let job = OcrJob { px, area, k2: options.k2, source: options.source_lang };
+        let rechecks = self.map.placements.iter().filter_map(|s| {
+            let e = s.edit.as_ref()?;
+            Some((relative(abs_of(e.area, self.frame), area), e.chroma))
+        }).collect();
+        let job = OcrJob { px, area, k2: options.k2, source: options.source_lang, rechecks };
         let (frame, epoch) = (self.frame, self.motion_epoch);
         if self.ocr.as_mut().is_some_and(|w| w.request(job)) {
             let stopped = std::mem::take(&mut self.stop_read);
@@ -4829,8 +5479,9 @@ impl Reader {
         covered: &[Rect],
         inputs: &[Rect],
     ) -> bool {
-        let OcrDone { lines, words, k2, k2_loading, source, ocr_ms, total_ms, .. } = done;
+        let OcrDone { lines, words, k2, k2_loading, source, ocr_ms, total_ms, lifted, .. } = done;
         if source != self.source {
+            self.chroma_reads.clear();
             println!("[{}] 読む言語: {}", self.process, source.label());
             self.source = source;
         }
@@ -4880,6 +5531,17 @@ impl Reader {
         if let Some(detail) = k2_detail {
             self.record(Stage::Read, "k2", 0, "", Some(relative(area, self.frame)), detail);
         }
+        // Don't let a duplicate reported on a featureless patch become
+        // a motion reference. Require both an absent K2 line and flat pixels.
+        if crate::panel::stake_keep() {
+            if let Some(lines) = &k2_text {
+                blocks.retain(|b| {
+                    let r = abs_of(b.bounds(), frame);
+                    b.lines.len() != 1 || b.text.chars().filter(|c| c.is_alphanumeric()).take(4).count() < 4
+                        || k2_line_at(lines, r, 1) || !edit::blank_line(px, area, r)
+                });
+            }
+        }
         self.k2_text = k2_text;
         // 重なった層の字・二重の読みを捨てる決まり（`drop_hidden_layers`）は、設計を見てもらってから入れる（2026-11-15:
         // 傾いた行の箱が縦に膨らみ、隣の行を下の層と見て捨てる誤りがあった）。いまは `kasane k2` で数を見るだけ
@@ -4907,6 +5569,29 @@ impl Reader {
         );
         self.record(Stage::Read, "ocr", 0, "", Some(relative(area, self.frame)), detail);
         let client = relative(area, frame);
+        let latest = self.wgc.as_ref().and_then(|cap| cap.last());
+        // Restore the full block before number checks or replacement can
+        // retire it. A changed raster (including a real deletion) expires it.
+        self.chroma_reads.retain(|read| {
+            drift == (0, 0) && !lifted.iter().any(|&r| overlaps(r, relative(read.area, client)))
+                && read.keep(&mut blocks, px, client)
+        });
+        for e in self.map.placements.iter_mut().filter_map(|s| s.edit.as_mut()) {
+            e.verified = drift == (0, 0) && latest.is_some_and(|now| edit::current(e, job.frame_id, px, area, frame, now));
+            if e.verified && e.chroma && lifted.contains(&relative(e.area, client)) {
+                if let Some(read) = edit::ChromaRead::new(&blocks, e.area, px, client) {
+                    self.chroma_reads.push(read);
+                }
+            }
+            // Coalesce a second edit during an in-flight read. Continuous
+            // animation must not request another full read on every result.
+            if e.verified { e.retried = false; }
+            if job.frame_id < e.frame && !e.retried {
+                e.retried = true;
+                self.early = true;
+                self.confirm_at = Some(Instant::now());
+            }
+        }
         let before: HashSet<&str> = self.map.ocr.iter().map(|b| b.text.as_str()).collect();
         let before: HashSet<String> = before.into_iter().map(str::to_string).collect();
         if drift == (0, 0) && checks.iter().any(|check| check.verdict == NumberVerdict::Sure) {
@@ -5065,6 +5750,10 @@ impl Reader {
             })
             .collect();
         for i in due {
+            let s = &self.map.placements[i];
+            if s.block.ocr && self.grab_part(s.rel).is_some_and(|(px, part)| edit::lost_strokes(s, &px, part)) {
+                continue;
+            }
             self.map.placements[i].held_at = None;
             let id = self.map.placements[i].id;
             let (text, at) = (self.map.placements[i].text.clone(), self.map.placements[i].rel);
@@ -5090,7 +5779,7 @@ impl Reader {
         for i in 0..self.map.placements.len() {
             let s = &self.map.placements[i];
             // 組み直す訳・描き手が描き直している訳は、描けてから確かめる
-            if self.retyping.contains(&s.id) || self.tickets.iter().any(|t| t.redraws(s.id)) {
+            if s.edit.is_some() || self.retyping.contains(&s.id) || self.tickets.iter().any(|t| t.redraws(s.id)) {
                 continue;
             }
             let paused = s.paused;
@@ -5137,7 +5826,7 @@ impl Reader {
             // 古い訳を新しい文字の上に描き直すと、新しい訳と重なって残る。OCR の文は、読んでから絵が変わって
             // いれば、読めたことにしない（前の OCR の結果と突き合わせただけ）
             let seen = s.seen && !(s.block.ocr && self.ocr_changed);
-            if !same && !seen {
+            if !same && (!seen || edit::lost_strokes(s, &now_px, part)) {
                 continue;
             }
             // 隠してから読み直して、同じ文が読めた: 隠したのは誤り（新しい字が訳の下に読めたなら、誤りではない）
@@ -6052,6 +6741,10 @@ fn same_line_by_pixels(px: &[u8], pw: usize, a: Rect, b: Rect) -> bool {
 /// 画面の座標の 2 つの切れ端（`a` が左、`b` が右）の間に、面の境目があるか（`ocr::face_boundary`。設計 wave3 §1.1）。
 /// `px` は `area` の絵。
 pub fn faces_apart(px: &[u8], area: Rect, a: &ocr::Line, b: &ocr::Line) -> bool {
+    // 列や札の間の広い空白は、右の段がたまたま小文字で始まっても越えない。
+    if ocr::separate_runs(a, b) {
+        return true;
+    }
     // 右の切れ端が小文字の語で始まるなら、文の続き（札・タブの名前は大文字で始まる）。地が変わっても切らない
     // （flashback の台詞「… that / represents the city the most.」）
     if b.text.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(|c: char| c.is_ascii_lowercase()) {
@@ -6214,6 +6907,15 @@ pub fn without_text(support: &[K2Seen], l: &ocr::Line) -> bool {
     !other || letters * 2 < shown.len()
 }
 
+// A shifted OCR box may still touch a few pixels of the original line.
+// Use the same minimum overlap for a move as for a missing OCR result.
+fn k2_line_at(lines: &[Rect], core: Rect, n: usize) -> bool {
+    lines.iter().any(|k| {
+        let c = clip(*k, core);
+        c.w * 2 >= core.w.min(k.w) && c.h * 2 >= (core.h / n.max(1) as i32).min(k.h)
+    })
+}
+
 /// 元の文字の箱 `src`（画面の座標、`lines` 行）に、最後に読んだ回の K2 が字を見たか（`k2_text`）。K2 を使えなかった回
 /// （None）と、K2 が見られない大きさの字（1 行の高さが `K2_RESCUE_LINE_H` の外。大きな見出しは K2 が見落とす）は true。
 fn k2_may_see(k2_text: Option<&[Rect]>, src: Rect, lines: usize) -> bool {
@@ -6233,6 +6935,10 @@ pub(crate) fn quad_bounds(q: &[[f32; 2]; 4]) -> Rect {
 /// 読む係（窓ごとの OCR のスレッド）が回をまたいで覚えておく物（設計 wave3 §1）。
 #[derive(Default)]
 pub struct ReadMemo {
+    // Regions of this OCR input whose old reading may be stale.
+    rechecks: Vec<Rect>,
+    // Only digits seen on the just-edited line. Never a Sure verdict.
+    edited_digits: Vec<edit::DigitRead>,
     /// この窓で、2 人の読みが合った語（小文字・英数字だけ）。食い違ったときの辞書（UI の語の表はまだ無い）
     pub agreed: HashSet<String>,
     /// 前の回に R1 で読んだ行の読み（行の位置と画素の指紋 → 読み）。画素の変わっていない行は読み直さない
@@ -6898,6 +7604,7 @@ pub fn k2_reread_with(
         let soft = soft_key(&rl, &on.iter().map(|(_, _, w)| *w).collect::<Vec<_>>());
         // 画素が同じ行は前の読み。画素は違っても、前に全部合った行で OCR が同じ語を読んだら、前の読みをずらして使う
         let reading = memo.cache.get(&key).cloned().or_else(|| {
+            if memo.rechecks.iter().any(|r| overlaps(*r, core)) { return None; }
             let (r, x0) = memo.agreed_lines.get(&soft).filter(|_| !on.is_empty())?;
             let dx = rl.baseline[0][0] - x0;
             Some(crate::k2::Reading { xs: r.xs.iter().map(|x| x + dx).collect(), ..r.clone() })
@@ -7016,6 +7723,7 @@ pub fn k2_reread_with(
         .collect();
     let debug = std::env::var_os("KASANE_ALIGN_DEBUG").is_some();
     let mut agreed_lines = HashMap::new();
+    let previous_digits = std::mem::take(&mut memo.edited_digits);
     for (d, call) in todo.iter().zip(calls) {
         let Some((calls, holes)) = call else { continue };
         if !calls.is_empty() && holes.is_empty() && calls.iter().all(|c| *c == WordCall::Agreed) {
@@ -7081,9 +7789,14 @@ pub fn k2_reread_with(
                 }
                 WordCall::Differed { text, took_r1, by_dict, digits } => {
                     count_align.differed += 1;
-                    count_align.took_r1 += usize::from(*took_r1);
+                    let repeated = *digits && edit::steady_digit(
+                        &previous_digits, &mut memo.edited_digits, &memo.rechecks, w.rect, &w.text, &r.text,
+                    );
+                    // Windows read the same digits twice while R1 changed
+                    // its mind. Keep the raw OCR word, still marked Unsure.
+                    count_align.took_r1 += usize::from(*took_r1 && !repeated);
                     count_align.by_dict += usize::from(*by_dict);
-                    revised[i][j].text = text.clone();
+                    if !repeated { revised[i][j].text = text.clone(); }
                     revised[i][j].sure = false;
                     if *digits {
                         unsure_numbers.push(w.rect);
@@ -7725,7 +8438,14 @@ fn covers_new_text(s: &Placement, now: &[u8], part: Rect) -> bool {
     }
     let core = s.rel;
     let luma = |p: &[u8]| (p[0] as i32 * 29 + p[1] as i32 * 150 + p[2] as i32 * 77) >> 8;
-    let mut pairs: Vec<(i32, i32)> = Vec::new();
+    // On a stationary line even the added margin can be byte-identical.
+    // In that case the medians are equal and no background pixel can gain ink.
+    if let (Some(old), Some(new)) = (crate::stake_keep::bgra_rows(&s.sample, region, area),
+                                    crate::stake_keep::bgra_rows(now, part, area)) {
+        if old.zip(new).all(|(a, b)| a == b) { return false; }
+    }
+    let mut pairs = Vec::with_capacity((area.w * area.h) as usize);
+    let mut hist = [[0usize; 256]; 2];
     for y in area.y..area.y + area.h {
         for x in area.x..area.x + area.w {
             if x >= core.x && x < core.x + core.w && y >= core.y && y < core.y + core.h {
@@ -7733,20 +8453,30 @@ fn covers_new_text(s: &Placement, now: &[u8], part: Rect) -> bool {
             }
             let i = (((y - part.y) * part.w + (x - part.x)) * 4) as usize;
             let j = (((y - region.y) * region.w + (x - region.x)) * 4) as usize;
-            pairs.push((luma(&s.sample[j..j + 3]), luma(&now[i..i + 3])));
+            let (a, b) = (luma(&s.sample[j..j + 3]), luma(&now[i..i + 3]));
+            hist[0][a as usize] += 1;
+            hist[1][b as usize] += 1;
+            pairs.push((a, b));
         }
     }
     if pairs.len() < 50 {
         return false;
     }
-    let median = |mut v: Vec<i32>| {
-        v.sort_unstable();
-        v[v.len() / 2]
-    };
-    let bg_then = median(pairs.iter().map(|p| p.0).collect());
-    let bg_now = median(pairs.iter().map(|p| p.1).collect());
+    // Same upper median as sorting and taking pairs.len() / 2.
+    let [bg_then, bg_now] = hist.map(|bins| {
+        let mut n = 0;
+        bins.iter().position(|count| {
+            n += count;
+            n > pairs.len() / 2
+        }).unwrap_or(0) as i32
+    });
     let gained = pairs.iter().filter(|(t, n)| (t - bg_then).abs() < 16 && (n - bg_now).abs() >= INK_GAIN).count();
-    gained >= 24 && gained * 50 >= pairs.len()
+    if gained < 24 || gained * 50 < pairs.len() {
+        return false;
+    }
+    // Light sweeping across an empty part of the translation can also
+    // satisfy the area test. Look for new stroke edges before hiding.
+    edit::has_detail(s, now, part, area, bg_then, bg_now)
 }
 
 /// 訳の下の今の画素と、描いたときの画素の違い（architecture-next §17.1）。
@@ -7902,7 +8632,29 @@ fn occluded_after(
 }
 
 fn compare(s: &Placement, now: &[u8], part: Rect, view: Rect) -> Option<Change> {
-    compare_at(s.rel, s.region, &s.sample, &s.ink, now, part, view)
+    // 比べる所の画素が描いたときと 1 バイトも違わなければ、比べずに「変わっていない」（2026-12-11）。窓の全体を
+    // 描き直すアプリ（再生の試しの窓・画像の表示）では、止まっている間も毎フレーム全部の訳を比べていて、字の多い
+    // ページでは 1 フレーム 20 ms ほどかかっていた。そのまま 1 px 単位でスクロールした字を、ずらした先で確かめる
+    // （`same_after_shift`）のも同じ形になる。結果は `compare_at` と同じ（違いが 0 なら、どの割合も 0。`by_ink` だけは
+    // 字の画素を数えずに元の字の画素があるかで決める: ここを通る所では、判定の記録の欄にしか出ない）
+    let (core, region) = (s.rel, s.region);
+    let v = clip(clip(core, view), part);
+    if v.w <= 0 || v.h <= 0 || (v.w * v.h) * 4 < core.w * core.h {
+        return None;
+    }
+    let n = (region.w * region.h) as usize;
+    if s.sample.len() == n * 4 && now.len() == (part.w * part.h * 4) as usize {
+        let row = v.w as usize * 4;
+        let same = (v.y..v.y + v.h).all(|y| {
+            let i = (((y - part.y) * part.w + (v.x - part.x)) * 4) as usize;
+            let j = (((y - region.y) * region.w + (v.x - region.x)) * 4) as usize;
+            now[i..i + row] == s.sample[j..j + row]
+        });
+        if same {
+            return Some(Change { ink: 0.0, ground: 0.0, shift: 0.0, gained: 0.0, by_ink: s.ink.len() == n });
+        }
+    }
+    compare_at(core, region, &s.sample, &s.ink, now, part, view)
 }
 
 /// `compare` と同じ比べ方を、訳の元の文字の箱 `core`・取り込んだ範囲 `region`・描いたときの画素 `sample`・元の字の画素
@@ -7925,33 +8677,43 @@ fn compare_at(
         return Some(Change { ink: 1.0, ground: 1.0, shift: 0.0, gained: 0.0, by_ink: false });
     }
     let by_ink = mask.len() == n;
-    let at = |x: i32, y: i32| {
-        (((y - part.y) * part.w + (x - part.x)) as usize * 4, ((y - region.y) * region.w + (x - region.x)) as usize)
+    // 行ごとに切り出して比べる（2026-12-11。前は画素ごとに座標から位置を計算し、3 回なめていた: 字の多いページの
+    // 段落 1 つに数 ms。結果は前と同じ）
+    let (vw, vh) = (v.w as usize, v.h as usize);
+    let now_row = |y: i32| {
+        let o = (((y - part.y) * part.w + (v.x - part.x)) * 4) as usize;
+        &now[o..o + vw * 4]
     };
+    let then_at = |y: i32| ((y - region.y) * region.w + (v.x - region.x)) as usize;
     let luma = |p: &[u8]| (p[0] as i32 * 29 + p[1] as i32 * 150 + p[2] as i32 * 77) >> 8;
-    let pixels = || (v.y..v.y + v.h).flat_map(move |y| (v.x..v.x + v.w).map(move |x| (x, y)));
     let ratio = |bad: usize, n: usize| if n == 0 { 0.0 } else { bad as f32 / n as f32 };
     // 地の画素（描いたとき・今の明るさの度数）と、全部の画素の違い
     let mut hist = [[0u32; 256]; 2];
-    let (mut ground, mut moved, mut all, mut all_bad) = (0usize, 0usize, 0usize, 0usize);
+    let (mut ground, mut moved, mut all_bad) = (0usize, 0usize, 0usize);
     // 地の画素の色の和（今 − 描いたとき、色ごと）
     let mut drift = [0i64; 3];
-    for (x, y) in pixels() {
-        let (i, j) = at(x, y);
-        let (p, q) = (&now[i..i + 3], &sample[j * 4..j * 4 + 3]);
-        let d = (0..3).map(|k| (p[k] as i32 - q[k] as i32).abs()).max().unwrap_or(0);
-        all += 1;
-        all_bad += usize::from(d > 40);
-        if by_ink && mask[j] == 0 {
-            ground += 1;
-            moved += usize::from(d > 24);
-            for k in 0..3 {
-                drift[k] += p[k] as i64 - q[k] as i64;
+    for y in v.y..v.y + v.h {
+        let (p_row, j0) = (now_row(y), then_at(y));
+        let q_row = &sample[j0 * 4..(j0 + vw) * 4];
+        for x in 0..vw {
+            let (p, q) = (&p_row[x * 4..x * 4 + 3], &q_row[x * 4..x * 4 + 3]);
+            let d = (p[0] as i32 - q[0] as i32)
+                .abs()
+                .max((p[1] as i32 - q[1] as i32).abs())
+                .max((p[2] as i32 - q[2] as i32).abs());
+            all_bad += usize::from(d > 40);
+            if by_ink && mask[j0 + x] == 0 {
+                ground += 1;
+                moved += usize::from(d > 24);
+                for k in 0..3 {
+                    drift[k] += p[k] as i64 - q[k] as i64;
+                }
+                hist[0][luma(q) as usize] += 1;
+                hist[1][luma(p) as usize] += 1;
             }
-            hist[0][luma(q) as usize] += 1;
-            hist[1][luma(p) as usize] += 1;
         }
     }
+    let all = vw * vh;
     let whole = Change { ink: ratio(all_bad, all), ground: 0.0, shift: 0.0, gained: 0.0, by_ink: false };
     if !by_ink || ground == 0 {
         return Some(whole);
@@ -7964,29 +8726,39 @@ fn compare_at(
         })
     };
     let (Some(bg_then), Some(bg_now)) = (median(&hist[0]), median(&hist[1])) else { return Some(whole) };
-    // 字の向き（地より明るい字か暗い字か）
-    let polarity: i64 = pixels()
-        .map(|(x, y)| at(x, y).1)
-        .filter(|&j| mask[j] != 0)
-        .map(|j| (luma(&sample[j * 4..j * 4 + 3]) - bg_then as i32) as i64)
-        .sum::<i64>()
-        .signum();
-    let (mut ink, mut lost, mut gained) = (0usize, 0usize, 0usize);
-    for (x, y) in pixels() {
-        let (i, j) = at(x, y);
-        let then = luma(&sample[j * 4..j * 4 + 3]) - bg_then as i32;
-        let now_d = luma(&now[i..i + 3]) - bg_now as i32;
-        if mask[j] == 0 {
-            gained += usize::from(then.abs() < 16 && now_d * polarity as i32 >= INK_GAIN);
-            continue;
+    let (bg_then, bg_now) = (bg_then as i32, bg_now as i32);
+    // 字の向き（地より明るい字か暗い字か）と、字の画素・失った字の画素・地だった所に出た字の画素（向きごと）を 1 回で
+    // 数える（向きは全部を見るまで決まらないので、地だった所の数は両方の向きで数えておく）
+    let (mut polarity, mut ink, mut lost) = (0i64, 0usize, 0usize);
+    let (mut gained_dark, mut gained_light, mut gained_flat) = (0usize, 0usize, 0usize);
+    for y in v.y..v.y + v.h {
+        let (p_row, j0) = (now_row(y), then_at(y));
+        let q_row = &sample[j0 * 4..(j0 + vw) * 4];
+        for x in 0..vw {
+            let then = luma(&q_row[x * 4..x * 4 + 3]) - bg_then;
+            let now_d = luma(&p_row[x * 4..x * 4 + 3]) - bg_now;
+            if mask[j0 + x] == 0 {
+                if then.abs() < 16 {
+                    gained_light += usize::from(now_d >= INK_GAIN);
+                    gained_dark += usize::from(-now_d >= INK_GAIN);
+                    gained_flat += usize::from(0 >= INK_GAIN);
+                }
+                continue;
+            }
+            polarity += then as i64;
+            // 地と明るさがほとんど同じ字の画素（色だけが違う）は数えない
+            if then.abs() < 16 {
+                continue;
+            }
+            ink += 1;
+            lost += usize::from(now_d * then.signum() * 2 < then.abs());
         }
-        // 地と明るさがほとんど同じ字の画素（色だけが違う）は数えない
-        if then.abs() < 16 {
-            continue;
-        }
-        ink += 1;
-        lost += usize::from(now_d * then.signum() * 2 < then.abs());
     }
+    let gained = match polarity.signum() {
+        1 => gained_light,
+        -1 => gained_dark,
+        _ => gained_flat,
+    };
     if ink < MIN_INK_PX {
         return Some(whole);
     }
@@ -8054,9 +8826,22 @@ fn same_after_shift(
     view: Rect,
     d: (i32, i32),
 ) -> bool {
-    let moved = Rect { x: part.x + d.0, y: part.y + d.1, ..part };
-    let Some(px) = img.crop(abs_of(moved, frame)) else { return false };
+    // ずらした所のうち窓の絵の中にある所だけで比べる（今の所で比べるときと同じ。前は少しでも絵の外へ出ると比べられず、
+    // 窓の端へ動いていく段落を毎フレーム「同じでない」として探し直し・手前の物の判定をして、隠していた）
+    let moved = clip(abs_of(Rect { x: part.x + d.0, y: part.y + d.1, ..part }, frame), img.bounds());
+    if moved.w <= 0 || moved.h <= 0 {
+        return false;
+    }
+    let Some(px) = img.crop(moved) else { return false };
+    let part = Rect { x: moved.x - frame.x - d.0, y: moved.y - frame.y - d.1, ..moved };
     let view = Rect { x: view.x - d.0, y: view.y - d.1, ..view };
+    // After a fade, smooth scenery can agree at every displacement.
+    // Do not let it carry an OCR label. Edge clipping keeps its own rules.
+    if s.block.ocr && s.block.lines.len() == 1 && s.edge.is_none() && clip(s.rel, view) == s.rel
+        && edit::blank_line(&px, part, s.rel)
+    {
+        return false;
+    }
     compare(s, &px, part, view).is_some_and(|c| !c.text_changed())
 }
 
@@ -8113,6 +8898,13 @@ const OCCLUSION_GRACE: Duration = Duration::from_millis(250);
 /// 1 回の見張りで、入れ物ごとに、ずれを全部の範囲で探して見つからなくてよい訳の数（これを超えたら、その入れ物の
 /// 残りはヒントだけ試す）
 const FULL_SEARCHES: usize = 3;
+/// 見張り 1 回で、見つからない訳を探し直すのに使ってよい時間（ふつう・全力。見つからなかった探索の時間を足す）。
+/// 使い切ったら、残りの訳はほかの訳で見つけたずれだけ試す（見つからなければ隠して、読み直しで置き直す）。字の多いページでは、見つからない段落 1 つの探索が
+/// 0.4〜2 秒かかり、その間すべての訳が止まっていた（docs/follow-cost-2026-12-11.md）
+const SEARCH_BUDGET: Duration = Duration::from_millis(12);
+const SEARCH_BUDGET_FAST: Duration = Duration::from_millis(15);
+/// 速い道で、目印の点で当たりを付ける（`probe::probe_shift`）訳の数の上限（見張り 1 回）。外れたときも 1 つ数 ms
+const PROBES: usize = 4;
 /// 文字の画素（いちばん多い色から離れた画素）の割合がこれより少ない絵は、ずれを決められない（地だけ）
 const MIN_INK: f32 = 0.02;
 
@@ -8387,11 +9179,20 @@ fn since_read(px: &[u8], area: Rect, cur: &crate::wgc::Frame, r: Rect, drift: (i
         bad as f32 / n.max(1) as f32
     };
     let stay = miss((0, 0));
-    let moved = [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)]
-        .into_iter()
-        .map(|(ex, ey)| miss((drift.0 + ex, drift.1 + ey)))
-        .fold(1.0, f32::min);
-    if stay <= 0.03 && stay <= moved {
+    let still = stay <= 0.03;
+    if still && stay == 0.0 {
+        return Since::Stayed;
+    }
+    // 答えが決まったら残りの位置は比べない（答えは全部比べたときと同じ。行が 100 本あると、
+    // 動いた後の読み直しで 1 回 30 ms ほどかかっていた）
+    let mut moved = 1.0f32;
+    for (ex, ey) in [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)] {
+        moved = moved.min(miss((drift.0 + ex, drift.1 + ey)));
+        if if still { moved < stay } else { moved <= 0.06 } {
+            break;
+        }
+    }
+    if still && stay <= moved {
         Since::Stayed
     } else if moved <= 0.06 {
         Since::Moved
@@ -8462,6 +9263,23 @@ fn find_shift_in(
     full: bool,
     far: bool,
 ) -> Option<(i32, i32)> {
+    find_shift_until(img, at, sample, area, hint, full, far, None)
+}
+
+/// `find_shift_in` に、探すのをやめる時刻 `deadline` を付けた形（過ぎたら、見つかっていなければ None）。見つからない
+/// 訳の探索は、候補を全部比べ終えるまで決まらず、字の多いページの段落 1 つで 0.4〜2 秒かかり、その間すべての訳が
+/// 止まっていた（2026-12-11 の測り: docs/follow-cost-2026-12-11.md）。
+#[allow(clippy::too_many_arguments)]
+fn find_shift_until(
+    img: &crate::wgc::Frame,
+    at: Rect,
+    sample: &[u8],
+    area: Rect,
+    hint: Option<(i32, i32)>,
+    full: bool,
+    far: bool,
+    deadline: Option<Instant>,
+) -> Option<(i32, i32)> {
     let (w, h) = (at.w as usize, at.h as usize);
     if w < 8 || h < 4 || sample.len() < w * h * 4 {
         return None;
@@ -8469,60 +9287,28 @@ fn find_shift_in(
     if ink_ratio(&sample[..w * h * 4]) < MIN_INK {
         return None;
     }
-    let (iw, ih) = (img.w as usize, img.h as usize);
     // 1 px 単位で比べて合わなかったずれのうち、違う画素が許す数を超えるまでに、いちばん多くの画素を比べられたもの
     let best: std::cell::Cell<Option<((i32, i32), usize)>> = std::cell::Cell::new(None);
-    // `(dx, dy)` だけずらした所が、描いたときの画素と同じか。`(fx, fy)` が (0, 1) なら縦の隣、(1, 0) なら横の隣との間の
-    // 濃さも同じとみなす（端数の位置）。Some(Ok) = 同じ、Some(Err(n)) = n 点比べたところで違う画素が許す数を超えた、
-    // None = 比べなかった（見えている所が足りない）・1 点も比べなかった
-    let try_fit = |(dx, dy): (i32, i32), (fx, fy): (i32, i32)| -> Option<Result<(), usize>> {
-        if (dx, dy) == (0, 0) {
+    // 時刻を過ぎた（候補を比べずに諦める。64 候補ごとに時計を見る）
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let over = || {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(t) = deadline else { return false };
+        if expired.load(Relaxed) {
+            return true;
+        }
+        if tries.fetch_add(1, Relaxed) % 64 == 0 && Instant::now() >= t {
+            expired.store(true, Relaxed);
+            return true;
+        }
+        false
+    };
+    let try_fit = |d: (i32, i32), frac: (i32, i32)| -> Option<Result<(), usize>> {
+        if over() {
             return None;
         }
-        // 見えている所（入れ物の見えている範囲と絵の中）だけで比べる。半分以上見えていなければ決めない
-        // （入れ物の端で切れていく文も追えるように。見えない所はオーバーレイが入れ物の外枠で切る）
-        let moved = Rect { x: at.x + dx, y: at.y + dy, ..at };
-        let v = clip(clip(moved, area), img.bounds());
-        if v.w < 8 || v.h < 4 || (v.w * v.h) * 2 < at.w * at.h {
-            return None;
-        }
-        let (bx0, by0) = ((v.x - moved.x) as usize, (v.y - moved.y) as usize);
-        let (bx1, by1) = (bx0 + v.w as usize, by0 + v.h as usize);
-        let (ox, oy) = ((moved.x - img.origin.0) as i64, (moved.y - img.origin.1) as i64);
-        let px = |x: usize, y: usize, k: usize| img.bgra[(y * iw + x) * 4 + k] as i32;
-        // 間引いて比べ、違う画素が 2% を超えたらすぐやめる
-        let (mut n, mut bad) = (0usize, 0usize);
-        let limit = ((bx1 - bx0) / 3 + 1) * ((by1 - by0) / 2 + 1) / 50 + 1;
-        for y in (by0..by1).step_by(2) {
-            for x in (bx0..bx1).step_by(3) {
-                let s = (y * w + x) * 4;
-                let (gx, gy) = ((ox + x as i64) as usize, (oy + y as i64) as usize);
-                n += 1;
-                let old = |k: usize| sample[s + k] as i32;
-                let mut differs = (0..3).any(|k| (old(k) - px(gx, gy, k)).abs() > 40);
-                if differs && (fx, fy) != (0, 0) {
-                    // 隣（前後どちらか）との間の濃さなら、端数だけずれた縁
-                    let next = [(-fx, -fy), (fx, fy)].into_iter().filter_map(|(ex, ey)| {
-                        let (nx, ny) = (gx as i64 + ex as i64, gy as i64 + ey as i64);
-                        (nx >= 0 && ny >= 0 && (nx as usize) < iw && (ny as usize) < ih)
-                            .then_some((nx as usize, ny as usize))
-                    });
-                    differs = !next.into_iter().any(|(nx, ny)| {
-                        (0..3).all(|k| {
-                            let (a, b) = (px(gx, gy, k), px(nx, ny, k));
-                            (a.min(b) - 20..=a.max(b) + 20).contains(&old(k))
-                        })
-                    });
-                }
-                if differs {
-                    bad += 1;
-                    if bad > limit {
-                        return Some(Err(n));
-                    }
-                }
-            }
-        }
-        (n > 0).then_some(Ok(()))
+        fit_at(img, at, sample, area, d, frac)
     };
     let fits = |d: (i32, i32), frac: (i32, i32)| match try_fit(d, frac) {
         Some(Ok(())) => true,
@@ -8561,15 +9347,20 @@ fn find_shift_in(
         if let Some(d) = find(ring_offsets()) {
             return Some(d);
         }
-        if far {
+        if far && !expired.load(std::sync::atomic::Ordering::Relaxed) {
             let vertical: Vec<(i32, i32)> = (SHIFT_XY + 1..area.h.max(1)).flat_map(|d| [(0, d), (0, -d)]).collect();
             if let Some(d) = find(&vertical) {
                 return Some(d);
             }
-            if let Some(d) = wide_shift(img, at, sample, area, whole) {
-                return Some(d);
+            if !expired.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(d) = wide_shift(img, at, sample, area, whole) {
+                    return Some(d);
+                }
             }
         }
+    }
+    if expired.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
     }
     // ヒント（ほかの訳で見つけたずれ）か、いちばん惜しかったずれと、その上下左右 1 px で、縦の端数・横の端数を許す
     let around = |d: (i32, i32)| {
@@ -8578,6 +9369,106 @@ fn find_shift_in(
             .find(|&c| fits(c, (0, 1)) || fits(c, (1, 0)))
     };
     hint.and_then(around).or_else(|| best.get().filter(|_| full).and_then(|(d, _)| around(d)))
+}
+
+/// `find_shift_in` の 1 つの候補の比べ方: 描いたときの文字の箱の画素 `sample`（画面の `at` の所）を `(dx, dy)` だけ
+/// ずらした所が、今の絵 `img` と同じか。`(fx, fy)` が (0, 1) なら縦の隣、(1, 0) なら横の隣との間の濃さも同じとみなす
+/// （端数の位置）。Some(Ok) = 同じ、Some(Err(n)) = n 点比べたところで違う画素が許す数を超えた、None = 比べなかった
+/// （見えている所が足りない）・1 点も比べなかった。
+fn fit_at(
+    img: &crate::wgc::Frame,
+    at: Rect,
+    sample: &[u8],
+    area: Rect,
+    d: (i32, i32),
+    frac: (i32, i32),
+) -> Option<Result<(), usize>> {
+    fit_at_share(img, at, sample, area, d, frac, 2)
+}
+
+/// `fit_at` の、見えている所が文字の箱の 1/`share` 以上あれば比べる形（`fit_at` は 1/2。端にかかった訳を、運んできた
+/// 所の近くだけで確かめるときは 1/4: pipeline/edge.rs の `fit_near`）。
+fn fit_at_share(
+    img: &crate::wgc::Frame,
+    at: Rect,
+    sample: &[u8],
+    area: Rect,
+    (dx, dy): (i32, i32),
+    (fx, fy): (i32, i32),
+    share: i32,
+) -> Option<Result<(), usize>> {
+    let (w, h) = (at.w as usize, at.h as usize);
+    if (dx, dy) == (0, 0) || w == 0 || sample.len() < w * h * 4 {
+        return None;
+    }
+    let (iw, ih) = (img.w as usize, img.h as usize);
+    // 見えている所（入れ物の見えている範囲と絵の中）だけで比べる。半分（1/`share`）以上見えていなければ決めない
+    // （入れ物の端で切れていく文も追えるように。見えない所はオーバーレイが入れ物の外枠で切る）
+    let moved = Rect { x: at.x + dx, y: at.y + dy, ..at };
+    let v = clip(clip(moved, area), img.bounds());
+    if v.w < 8 || v.h < 4 || (v.w * v.h) * share < at.w * at.h {
+        return None;
+    }
+    let (bx0, by0) = ((v.x - moved.x) as usize, (v.y - moved.y) as usize);
+    let (bx1, by1) = (bx0 + v.w as usize, by0 + v.h as usize);
+    let (ox, oy) = ((moved.x - img.origin.0) as i64, (moved.y - img.origin.1) as i64);
+    // 間引いて比べ、違う画素が 2% を超えたらすぐやめる
+    let (mut n, mut bad) = (0usize, 0usize);
+    let limit = ((bx1 - bx0) / 3 + 1) * ((by1 - by0) / 2 + 1) / 50 + 1;
+    if (fx, fy) == (0, 0) {
+        // 1 px 単位（いちばん多い形）: 行ごとに切り出して比べる（下の形と同じ結果）
+        let gx0 = (ox + bx0 as i64) as usize;
+        for y in (by0..by1).step_by(2) {
+            let gy = (oy + y as i64) as usize;
+            let srow = &sample[y * w * 4..(y + 1) * w * 4];
+            let irow = &img.bgra[gy * iw * 4..(gy + 1) * iw * 4];
+            for x in (bx0..bx1).step_by(3) {
+                let (a, b) = (&srow[x * 4..x * 4 + 3], &irow[(gx0 + x - bx0) * 4..(gx0 + x - bx0) * 4 + 3]);
+                n += 1;
+                let differs = (a[0] as i32 - b[0] as i32).abs() > 40
+                    || (a[1] as i32 - b[1] as i32).abs() > 40
+                    || (a[2] as i32 - b[2] as i32).abs() > 40;
+                if differs {
+                    bad += 1;
+                    if bad > limit {
+                        return Some(Err(n));
+                    }
+                }
+            }
+        }
+        return (n > 0).then_some(Ok(()));
+    }
+    let px = |x: usize, y: usize, k: usize| img.bgra[(y * iw + x) * 4 + k] as i32;
+    for y in (by0..by1).step_by(2) {
+        for x in (bx0..bx1).step_by(3) {
+            let s = (y * w + x) * 4;
+            let (gx, gy) = ((ox + x as i64) as usize, (oy + y as i64) as usize);
+            n += 1;
+            let old = |k: usize| sample[s + k] as i32;
+            let mut differs = (0..3).any(|k| (old(k) - px(gx, gy, k)).abs() > 40);
+            if differs {
+                // 隣（前後どちらか）との間の濃さなら、端数だけずれた縁
+                let next = [(-fx, -fy), (fx, fy)].into_iter().filter_map(|(ex, ey)| {
+                    let (nx, ny) = (gx as i64 + ex as i64, gy as i64 + ey as i64);
+                    (nx >= 0 && ny >= 0 && (nx as usize) < iw && (ny as usize) < ih)
+                        .then_some((nx as usize, ny as usize))
+                });
+                differs = !next.into_iter().any(|(nx, ny)| {
+                    (0..3).all(|k| {
+                        let (a, b) = (px(gx, gy, k), px(nx, ny, k));
+                        (a.min(b) - 20..=a.max(b) + 20).contains(&old(k))
+                    })
+                });
+            }
+            if differs {
+                bad += 1;
+                if bad > limit {
+                    return Some(Err(n));
+                }
+            }
+        }
+    }
+    (n > 0).then_some(Ok(()))
 }
 
 /// 低遅延のとき、ずれを探すのに使うスレッドの数（論理コアの半分、8 まで）
@@ -9000,6 +9891,56 @@ fn debug(text: &str, why: &str) {
 mod tests {
     use super::*;
 
+    /// 掘る係が終わるまで待つ（試験用。5 秒まで）
+    fn wait_mined(cache: &GlossaryCache) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !cache.job.as_ref().is_some_and(|j| j.is_finished()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_glossary_from_before_the_memory_was_cleared_is_not_used() {
+        use std::sync::atomic::Ordering;
+        let mut tm = Tm::in_memory();
+        tm.put("game.exe", "line", "Bruno left", "ブルーノは去った", "deepl");
+        tm.put("game.exe", "line", "Ask Bruno", "ブルーノに聞いて", "deepl");
+        let generation = tm.generation();
+        let tm = Arc::new(Mutex::new(tm));
+        let mut cache = GlossaryCache::default();
+        let first = generation.load(Ordering::Acquire);
+        assert!(cache.due(first) && cache.get(first).is_none());
+        // 掘っているあいだに翻訳メモリを消した: その結果は使わず、すぐ掘り直す
+        cache.start(tm.clone(), "game.exe".into());
+        wait_mined(&cache);
+        tm.lock().unwrap().clear();
+        let cleared = generation.load(Ordering::Acquire);
+        assert_eq!(cleared, first + 1);
+        assert_eq!(cache.collect(cleared), None);
+        assert!(cache.get(cleared).is_none() && cache.due(cleared));
+        // いまの世代から掘った用語帳は使う（掘り直すのは GLOSSARY_EVERY のあと）
+        tm.lock().unwrap().put("game.exe", "line", "Bruno left", "ブルーノは去った", "deepl");
+        tm.lock().unwrap().put("game.exe", "line", "Ask Bruno", "ブルーノに聞いて", "deepl");
+        cache.start(tm.clone(), "game.exe".into());
+        wait_mined(&cache);
+        let note = cache.collect(cleared);
+        assert!(note.is_some_and(|(rows, names, _)| rows == 2 && names == 1), "{note:?}");
+        assert_eq!(cache.get(cleared).map(|g| g.len()), Some(1));
+        assert!(!cache.due(cleared));
+        // もう一度消すと、手元の用語帳も捨てる
+        tm.lock().unwrap().clear();
+        let again = generation.load(Ordering::Acquire);
+        assert_eq!(cache.collect(again), None);
+        assert!(cache.get(again).is_none() && cache.get(cleared).is_none() && cache.due(again));
+    }
+
+    #[test]
+    fn only_engines_that_settle_names_or_draft_mine_a_glossary() {
+        assert!(needs_glossary("local-light") && needs_glossary("local") && needs_glossary("local-npu"));
+        // 7B は画面の全文を読むので名前をそろえない。ローカルのエンジンに下訳の係は付かない
+        assert!(!needs_glossary("local-quality"));
+    }
+
     #[test]
     fn typing_box_whole_row_covers_the_next_row_head() {
         // 1 行を OCR が 2 つに切った右の欠片。打ち出しは次の行の左端（x=380）へ移る
@@ -9116,6 +10057,136 @@ mod tests {
     /// 「Display settings」の文字の箱（窓の絵 (ox, oy) = (200, 200) のとき、画面の座標）
     const AT: Rect = Rect { x: 1000 + 58, y: 500 + 68, w: 112, h: 22 };
     const AREA: Rect = Rect { x: 1000, y: 500, w: 640, h: 400 };
+
+    /// 前の形の `compare_at`（画素ごとに 3 回なめる。2026-12-11 に行ごとの形にした: 結果が同じことを確かめる）
+    #[allow(clippy::too_many_arguments)]
+    fn compare_at_reference(
+        core: Rect,
+        region: Rect,
+        sample: &[u8],
+        mask: &[u8],
+        now: &[u8],
+        part: Rect,
+        view: Rect,
+    ) -> Option<Change> {
+        let v = clip(clip(core, view), part);
+        if v.w <= 0 || v.h <= 0 || (v.w * v.h) * 4 < core.w * core.h {
+            return None;
+        }
+        let n = (region.w * region.h) as usize;
+        if sample.len() != n * 4 || now.len() != (part.w * part.h * 4) as usize {
+            return Some(Change { ink: 1.0, ground: 1.0, shift: 0.0, gained: 0.0, by_ink: false });
+        }
+        let by_ink = mask.len() == n;
+        let at = |x: i32, y: i32| {
+            (((y - part.y) * part.w + (x - part.x)) as usize * 4, ((y - region.y) * region.w + (x - region.x)) as usize)
+        };
+        let luma = |p: &[u8]| (p[0] as i32 * 29 + p[1] as i32 * 150 + p[2] as i32 * 77) >> 8;
+        let pixels = || (v.y..v.y + v.h).flat_map(move |y| (v.x..v.x + v.w).map(move |x| (x, y)));
+        let ratio = |bad: usize, n: usize| if n == 0 { 0.0 } else { bad as f32 / n as f32 };
+        // 地の画素（描いたとき・今の明るさの度数）と、全部の画素の違い
+        let mut hist = [[0u32; 256]; 2];
+        let (mut ground, mut moved, mut all, mut all_bad) = (0usize, 0usize, 0usize, 0usize);
+        // 地の画素の色の和（今 − 描いたとき、色ごと）
+        let mut drift = [0i64; 3];
+        for (x, y) in pixels() {
+            let (i, j) = at(x, y);
+            let (p, q) = (&now[i..i + 3], &sample[j * 4..j * 4 + 3]);
+            let d = (0..3).map(|k| (p[k] as i32 - q[k] as i32).abs()).max().unwrap_or(0);
+            all += 1;
+            all_bad += usize::from(d > 40);
+            if by_ink && mask[j] == 0 {
+                ground += 1;
+                moved += usize::from(d > 24);
+                for k in 0..3 {
+                    drift[k] += p[k] as i64 - q[k] as i64;
+                }
+                hist[0][luma(q) as usize] += 1;
+                hist[1][luma(p) as usize] += 1;
+            }
+        }
+        let whole = Change { ink: ratio(all_bad, all), ground: 0.0, shift: 0.0, gained: 0.0, by_ink: false };
+        if !by_ink || ground == 0 {
+            return Some(whole);
+        }
+        let median = |h: &[u32; 256]| {
+            let mut acc = 0;
+            (0..256).find(|&k| {
+                acc += h[k] as usize;
+                acc * 2 >= ground
+            })
+        };
+        let (Some(bg_then), Some(bg_now)) = (median(&hist[0]), median(&hist[1])) else { return Some(whole) };
+        // 字の向き（地より明るい字か暗い字か）
+        let polarity: i64 = pixels()
+            .map(|(x, y)| at(x, y).1)
+            .filter(|&j| mask[j] != 0)
+            .map(|j| (luma(&sample[j * 4..j * 4 + 3]) - bg_then as i32) as i64)
+            .sum::<i64>()
+            .signum();
+        let (mut ink, mut lost, mut gained) = (0usize, 0usize, 0usize);
+        for (x, y) in pixels() {
+            let (i, j) = at(x, y);
+            let then = luma(&sample[j * 4..j * 4 + 3]) - bg_then as i32;
+            let now_d = luma(&now[i..i + 3]) - bg_now as i32;
+            if mask[j] == 0 {
+                gained += usize::from(then.abs() < 16 && now_d * polarity as i32 >= INK_GAIN);
+                continue;
+            }
+            // 地と明るさがほとんど同じ字の画素（色だけが違う）は数えない
+            if then.abs() < 16 {
+                continue;
+            }
+            ink += 1;
+            lost += usize::from(now_d * then.signum() * 2 < then.abs());
+        }
+        if ink < MIN_INK_PX {
+            return Some(whole);
+        }
+        let shift = drift.iter().map(|d| (*d as f32 / ground as f32).abs()).fold(0.0, f32::max);
+        Some(Change {
+            ink: ratio(lost, ink),
+            ground: ratio(moved, ground),
+            shift,
+            gained: ratio(gained, ink),
+            by_ink: true,
+        })
+    }
+
+    #[test]
+    fn the_row_wise_compare_gives_the_same_change() {
+        let mut seed = 99u32;
+        let mut rnd = |m: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % m
+        };
+        for case in 0..300 {
+            let region = Rect { x: 10 + rnd(20) as i32, y: 5 + rnd(20) as i32, w: 20 + rnd(60) as i32, h: 8 + rnd(30) as i32 };
+            let core = Rect { x: region.x + rnd(6) as i32, y: region.y + rnd(4) as i32, w: region.w - 8, h: region.h - 5 };
+            let part = Rect { x: region.x - rnd(3) as i32, y: region.y - rnd(3) as i32, w: region.w + 4, h: region.h + 4 };
+            let view = if case % 3 == 0 { Rect { x: core.x + 3, y: core.y, w: core.w, h: core.h } } else { part };
+            let n = (region.w * region.h) as usize;
+            let (bg, fg) = if case % 2 == 0 { (230u32, 30u32) } else { (20, 220) };
+            let mut sample = vec![0u8; n * 4];
+            let mut mask = vec![0u8; n];
+            for j in 0..n {
+                let ink = rnd(10) < 3;
+                let base = if ink { fg } else { bg };
+                for k in 0..3 {
+                    sample[j * 4 + k] = (base + rnd(20)).min(255) as u8;
+                }
+                mask[j] = u8::from(ink && rnd(10) < 9);
+            }
+            let mut now = vec![0u8; (part.w * part.h * 4) as usize];
+            for (i, b) in now.iter_mut().enumerate() {
+                *b = if i % 4 == 3 { 255 } else if rnd(10) < 3 { fg as u8 } else { (bg + rnd(30)).min(255) as u8 };
+            }
+            let mask = if case % 5 == 0 { Vec::new() } else { mask };
+            let got = compare_at(core, region, &sample, &mask, &now, part, view);
+            let want = compare_at_reference(core, region, &sample, &mask, &now, part, view);
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "case {case}");
+        }
+    }
 
     #[test]
     fn follows_thin_strokes_between_sparse_anchor_rows() {
@@ -10767,6 +11838,10 @@ mod tests {
         assert!(p.confirm_retypeset(&uia, scale));
     }
 
+    mod edit_cases {
+        include!("pipeline/edit_cases.rs");
+    }
+
     mod zero_digit_cases {
         include!("pipeline/zero_digit_cases.rs");
     }
@@ -10855,12 +11930,14 @@ mod tests {
             paused_at: None,
             moved_at: None,
             last_step: (0, 0),
+            edit: None,
             zero_digit_frame: None,
             held_at: None,
             cut: None,
             cut_seen: None,
             occluded_at: None,
             covered: false,
+            edge: None,
             resize_seen: None,
             ground: Vec::new(),
             seen: true,

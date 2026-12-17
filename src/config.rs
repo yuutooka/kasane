@@ -5,6 +5,9 @@
 //! `%USERPROFILE%\.kasane\settings.json`（または `KASANE_HOME`）を、既存パーサの検証付きで
 //! 読み書きする。未知のキーを消さずに一時ファイル経由で原子置換するため、起動中の `kasane`
 //! 本体（250 ms 監視）と操作パネル（`panel-winui`）の両方にリアルタイム反映される。
+//!
+//! 受け付ける項目と範囲は、本体が読む物（`src/panel.rs`・`src/snapshot.rs`）に合わせる。操作パネルの項目の一覧
+//! （`panel-winui/Services/Schema.cs`）にある物はすべて受け付ける（試験 `accepts_every_panel_schema_item` で確かめる）。
 
 use serde_json::{Map, Value, json};
 
@@ -19,13 +22,24 @@ const ENGINES: &[&str] = &[
     "local-npu",
     "local-quality",
     "local-light",
+    // 自動テスト用（engine.rs の Mock）。操作パネルの開発者向けの頁でも選べる
+    "mock",
 ];
+
+/// 前は受け付けていたが、いまの本体は読まない項目（別の枝の本体だけが読む）。`set` は理由を添えて断る。
+/// settings.json に残っている値は消さない（`unset` で消せる）
+const NOT_READ: &[&str] = &["k2_guided_ocr", "motion_hold"];
+
+/// 訳の収め方の手ごとの優先度（panel.rs の `Priority`。−2〜+2、0 が標準）
+const PRIORITY_KEYS: &[&str] =
+    &["priority_shrink", "priority_wrap", "priority_widen", "priority_shift", "priority_overflow"];
 
 const BOOL_KEYS: &[&str] = &[
     "shrink",
     "extend",
     "wrap",
     "pending",
+    "pending_tone_auto",
     "match_original_size",
     "capture",
     "prefetch",
@@ -33,11 +47,9 @@ const BOOL_KEYS: &[&str] = &[
     "inline_color",
     "right_click_without_focus",
     "k2",
-    "k2_guided_ocr",
     "uia",
     "fine_motion",
     "occlusion",
-    "motion_hold",
     "w1_collect",
     "stake_shadow",
     "stake_keep",
@@ -54,9 +66,13 @@ const BOOL_KEYS: &[&str] = &[
     "learn_chat",
     "private",
     "follow",
+    "snapshot",
+    "screen_reader",
+    "screen_reader_auto",
+    "screen_reader_front_only",
 ];
 
-const LIST_KEYS: &[&str] = &["pick_skip", "learn_exclude"];
+const LIST_KEYS: &[&str] = &["pick_skip", "learn_exclude", "screen_reader_apps"];
 
 pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
@@ -281,6 +297,14 @@ fn parse_setting_value(key: &str, raw: &str) -> Result<Value, String> {
     if LIST_KEYS.contains(&key) {
         return parse_string_list(raw);
     }
+    if PRIORITY_KEYS.contains(&key) {
+        return parse_f64_range(key, raw, -2.0, 2.0);
+    }
+    if NOT_READ.contains(&key) {
+        return Err(format!(
+            "{key} はいまの本体では使われていません（別の枝の項目）。残っている値は kasane config unset {key} で消せます"
+        ));
+    }
     match key {
         "engine" => {
             if ENGINES.contains(&raw) {
@@ -320,8 +344,24 @@ fn parse_setting_value(key: &str, raw: &str) -> Result<Value, String> {
             _ => Err(format!("style の値が不正です: {raw}（候補: inplace, note）")),
         },
         "shape" => match raw {
-            "soft" | "rect" | "brush" => Ok(json!(raw)),
-            _ => Err(format!("shape の値が不正です: {raw}（候補: soft, rect, brush）")),
+            "soft" | "rect" | "brush" | "slip" => Ok(json!(raw)),
+            _ => Err(format!("shape の値が不正です: {raw}（候補: soft, rect, brush, slip）")),
+        },
+        // 札（shape = "slip"）の色と濃さ
+        "slip_tone" => match raw {
+            "auto" | "dark" | "light" => Ok(json!(raw)),
+            _ => Err(format!("slip_tone の値が不正です: {raw}（候補: auto, dark, light）")),
+        },
+        "slip_opacity" => parse_f64_range(key, raw, 0.2, 0.95),
+        "pending_style" => match raw {
+            "bar" | "veil" | "slip" => Ok(json!(raw)),
+            _ => Err(format!("pending_style の値が不正です: {raw}（候補: bar, veil, slip）")),
+        },
+        "pending_tone" => match raw {
+            "dark" | "light" | "system" | "system_inverse" | "blend" => Ok(json!(raw)),
+            _ => Err(format!(
+                "pending_tone の値が不正です: {raw}（候補: dark, light, system, system_inverse, blend）"
+            )),
         },
         "fallback" => match raw {
             "normal" | "note" | "english" | "here" => Ok(json!(raw)),
@@ -349,10 +389,28 @@ fn parse_setting_value(key: &str, raw: &str) -> Result<Value, String> {
             "off" | "major" | "all" => Ok(json!(raw)),
             _ => Err(format!("w1_veto の値が不正です: {raw}（候補: off, major, all）")),
         },
+        "numbers" => match raw {
+            "whole" | "split" => Ok(json!(raw)),
+            _ => Err(format!("numbers の値が不正です: {raw}（候補: whole, split）")),
+        },
+        "screen_reader_text" => match crate::screen_reader::Text::from_name(raw) {
+            Some(_) => Ok(json!(raw)),
+            None => Err(format!("screen_reader_text の値が不正です: {raw}（候補: original, translation, both）")),
+        },
+        "screen_reader_say" => match crate::screen_reader::Say::from_name(raw) {
+            Some(_) => Ok(json!(raw)),
+            None => Err(format!("screen_reader_say の値が不正です: {raw}（候補: lines, all, off）")),
+        },
+        // 別名（zh-cn・ko-kr など）も受け、操作パネルと同じ名前で書く
+        "source_lang" => match crate::lang::SourceLang::parse(raw) {
+            Some(lang) => Ok(json!(lang.name())),
+            None => Err(format!("source_lang の値が不正です: {raw}（候補: en, ko, zh-Hans, zh-Hant, auto）")),
+        },
         "scale" => parse_f64_range(key, raw, 0.6, 1.5),
-        "min_scale" => parse_f64_range(key, raw, 0.1, 1.0),
+        "min_scale" => parse_f64_range(key, raw, 0.4, 1.0),
         "peek_after_ms" => parse_u64_range(key, raw, 100, 5000),
-        "learn_cap_mb" => parse_u64_range(key, raw, 1, 1_048_576),
+        "learn_cap_mb" => parse_u64_range(key, raw, 64, 1_048_576),
+        "snapshot_cap_mb" => parse_u64_range(key, raw, 16, 1_048_576),
         "font" => Ok(json!(raw)),
         _ => Err(format!("未知の設定キーです: {key}")),
     }
@@ -452,5 +510,105 @@ mod tests {
         assert!(parse_setting_value("peek_after_ms", "50").is_err());
         assert!(parse_setting_value("modes", "replace,always").is_ok());
         assert!(parse_setting_value("modes", "replace,invalid").is_err());
+    }
+
+    #[test]
+    fn accepts_keys_the_app_reads_and_rejects_ones_it_does_not() {
+        assert_eq!(parse_setting_value("source_lang", "zh-cn").unwrap(), json!("zh-Hans"));
+        assert_eq!(parse_setting_value("source_lang", "auto").unwrap(), json!("auto"));
+        assert!(parse_setting_value("source_lang", "fr").is_err());
+        assert_eq!(parse_setting_value("numbers", "split").unwrap(), json!("split"));
+        assert!(parse_setting_value("numbers", "half").is_err());
+        assert_eq!(parse_setting_value("priority_wrap", "-1.5").unwrap(), json!(-1.5));
+        assert!(parse_setting_value("priority_overflow", "3").is_err());
+        assert!(parse_setting_value("k2_guided_ocr", "true").unwrap_err().contains("使われていません"));
+        assert!(parse_setting_value("motion_hold", "on").is_err());
+        // 本体の下限に合わせる（min_scale は 0.4、learn_cap_mb は 64）
+        assert!(parse_setting_value("min_scale", "0.3").is_err());
+        assert!(parse_setting_value("min_scale", "0.4").is_ok());
+        assert!(parse_setting_value("learn_cap_mb", "32").is_err());
+        assert!(parse_setting_value("learn_cap_mb", "64").is_ok());
+    }
+
+    /// 操作パネルの項目の一覧（Schema.cs）の 1 行: 名前・標準の値（無ければ None）・選べる値。
+    fn schema_items() -> Vec<(String, Option<String>, Vec<String>)> {
+        const SCHEMA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/panel-winui/Services/Schema.cs"));
+        let quoted = |s: &str| -> Vec<String> { s.split('"').skip(1).step_by(2).map(str::to_string).collect() };
+        SCHEMA
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("new(\"")?;
+                let (key, rest) = rest.split_once('"')?;
+                // `, Kind.X, ` の後ろが標準の値（文字列は引用符の中、ほかは次の `,` まで）
+                let rest = rest.split_once(", Kind.")?.1.split_once(", ")?.1;
+                let default = match rest.strip_prefix('"') {
+                    Some(s) => s.split_once('"').map(|(d, _)| d.to_string()),
+                    None => {
+                        let token = rest.split(',').next()?.trim().trim_end_matches('L');
+                        (token != "null").then(|| token.to_string())
+                    }
+                };
+                let values = line.rfind('[').map(|i| quoted(&line[i..])).unwrap_or_default();
+                Some((key.to_string(), default, values))
+            })
+            .collect()
+    }
+
+    /// 操作パネルで変えられる項目は、CLI でも変えられる（前は source_lang・numbers・priority_* を断っていた）。
+    #[test]
+    fn accepts_every_panel_schema_item() {
+        let items = schema_items();
+        assert!(items.len() >= 40, "Schema.cs の項目を読めていません（{} 個）", items.len());
+        for (key, default, values) in items {
+            assert!(!NOT_READ.contains(&key.as_str()), "{key}");
+            if let Some(d) = default {
+                assert!(
+                    parse_setting_value(&key, &d).is_ok(),
+                    "{key} の標準 {d:?} を断った: {:?}",
+                    parse_setting_value(&key, &d)
+                );
+            }
+            for v in values {
+                assert!(parse_setting_value(&key, &v).is_ok(), "{key} の値 {v:?} を断った");
+            }
+        }
+    }
+
+    #[test]
+    fn schema_parser_reads_defaults_and_choices() {
+        let items = schema_items();
+        let find = |k: &str| items.iter().find(|(key, ..)| key == k).cloned().unwrap();
+        assert_eq!(find("peek_after_ms").1.as_deref(), Some("600"));
+        assert_eq!(find("tilted_text").1, None);
+        assert_eq!(find("modes").1.as_deref(), Some("replace, off"));
+        assert_eq!(find("source_lang").2, vec!["en", "ko", "zh-Hans", "zh-Hant", "auto"]);
+    }
+
+    #[test]
+    fn pending_veil_settings_are_validated() {
+        assert_eq!(parse_setting_value("pending_style", "veil").unwrap(), json!("veil"));
+        assert_eq!(parse_setting_value("pending_style", "bar").unwrap(), json!("bar"));
+        assert!(parse_setting_value("pending_style", "glass").is_err());
+        assert_eq!(parse_setting_value("pending_tone", "light").unwrap(), json!("light"));
+        for t in crate::look::veil::ToneSetting::ALL {
+            assert_eq!(parse_setting_value("pending_tone", t.name()).unwrap(), json!(t.name()));
+        }
+        assert!(parse_setting_value("pending_tone", "auto").is_err());
+        assert_eq!(parse_setting_value("pending_tone_auto", "on").unwrap(), json!(true));
+        assert_eq!(parse_setting_value("pending_style", "slip").unwrap(), json!("slip"));
+    }
+
+    #[test]
+    fn slip_ground_settings_are_validated() {
+        assert_eq!(parse_setting_value("shape", "slip").unwrap(), json!("slip"));
+        assert_eq!(parse_setting_value("shape", "soft").unwrap(), json!("soft"));
+        assert!(parse_setting_value("shape", "round").is_err());
+        for t in ["auto", "dark", "light"] {
+            assert_eq!(parse_setting_value("slip_tone", t).unwrap(), json!(t));
+        }
+        assert!(parse_setting_value("slip_tone", "red").is_err());
+        assert_eq!(parse_setting_value("slip_opacity", "0.6").unwrap(), json!(0.6));
+        assert!(parse_setting_value("slip_opacity", "0.1").is_err());
+        assert!(parse_setting_value("slip_opacity", "1").is_err());
     }
 }

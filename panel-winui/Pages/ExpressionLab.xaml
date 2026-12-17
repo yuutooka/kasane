@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Kasane.Panel.Pages.ExpressionLab"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- C 案（舞台と操作台）の表現を試す所（左の並びの「表現の試し」の頁 LabPage の中身）。設定は何も変えない。
+         動きは合成（Composition）の明示のアニメーションだけ。XAML の暗黙のアニメーションは使わない（Services/Fade.cs の件）。
+         決めたことは docs/design-panel-layout-2026-12-15.md -->
+    <StackPanel>
+        <!-- 何度も素早く見るための操作（この頁の動き全部に効く）。自動では、カードを傾け続け、線を描き直し続け、光を回し、札を浮かせては沈める -->
+        <StackPanel Orientation="Horizontal" Spacing="24" Margin="0,8,0,0">
+            <ToggleSwitch x:Name="AutoPlay" OnContent="自動で繰り返す" OffContent="自動で繰り返す" />
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <TextBlock Text="速さ" VerticalAlignment="Center" Foreground="{ThemeResource Text2Brush}" />
+                <ComboBox x:Name="SpeedChoice" Width="170" SelectedIndex="1" AutomationProperties.Name="速さ">
+                    <x:String>ゆっくり（×0.5）</x:String>
+                    <x:String>ふつう（×1）</x:String>
+                    <x:String>速く（×2）</x:String>
+                    <x:String>とても速く（×4）</x:String>
+                </ComboBox>
+            </StackPanel>
+        </StackPanel>
+
+        <TextBlock Text="奥行きのホバー" Style="{StaticResource GroupTitle}" />
+        <TextBlock Style="{StaticResource Caption}" Margin="0,-2,0,6"
+                   Text="カードにポインターを乗せると、ポインターの方へ少し傾いて浮きます。遠近は透視の行列、傾きは合成のアニメーションです。" />
+        <StackPanel x:Name="TiltRow" Orientation="Horizontal" Spacing="16" Padding="8,18,8,22" />
+
+        <TextBlock Text="線の描画" Style="{StaticResource GroupTitle}" />
+        <TextBlock Style="{StaticResource Caption}" Margin="0,-2,0,10"
+                   Text="枠と線を、引くように描きます（合成の図形の TrimEnd を動かす。Win2D は使わない）。" />
+        <Grid x:Name="LineHost" Height="150" CornerRadius="6" Background="{ThemeResource ListBrush}" />
+        <!-- 地は頁と同じ（透明）。線と同じ色の縁で押せると分かるようにし、乗せるとふつうのボタンと同じく地が出る。
+             連打しても、そのたびに今の線を消して頭から描き直す（R キーでも） -->
+        <Button x:Name="Redraw" Content="もう一度描く（R）" Margin="0,8,0,0"
+                Background="Transparent" BorderBrush="{ThemeResource AccentBrush}" BorderThickness="1">
+            <Button.KeyboardAccelerators>
+                <KeyboardAccelerator Key="R" />
+            </Button.KeyboardAccelerators>
+        </Button>
+
+        <TextBlock Text="光と影" Style="{StaticResource GroupTitle}" />
+        <TextBlock Style="{StaticResource Caption}" Margin="0,-2,0,10"
+                   Text="舞台の上でポインターを動かすと、光が付いてきます。真ん中の札にポイントすると、浮いて影が伸びます（ThemeShadow）。" />
+        <!-- 舞台の地: 濃い紺の舞台か、頁の地がそのまま見える透けた舞台か（光と影はどちらでも効く） -->
+        <ToggleSwitch x:Name="SeeThrough" OnContent="舞台を透かす（頁の地のまま）" OffContent="舞台を透かす（頁の地のまま）" Margin="0,0,0,6" />
+        <Grid x:Name="LightStage" Height="200" CornerRadius="6">
+            <!-- 影を受ける床（影を落とす札の親ではなく、兄弟に置く必要がある） -->
+            <Border x:Name="ShadowFloor" Background="#FF15171C" CornerRadius="6" />
+            <Border x:Name="Spot" IsHitTestVisible="False" CornerRadius="6" Opacity="0" />
+            <Border x:Name="LiftCard" Width="240" Height="100" CornerRadius="8" Background="#FF262A32"
+                    BorderBrush="#33FFFFFF" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="4">
+                    <TextBlock Text="kasane" FontSize="20" FontWeight="SemiBold" Foreground="#EBFFFFFF" HorizontalAlignment="Center" />
+                    <TextBlock Text="ポイントすると浮く" FontSize="12" Foreground="#ADFFFFFF" HorizontalAlignment="Center" />
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <TextBlock Text="素材があると作れるもの" Style="{StaticResource GroupTitle}" />
+        <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap"
+                   Text="舞台の地の絵（紙や水面などの質感。2560×1440 くらいの PNG、または継ぎ目なく並べられる 512 px 角の絵）があると、光をその上に当てて C 案の舞台らしくできます。今は色と光だけで試しています。" />
+    </StackPanel>
+</UserControl>

@@ -31,11 +31,21 @@ public static class LayoutCheck
                 window.Go(page);
                 await Settle();
                 var pageRoot = window.PageElements.First(p => (string)p.Tag == page);
-                // 頁の中身（スクロールの中）を基準に比べる。スクロールの位置の変化は、別に数える
-                var scroller = (ScrollViewer)((UserControl)pageRoot).Content;
+                // 頁の中身（スクロールの中）を基準に比べる。スクロールの位置の変化は、別に数える。
+                // 表示の頁のように、スクロールの外に見出し・タブ・見本がある頁は、その外側も比べる
+                var page0 = (UserControl)pageRoot;
+                var scroller = page0.Content as ScrollViewer ?? (ScrollViewer)page0.FindName("PageScroller");
                 var root = (FrameworkElement)scroller.Content;
+                var frame = page0.Content == scroller ? null : (FrameworkElement)page0.Content;
+                Dictionary<string, Box> Take()
+                {
+                    var boxes = Snapshot(root);
+                    if (frame is not null)
+                        foreach (var (path, box) in Snapshot(frame)) boxes["frame" + path] = box;
+                    return boxes;
+                }
                 var offset = scroller.VerticalOffset;
-                var before = Snapshot(root);
+                var before = Take();
                 await Shot(pageRoot, Path.Combine(outDir, $"{page}-00-start.png"));
                 var n = 1;
                 foreach (var step in steps)
@@ -45,7 +55,7 @@ public static class LayoutCheck
                     await step.Act();
                     var busy = clock.Elapsed.TotalMilliseconds;
                     await Settle();
-                    var after = Snapshot(root);
+                    var after = Take();
                     var moved = Compare(before, after);
                     if (Math.Abs(scroller.VerticalOffset - offset) > 0.5) moved.Insert(0, $"スクロール位置 {offset:0}→{scroller.VerticalOffset:0}");
                     offset = scroller.VerticalOffset;
@@ -74,7 +84,7 @@ public static class LayoutCheck
         {
             await Task.Delay(1500);
             Running = RunningStatus("local", ["main.rs — kasane — Visual Studio Code", "Steam — Library", "Settings — Display"]);
-            foreach (var page in new[] { "home", "engine", "display", "recognition", "learning", "developer" })
+            foreach (var page in new[] { "home", "engine", "display", "reader", "recognition", "learning", "developer" })
             {
                 window.Go(page);
                 await Settle();
@@ -164,18 +174,23 @@ public static class LayoutCheck
             .Append(new Step("停止中", Set(new JsonObject())))
             .Append(new Step("文脈オフ", Do(() => Find<ToggleSwitch>("engine", "ContextSwitch").IsOn = false)))
             .ToArray());
+        // 表示の頁は 3 つのタブに分かれているので、タブを開いてからそのタブの状態を変える（タブを切り替えた段は、動いて当然）
+        Kasane.Panel.Pages.DisplayPage Display() => (Kasane.Panel.Pages.DisplayPage)w.PageElements.First(p => (string)p.Tag == "display");
         yield return ("display",
         [
+            new("タブ: 収まらないとき", Do(() => Display().ShowPart("fit"))),
             new("縮小オフ", Do(() => Find<ToggleSwitch>("display", "Shrink").IsOn = false)),
             new("縮小オン", Do(() => Find<ToggleSwitch>("display", "Shrink").IsOn = true)),
-            new("モード2", Do(() => All<RadioButton>("display").Where(r => r.GroupName == "mode").ElementAt(1).IsChecked = true)),
-            new("M切り替え", Do(() => All<CheckBox>("display").First().IsChecked = false)),
+            new("収まらない場合", Do(() => Find<ComboBox>("display", "Fallback").SelectedIndex = 3)),
+            new("タブ: 訳文の見た目", Do(() => Display().ShowPart("look"))),
             new("形2", Do(() => Find<RadioButton>("display", "ShapeRect").IsChecked = true)),
             new("形3", Do(() => Find<RadioButton>("display", "ShapeBrush").IsChecked = true)),
             new("大きさ150", Do(() => Find<Slider>("display", "Scale").Value = 150)),
             new("大きさ60", Do(() => Find<Slider>("display", "Scale").Value = 60)),
             new("英字に合わせる", Do(() => Find<ToggleSwitch>("display", "MatchSize").IsOn = true)),
-            new("収まらない場合", Do(() => Find<ComboBox>("display", "Fallback").SelectedIndex = 3)),
+            new("タブ: 表示のしかた", Do(() => Display().ShowPart("how"))),
+            new("モード2", Do(() => All<RadioButton>("display").Where(r => r.GroupName == "mode").ElementAt(1).IsChecked = true)),
+            new("M切り替え", Do(() => All<CheckBox>("display").First().IsChecked = false)),
             new("スタイル", Do(() => Find<ComboBox>("display", "StyleChoice").SelectedIndex = 1)),
             new("小さな動き", Do(() => Find<ToggleSwitch>("display", "FineMotion").IsOn = false)),
             new("追従2", Do(() => Find<ComboBox>("display", "MotionChoice").SelectedIndex = 1)),

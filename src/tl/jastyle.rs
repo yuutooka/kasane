@@ -603,14 +603,26 @@ pub fn ui_label(text: &str) -> Option<&'static str> {
 
 /// 訳さずに英語のまま残す名前か: 札が 1 語だけで（英字とアポストロフィ・ハイフン、3 字以上）、英語の綴りの辞書に
 /// 無い語（2026-11-18: 町の名前「Cursenday」を軽い翻訳モデルが「…誕生日」、人の名前「Lacie」を「レース」と訳した）。
-/// 辞書が使えなければ false
+/// 辞書が使えなければ false。辞書の 2 語をつないだ 1 語（`joined_words`）は名前でなく画面の見出し・項目として訳す
 pub fn keep_as_name(text: &str) -> bool {
     let t = text.trim().trim_end_matches(['.', ':', '!', '?']);
     let word = t.split_whitespace().count() == 1
         && t.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 3
         && t.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-')
         && t.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-    word && crate::spell::known(&t.to_lowercase()) == Some(false)
+    word && crate::spell::known(&t.to_lowercase()) == Some(false) && !joined_words(t)
+}
+
+fn joined_words(t: &str) -> bool {
+    if t.len() < 8 || !t.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let all_upper = t.chars().all(|c| c.is_ascii_uppercase());
+    if !all_upper && t.chars().skip(1).any(|c| c.is_ascii_uppercase()) {
+        return false;
+    }
+    let w = t.to_ascii_lowercase();
+    (3..=w.len() - 3).any(|i| crate::spell::known(&w[..i]) == Some(true) && crate::spell::known(&w[i..]) == Some(true))
 }
 
 /// 数を目印に置き換えた文（訳す側が数を落とした・変えたときに訳し直す用。2026-11-16: 軽いモデル fugumt が
@@ -689,6 +701,11 @@ mod tests {
         assert!(!super::keep_as_name("Settings"));
         assert!(!super::keep_as_name("Astro Hospital"));
         assert!(!super::keep_as_name("ok"));
+        // 辞書の 2 語をつないだ見出し・項目は訳す。途中に大文字がある製品の名前と、短い名前は残す
+        assert!(!super::keep_as_name("KEYBINDINGS"));
+        assert!(!super::keep_as_name("Keybindings"));
+        assert!(super::keep_as_name("FancyZones"));
+        assert!(super::keep_as_name("Kirell"));
     }
 
     #[test]

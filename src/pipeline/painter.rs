@@ -106,6 +106,9 @@ pub enum Work {
     Note { block: UiaBlock, ja: String, frame: Rect, scale: f32 },
     /// 翻訳を待っている印（文の下の細い線）
     Bar { w: u32, scale: f32 },
+    /// 翻訳を待っている印（文に重ねる薄い矩形。設定 `pending_style = "veil"`。`sharp` なら角のある縁なしの札:
+    /// `pending_style = "slip"`）
+    Veil { w: u32, h: u32, scale: f32, tone: crate::look::veil::Tone, sharp: bool },
 }
 
 pub struct Job {
@@ -132,6 +135,7 @@ pub enum Out {
         plan: Option<NotePlan>,
     },
     Bar(Option<Painted>),
+    Veil(crate::look::veil::VeilArt),
     /// 頼み直し・やり直しで要らなくなったので描かなかった
     Skipped,
 }
@@ -323,6 +327,10 @@ fn run(paint: &Paint, jobs: Receiver<Job>, reply: Sender<ReaderMsg>, skip: Arc<A
                     Out::Note { block, ja, plan }
                 }
                 Work::Bar { w, scale } => Out::Bar(paint.painter().pending_bar(w, scale).ok()),
+                Work::Veil { w, h, scale, tone, sharp: false } => Out::Veil(crate::look::veil::art(w, h, scale, tone)),
+                Work::Veil { w, h, scale, tone, sharp: true } => {
+                    Out::Veil(crate::look::veil::slip_art(w, h, scale, tone))
+                }
             }
         };
         done.store(job.seq, Ordering::Release);

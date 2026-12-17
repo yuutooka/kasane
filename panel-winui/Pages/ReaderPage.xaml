@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Kasane.Panel.Pages.ReaderPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:c="using:Kasane.Panel.Controls">
+    <ScrollViewer>
+      <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ。窓が広いときや左の列を畳んだとき、中身は左へ寄る） -->
+      <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" MaxWidth="1000" />
+        </Grid.ColumnDefinitions>
+        <StackPanel Style="{StaticResource PageStack}">
+            <TextBlock Text="読み上げ" Style="{StaticResource PageTitle}" />
+            <TextBlock Text="重ねた字を、読み上げソフト（ナレーター・NVDA）が読める形で出します。既定では切っています。プライベートモードの間・チャットのアプリ・パスワードの欄では、入れていても出しません。"
+                       Style="{StaticResource PageLead}" TextWrapping="Wrap" />
+            <c:SettingGroup>
+                <c:SettingRow Header="読み上げソフトに出す（UIA）"
+                              Description="kasane が重ねた原文と訳文を、UI オートメーション（UIA）の項目としてそのアプリの上に重ねて出します。画面の位置どおりに 1 行ずつ並び、ナレーターや NVDA などで読めます。">
+                    <ToggleSwitch x:Name="ScreenReader" />
+                </c:SettingRow>
+                <c:SettingRow x:Name="ScreenReaderTextRow" Header="出す字" Description="選ばなかったほうも、項目の説明として読めます。">
+                    <ComboBox x:Name="ScreenReaderText" Width="300">
+                        <x:String>訳文</x:String>
+                        <x:String>原文（訳さないまま）</x:String>
+                        <x:String>両方</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow x:Name="ScreenReaderSayRow" Header="新しい字が出たときに読ませる" Description="せりふらしい物だけにすると、ボタンや数字の変化では読みません。">
+                    <ComboBox x:Name="ScreenReaderSay" Width="300">
+                        <x:String>せりふらしい物だけ</x:String>
+                        <x:String>出た物は全部</x:String>
+                        <x:String>読ませない（見に行けば読める）</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow x:Name="ScreenReaderAutoRow" Header="重ねている窓に自動で出す"
+                              Description="kasane が重ねている窓が前面にあるときだけ出します。入れている間は、下の出すアプリの一覧は使いません。プライベート・チャットのアプリ・パスワードの欄では出しません。">
+                    <ToggleSwitch x:Name="ScreenReaderAuto" />
+                </c:SettingRow>
+                <c:SettingRow x:Name="ScreenReaderAppRow" Header="出すアプリを追加" Description="プロセス名で指定します（例: game.exe）。">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBox x:Name="SrNewApp" Width="220" PlaceholderText="プロセス名" />
+                        <Button x:Name="SrAddApp" Content="追加" />
+                    </StackPanel>
+                </c:SettingRow>
+                <ContentControl x:Name="ScreenReaderAppArea" HorizontalContentAlignment="Stretch" IsTabStop="False">
+                    <Grid Height="128" Tag="area">
+                        <ScrollViewer Padding="0,4,0,4">
+                            <StackPanel x:Name="SrApps" />
+                        </ScrollViewer>
+                        <TextBlock x:Name="SrAppsEmpty" Margin="16,0,16,0" VerticalAlignment="Center" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource Text2Brush}"
+                                   Text="追加したアプリはありません。空のときは、チャットのほかの全部のアプリで出します。" />
+                    </Grid>
+                </ContentControl>
+            </c:SettingGroup>
+        </StackPanel>
+      </Grid>
+    </ScrollViewer>
+</UserControl>

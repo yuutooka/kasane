@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -19,6 +21,9 @@ pub struct Tm {
     /// キー → (訳, 訳したエンジンの質の段階)
     map: HashMap<String, (String, u8)>,
     file: Option<File>,
+    /// 世代（全部忘れるたびに 1 増える）。翻訳メモリから作った物（用語帳）が、消す前の物かを見分ける。鍵を取らずに読めるよう、
+    /// 読む側と分け合う（`generation`）
+    generation: Arc<AtomicU64>,
 }
 
 /// エンジンの質の段階（調査 B の点数の順）。古い行（エンジンの記録が無い）は DeepL と同じに扱う。
@@ -56,7 +61,7 @@ impl Tm {
     }
 
     pub fn in_memory() -> Self {
-        Self { map: HashMap::new(), file: None }
+        Self { map: HashMap::new(), file: None, generation: Arc::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -74,6 +79,16 @@ impl Tm {
             return None;
         }
         tmkey::fill(found(&tmkey::exact_key(app, role, &template))?, &slots)
+    }
+
+    /// アプリの、質の段階が `min` 以上の訳（原文, 訳）。用語帳を掘る用（tl::terms）。数字を穴にした型の行は除く。
+    pub fn rows(&self, app: &str, min: u8) -> Vec<(String, String)> {
+        let prefix = format!("{}\u{1f}", app.to_lowercase());
+        self.map
+            .iter()
+            .filter(|(k, (_, r))| *r >= min && k.starts_with(&prefix) && !k.contains('\u{27e6}'))
+            .filter_map(|(k, (ja, _))| Some((k.rsplit('\u{1f}').next()?.to_string(), ja.clone())))
+            .collect()
     }
 
     /// 覚える（ファイルにも追記する）。
@@ -101,9 +116,15 @@ impl Tm {
         }
     }
 
-    /// 全部忘れる（ファイルも空にする）。
+    /// 世代の数（全部忘れるたびに 1 増える）を分け合う物。鍵を取らずに読める。
+    pub fn generation(&self) -> Arc<AtomicU64> {
+        self.generation.clone()
+    }
+
+    /// 全部忘れる（ファイルも空にする）。世代を 1 進める（消す前の訳から作った用語帳を捨てさせる）。
     pub fn clear(&mut self) {
         self.map.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
         if self.file.is_some() {
             if let Some(path) = path() {
                 self.file = None;
@@ -133,6 +154,18 @@ mod tests {
         assert_eq!(tm.get("mail.exe", "text", "3 new messages", 0).as_deref(), Some("新着メッセージ 3 件"));
         assert_eq!(tm.get("mail.exe", "text", "12 new messages", 0).as_deref(), Some("新着メッセージ 12 件"));
         assert_eq!(tm.get("other.exe", "text", "3 new messages", 0), None);
+        // 用語帳を掘る行: そのアプリの、段階が足りる物だけ（数字を穴にした型は除く）
+        tm.put("mail.exe", "text", "Bruno left", "ブルーノは去った", "deepl");
+        let mut rows = tm.rows("Mail.exe", rank("deepl"));
+        rows.sort();
+        assert_eq!(rows, [("Bruno left".to_string(), "ブルーノは去った".to_string())]);
+        assert_eq!(tm.rows("mail.exe", 0).len(), 2);
+        // 全部忘れると世代が進む（消す前の訳から作った用語帳を捨てさせる）
+        let generation = tm.generation();
+        let before = generation.load(Ordering::Acquire);
+        tm.clear();
+        assert_eq!(generation.load(Ordering::Acquire), before + 1);
+        assert!(tm.rows("mail.exe", 0).is_empty());
     }
 
     #[test]

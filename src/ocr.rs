@@ -215,6 +215,25 @@ pub fn advance_of(text: &str, w: i32) -> f32 {
     }
 }
 
+/// 横並びの札や本文の段間を、1 行の途中の空白と取り違えない。
+/// 等幅の台詞では語間が行高を超えるので、両側の字の送りとも比べる。
+/// 短い大文字の札は字幅が広い。同じ K2 の箱でも別の項目になりうる。
+pub(crate) fn separate_runs(a: &Line, b: &Line) -> bool {
+    let gap = b.rect.x - (a.rect.x + a.rect.w);
+    if gap < a.rect.h.max(b.rect.h) {
+        return false;
+    }
+    let letters = |l: &Line| l.text.chars().filter(char::is_ascii_alphabetic).take(2).count();
+    if letters(a) < 2 || letters(b) < 2 {
+        return false;
+    }
+    let pitch = |l: &Line| l.rect.w as f32 / l.text.chars().count() as f32;
+    let label = |l: &Line| l.text.chars().all(|c| c.is_ascii_uppercase());
+    let (left, right) = (pitch(a), pitch(b));
+    gap as f32 > 2.0 * left.max(right)
+        || (label(a) && label(b) && gap as f32 >= 1.5 * left.min(right))
+}
+
 /// 1 行の語（左から）を、語と語の隙間に面の境目（`face_boundary`）がある所で切る。語が無ければ空。
 pub fn split_at_faces(bgra: &[u8], w: usize, words: Vec<Word>) -> Vec<Vec<Word>> {
     if words.is_empty() {
@@ -889,6 +908,7 @@ pub fn group_web(lines: &[Line]) -> Vec<Vec<Line>> {
             let min_h = row.rect.h.min(line.rect.h).max(1);
             let gap = line.rect.x - (row.rect.x + row.rect.w);
             overlap * 2 >= min_h && gap >= 0 && gap <= row.rect.h.max(line.rect.h) * 2
+                && !separate_runs(row, line)
         });
         if let Some(row) = row {
             append_inline(&mut row.text, &line.text);
@@ -1429,6 +1449,19 @@ pub(crate) mod tests {
             "The first known habitation of the archipelago, dates to the Upper Paleolithic, with the beginning of the Japanese Paleolithic."
         );
         assert_eq!(groups[0].len(), 2, "one OCR box per visual line");
+    }
+
+    #[test]
+    fn a_column_gap_survives_inline_and_lowercase_joins() {
+        let line = |text: &str, x, w| Line { text: text.into(), rect: Rect { x, y: 10, w, h: 20 } };
+        let a = line("Some text in the left column", 10, 250);
+        let b = line("next column continues", 290, 200);
+        assert!(separate_runs(&a, &b));
+        assert_eq!(group_web(&[a.clone(), b.clone()]).len(), 2);
+        assert_eq!(join_row_continuations(vec![a, b], &separate_runs).1, 0);
+        assert!(separate_runs(&line("ABC", 10, 42), &line("DEF", 76, 42)));
+        assert!(!separate_runs(&line("Wide text", 10, 162), &line("continues", 200, 162)));
+        assert!(!separate_runs(&line("An", 10, 20), &line("example", 38, 70)));
     }
 
     #[test]

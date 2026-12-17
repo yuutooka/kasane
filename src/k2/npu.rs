@@ -60,7 +60,7 @@ pub struct Model {
 impl Model {
     /// metadata の値。
     pub fn meta(&self, key: &str) -> Option<&str> {
-        self.meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        meta_of(&self.meta, key)
     }
 
     /// 字を読むモデル（R1）か。
@@ -82,6 +82,60 @@ impl Model {
     pub fn output(&self) -> &str {
         self.session.output.to_str().unwrap_or("")
     }
+
+    /// 検出器が使う中身（セッションを除いた物）。
+    pub fn info(&self) -> Info {
+        Info::new(self.shape, self.ms, self.meta.clone())
+    }
+}
+
+fn meta_of<'a>(meta: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// 縦の比（metadata の `kasane.font_ratios`。無ければ標準）。
+fn ratios_of(meta: &[(String, String)]) -> super::decode::FontRatios {
+    meta_of(meta, "kasane.font_ratios")
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+        .map(|v| super::decode::FontRatios::from_json(&v))
+        .unwrap_or_default()
+}
+
+/// 読み込んだモデルの、検出器が使う中身（`Model` からセッションを除いた物）。NPU を子のプロセスで動かすとき
+/// （host.rs）は、子から受け取る。
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub shape: Shape,
+    /// 開いたときに測った 1 回の時間（ms、中央値）
+    pub ms: f32,
+    pub ratios: super::decode::FontRatios,
+    pub meta: Vec<(String, String)>,
+}
+
+impl Info {
+    pub fn new(shape: Shape, ms: f32, meta: Vec<(String, String)>) -> Self {
+        Self { shape, ms, ratios: ratios_of(&meta), meta }
+    }
+
+    /// metadata の値。
+    pub fn meta(&self, key: &str) -> Option<&str> {
+        meta_of(&self.meta, key)
+    }
+
+    /// 字を読むモデル（R1）か。
+    pub fn is_reader(&self) -> bool {
+        self.meta("kasane.model") == Some("reader")
+    }
+
+    /// 見る係（W1）か。
+    pub fn is_watcher(&self) -> bool {
+        self.meta("kasane.model") == Some("watcher")
+    }
+
+    /// 幹（K2）か（R1・W1 でない物）。
+    pub fn is_trunk(&self) -> bool {
+        !self.is_reader() && !self.is_watcher()
+    }
 }
 
 /// 出力の 1 つ（先頭の次元 1 を除いた [ch, 高さ, 幅] の並び）。
@@ -90,6 +144,28 @@ pub struct Tensor {
     pub h: usize,
     pub w: usize,
     pub data: Vec<f32>,
+}
+
+/// 出力の 1 つを借りて見る物（ORT の出力や共有の置き場の中を、写さずに読む）。
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub c: usize,
+    pub h: usize,
+    pub w: usize,
+    pub data: &'a [f32],
+}
+
+impl View<'_> {
+    pub fn to_tensor(&self) -> Tensor {
+        Tensor { c: self.c, h: self.h, w: self.w, data: self.data.to_vec() }
+    }
+}
+
+impl Tensor {
+    #[cfg(test)]
+    pub fn view(&self) -> View<'_> {
+        View { c: self.c, h: self.h, w: self.w, data: &self.data }
+    }
 }
 
 /// ONNX Runtime の環境（EP を登録した物）と、読み込んだ K2 のモデル。
@@ -300,17 +376,17 @@ impl Npu {
         let ms = session.measure(5);
         let name = model.file_name().unwrap_or_default().to_string_lossy().to_string();
         let meta = onnx_metadata(&bytes);
-        let ratios = meta
-            .iter()
-            .find(|(k, _)| k == "kasane.font_ratios")
-            .and_then(|(_, v)| serde_json::from_str::<serde_json::Value>(v).ok())
-            .map(|v| super::decode::FontRatios::from_json(&v))
-            .unwrap_or_default();
+        let ratios = ratios_of(&meta);
         Ok((Model { shape: session.shape, session, ctx, name, ms, ratios, meta }, compiled))
     }
 
     pub fn models(&self) -> &[Model] {
         &self.models
+    }
+
+    /// モデル `i` の出力を全部合わせた f32 の数（入出力の置き場を前もって取るのに使う。形が決まっていない出力は 0）。
+    pub fn output_floats(&self, i: usize) -> usize {
+        unsafe { self.models[i].session.output_floats() }
     }
 
     /// VitisAI の device を足し、CPU への逃がしを切ったセッションの設定。
@@ -407,6 +483,17 @@ impl Npu {
     pub fn run(&mut self, i: usize, input: Input, outputs: &[&str]) -> Result<Vec<Tensor>, String> {
         self.models[i].session.run(input, outputs)
     }
+
+    /// `run` の写さない版: 出力を借りたまま `f` に渡す。
+    pub fn run_view<R>(
+        &mut self,
+        i: usize,
+        input: Input,
+        outputs: &[&str],
+        f: impl FnOnce(&[View]) -> R,
+    ) -> Result<R, String> {
+        self.models[i].session.run_view(input, outputs, f)
+    }
 }
 
 impl Session<'_> {
@@ -461,6 +548,33 @@ impl Session<'_> {
         read
     }
 
+    /// 出力を全部合わせた要素の数（形が決まっていない出力は 0 と数える）。
+    unsafe fn output_floats(&self) -> usize {
+        let api = self.api;
+        let mut count = 0usize;
+        if check(api, (api.SessionGetOutputCount)(self.session, &mut count)).is_err() {
+            return 0;
+        }
+        (0..count)
+            .map(|k| {
+                let mut info = null_mut();
+                if check(api, (api.SessionGetOutputTypeInfo)(self.session, k, &mut info)).is_err() {
+                    return 0;
+                }
+                let mut tensor = null();
+                let mut n = 0usize;
+                let ok = check(api, (api.CastTypeInfoToTensorInfo)(info, &mut tensor)).is_ok()
+                    && check(api, (api.GetTensorShapeElementCount)(tensor, &mut n)).is_ok();
+                (api.ReleaseTypeInfo)(info);
+                if ok {
+                    n
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
     /// 灰色のタイルを `n` 回流し、1 回の時間の中央値（ms）を返す（最初の 1 回は温めとして数えない）。
     fn measure(&mut self, n: usize) -> f32 {
         let len = self.shape.c * self.shape.w * self.shape.h;
@@ -481,6 +595,11 @@ impl Session<'_> {
 
     /// 1 タイルを流し、名前の出力を読む。
     pub fn run(&mut self, input: Input, outputs: &[&str]) -> Result<Vec<Tensor>, String> {
+        self.run_view(input, outputs, |v| v.iter().map(View::to_tensor).collect())
+    }
+
+    /// 1 タイルを流し、名前の出力を ORT の置き場のまま `f` に渡す（写さない）。
+    pub fn run_view<R>(&mut self, input: Input, outputs: &[&str], f: impl FnOnce(&[View]) -> R) -> Result<R, String> {
         let api = self.api;
         let len = self.shape.c * self.shape.w * self.shape.h;
         let (ptr, bytes, kind) = match input {
@@ -528,21 +647,23 @@ impl Session<'_> {
                 ),
             );
             (api.ReleaseValue)(input);
-            ran?;
-            let read: Vec<Result<Tensor, String>> = values
-                .into_iter()
-                .map(|v| {
-                    let r = self.tensor(v);
+            if let Err(e) = ran {
+                for v in values.into_iter().filter(|v| !v.is_null()) {
                     (api.ReleaseValue)(v);
-                    r
-                })
-                .collect();
-            read.into_iter().collect()
+                }
+                return Err(e);
+            }
+            let views: Result<Vec<View>, String> = values.iter().map(|&v| self.view(v)).collect();
+            let r = views.map(|v| f(&v));
+            for v in values {
+                (api.ReleaseValue)(v);
+            }
+            r
         }
     }
 
-    /// 出力の 1 つを [ch, 高さ, 幅] の f32 の並びにする（先頭の次元 1 を落とす）。
-    unsafe fn tensor(&self, value: *mut sys::OrtValue) -> Result<Tensor, String> {
+    /// 出力の 1 つを [ch, 高さ, 幅] の f32 の並びとして見る（先頭の次元 1 を落とす）。`value` を放すまで使える。
+    unsafe fn view<'v>(&self, value: *mut sys::OrtValue) -> Result<View<'v>, String> {
         let api = self.api;
         let mut info = null_mut();
         check(api, (api.GetTensorTypeAndShape)(value, &mut info))?;
@@ -556,8 +677,8 @@ impl Session<'_> {
         let [_, c, h, w] = shape.map(|d| d as usize);
         let mut data = null_mut();
         check(api, (api.GetTensorMutableData)(value, &mut data))?;
-        let data = std::slice::from_raw_parts(data as *const f32, c * h * w).to_vec();
-        Ok(Tensor { c, h, w, data })
+        let data = std::slice::from_raw_parts(data as *const f32, c * h * w);
+        Ok(View { c, h, w, data })
     }
 }
 

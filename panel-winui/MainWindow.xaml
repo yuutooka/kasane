@@ -18,7 +18,11 @@
         <!-- 題名の帯（閉じる・最小化は Windows が描く） -->
         <Grid x:Name="TitleBar" Background="{ThemeResource TitleBarBrush}" Padding="16,0,0,0">
             <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-                <Viewbox Width="16" Height="16">
+                <!-- タスクバーと同じ kasane のアイコン（MainWindow.TitleIcon.cs。読めなければ下の仮の絵のまま） -->
+                <Grid x:Name="TitleIconHost" Width="16" Height="16" RenderTransformOrigin="0.5,0.5">
+                <Image x:Name="TitleIcon" Width="16" Height="16" Visibility="Collapsed"
+                       AutomationProperties.AccessibilityView="Raw" />
+                <Viewbox x:Name="TitleIconDrawn" Width="16" Height="16">
                     <Canvas Width="16" Height="16">
                         <Rectangle Canvas.Left="1.5" Canvas.Top="1.5" Width="9" Height="9" RadiusX="1.5" RadiusY="1.5"
                                    Stroke="{ThemeResource Text2Brush}" StrokeThickness="1" />
@@ -26,6 +30,7 @@
                                    Fill="{ThemeResource AccentBrush}" Opacity="0.7" />
                     </Canvas>
                 </Viewbox>
+                </Grid>
                 <TextBlock Text="kasane" FontSize="12" Foreground="{ThemeResource Text2Brush}" VerticalAlignment="Center" />
             </StackPanel>
         </Grid>
@@ -47,6 +52,10 @@
                 <NavigationViewItem Content="表示" Tag="display">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE7F4;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <!-- アイコンは Windows の設定の「アクセシビリティ」と同じ人型（EaseOfAccess） -->
+                <NavigationViewItem Content="読み上げ" Tag="reader">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE776;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
                 <NavigationViewItem Content="文字認識" Tag="recognition">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE8D2;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
@@ -55,6 +64,9 @@
                 </NavigationViewItem>
                 <NavigationViewItem Content="開発者向け" Tag="developer">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE943;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="表現の試し" Tag="lab">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE790;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
             </NavigationView.MenuItems>
             <!-- 下の状態: ほかの項目と同じ広さで、乗せると説明が出る（押しても頁は変えない）。点は状態の印で、変わったときに動く -->
@@ -74,9 +86,11 @@
                 <pages:HomePage x:Name="HomePage" Tag="home" />
                 <pages:EnginePage x:Name="EnginePage" Tag="engine" Visibility="Collapsed" />
                 <pages:DisplayPage x:Name="DisplayPage" Tag="display" Visibility="Collapsed" />
+                <pages:ReaderPage x:Name="ReaderPage" Tag="reader" Visibility="Collapsed" />
                 <pages:RecognitionPage x:Name="RecognitionPage" Tag="recognition" Visibility="Collapsed" />
                 <pages:LearningPage x:Name="LearningPage" Tag="learning" Visibility="Collapsed" />
                 <pages:DeveloperPage x:Name="DeveloperPage" Tag="developer" Visibility="Collapsed" />
+                <pages:LabPage x:Name="LabPage" Tag="lab" Visibility="Collapsed" />
             </Grid>
         </NavigationView>
     </Grid>

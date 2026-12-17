@@ -100,6 +100,8 @@ pub struct Waiting {
 
 /// オーバーレイに出している訳 1 つ（描く単位）。
 pub struct Placement {
+    /// An in-place edit awaiting an independent reading of the new pixels.
+    pub edit: Option<PendingEdit>,
     /// オーバーレイでの番号
     pub id: u64,
     /// 描いた欠片（読み直して同じ物と分かったら、その欠片の番号に付け替える）
@@ -163,6 +165,10 @@ pub struct Placement {
     pub occluded_at: Option<Instant>,
     /// 手前の物に字が全部隠れたので隠している（物がどいて同じ字が見えたら、読み直さずに戻す）
     pub covered: bool,
+    /// 文字の箱の一部か全部が、見えている範囲の端の外にある（端から出ていく・出た）ので、自分の画素ではなく入れ物の
+    /// ずれで運んでいる（その始まりの時刻。pipeline/edge.rs）。見えている所はオーバーレイが入れ物の外枠で切り、
+    /// 全部出たら隠し、戻ってきたら出す。手前の物に隠れた（`cut`・`covered`）とは別の理由
+    pub edge: Option<Instant>,
     /// 描いたときと形が違って見えた読み（1 回だけでは組み直さない。次の読みも同じ形なら組み直す: `confirm_retypeset`）
     pub resize_seen: Option<UiaBlock>,
     /// 描いた地（BGRA、premultiplied、`region` の大きさ）。地を作り直したら差し替える（開発用の書き出し:
@@ -170,6 +176,16 @@ pub struct Placement {
     pub ground: Vec<u8>,
     /// これまでに動かした量の合計（`move_by`）。描き手が描き直している間に動いた分を、描き上がった絵に足す
     pub shift: (i32, i32),
+}
+
+pub struct PendingEdit {
+    pub frame: u64,
+    pub since: Instant,
+    pub area: Rect,
+    pub pixels: Vec<u8>,
+    pub chroma: bool,
+    pub verified: bool,
+    pub retried: bool,
 }
 
 impl Placement {
@@ -206,6 +222,7 @@ impl Placement {
         self.moved_at = Some(Instant::now());
         self.last_step = (dx, dy);
         self.zero_digit_frame = None;
+        self.edit = None;
         self.shift = (self.shift.0 + dx, self.shift.1 + dy);
     }
 }

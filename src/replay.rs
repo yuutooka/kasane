@@ -838,7 +838,8 @@ pub fn bench(args: &[String]) -> i32 {
     });
     // 設定から始めるとき（--user-settings・--set）は、その設定の全力の入り切り（前は旗だけを見ていて、設定で入れても
     // 間隔が標準のままだった）
-    crate::lag::apply(&crate::panel::options());
+    let options = crate::panel::options();
+    crate::lag::apply(&options);
     // --engine <名前>: 実機の翻訳器（azure・deepl など。PV・見本の動画を本物の訳で撮るとき。デモの文を送る）
     let named = arg(args, "--engine");
     let engine = named.as_deref().unwrap_or(if has("--local-light") { "local-light" } else { "mock" });
@@ -947,6 +948,13 @@ pub fn bench(args: &[String]) -> i32 {
     };
     let (secs, cpu) = (started.elapsed().as_secs_f64(), cpu_seconds() - cpu0);
     let (peak_mb, commit_mb) = memory_mb();
+    // NPU を子のプロセスで動かしているなら、その分を足す（k2/host.rs。子は測り始めた後に立つので、CPU は子の全部。
+    // 作業セットの最大は足すので、共有の DLL の分だけ多めに出る）
+    let npu_host = crate::k2::host_usage();
+    let (cpu, peak_mb, commit_mb) = match npu_host {
+        Some((c, p, m)) => (cpu + c, peak_mb + p, commit_mb + m),
+        None => (cpu, peak_mb, commit_mb),
+    };
     let snapshot_failed = arg(args, "--snapshot").is_some_and(|path| {
         !crate::selftest::snapshot(&ovs, t, overlay, Path::new(&path))
     });
@@ -977,14 +985,15 @@ pub fn bench(args: &[String]) -> i32 {
         }
         None => {}
     }
-    m["stake_keep_enabled"] = serde_json::json!(has("--stake-keep"));
-    m["auto_display_timing"] = serde_json::json!(has("--auto-display-timing"));
-    m["temporal_ground_enabled"] = serde_json::json!(has("--temporal-ground"));
+    m["stake_keep_enabled"] = serde_json::json!(options.stake_keep);
+    m["auto_display_timing"] = serde_json::json!(options.auto_display_timing);
+    m["temporal_ground_enabled"] = serde_json::json!(options.temporal_ground);
     m["label"] = serde_json::json!(arg(args, "--label").unwrap_or_default());
     m["frames_in_clip"] = serde_json::json!(frames.len());
     m["cpu_cores"] = serde_json::json!((cpu / secs.max(1e-6) * 1000.0).round() / 1000.0);
     m["peak_ws_mb"] = serde_json::json!(peak_mb.round());
     m["commit_mb"] = serde_json::json!(commit_mb.round());
+    m["npu_host"] = serde_json::json!(npu_host.map(|(c, p, m)| [(c * 100.0).round() / 100.0, p.round(), m.round()]));
     let lag = &m["lag"];
     let v = &m["visibility"];
     println!(

@@ -5,6 +5,8 @@
 //! - `command.json`: パネルからの頼みごと。`{"id": 3, "cmd": "refresh"}`（refresh / clear_tm / quit）。
 //!   id が前と違うときだけ実行する
 //! - `status.json`: kasane が 1 秒ごとに書き、パネルが読む（動いているか・エンジン・訳している窓）
+//! - `preview.json`: パネルが出している見本の窓。`{"hwnd": 1234, "shown": 出した時刻（ミリ秒）}`、hwnd が 0 なら出していない。
+//!   kasane は、出している間だけその窓に重ねて訳す（ホットキーでは選べない窓のための入り口）
 //!
 //! 書くときは一時ファイルに書いてから置き換える（読む側が書きかけを読まないように）。
 
@@ -77,6 +79,13 @@ pub fn engine() -> Option<String> {
 pub fn command() -> Option<(u64, String)> {
     let v = read("command.json")?;
     Some((v["id"].as_u64()?, v["cmd"].as_str()?.to_string()))
+}
+
+/// パネルが出している見本の窓（窓, 出した番号）。出していなければ None。
+pub fn preview() -> Option<(isize, u64)> {
+    let v = read("preview.json")?;
+    let hwnd = v["hwnd"].as_i64()?;
+    (hwnd != 0).then(|| (hwnd as isize, v["shown"].as_u64().unwrap_or(0)))
 }
 
 /// いまの時刻（UNIX 秒）。
@@ -355,6 +364,42 @@ impl Fit {
     }
 }
 
+/// 札の設定（`shape = "slip"` のとき。`slip_tone` = auto / dark / light、`slip_opacity` = 0.2〜0.95）。
+fn slip_from(v: &Value) -> crate::look::ground::Slip {
+    use crate::look::ground::{Slip, SlipTone};
+    let d = Slip::default();
+    Slip {
+        tone: v["slip_tone"].as_str().and_then(SlipTone::from_name).unwrap_or(d.tone),
+        opacity: v["slip_opacity"]
+            .as_f64()
+            .filter(|o| o.is_finite())
+            .map(|o| (o.clamp(0.2, 0.95) * 100.0).round() as u8)
+            .unwrap_or(d.opacity),
+    }
+}
+
+/// 翻訳待ちの印の形（設定 `pending_style`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingStyle {
+    /// 文の下の細い線（いままでどおり）
+    Bar,
+    /// 文に重ねる、角の丸い薄い矩形（look/veil.rs）
+    Veil,
+    /// 文に重ねる、文字の幅ぴったりの角のある薄い札（縁なし。look/veil.rs）
+    Slip,
+}
+
+impl PendingStyle {
+    pub fn from_name(s: &str) -> Option<PendingStyle> {
+        match s {
+            "bar" => Some(PendingStyle::Bar),
+            "veil" => Some(PendingStyle::Veil),
+            "slip" => Some(PendingStyle::Slip),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub mode: Mode,
@@ -366,8 +411,14 @@ pub struct Options {
     pub style: Style,
     pub shape: Shape,
     pub motion: Motion,
-    /// 翻訳を待っている文の下に線を出す
+    /// 翻訳を待っている文に印を出す
     pub pending: bool,
+    /// 待ちの印の形（下線か、文に重ねる薄い矩形か）
+    pub pending_style: PendingStyle,
+    /// 薄い矩形の色（黒寄り・白寄り・Windows に従う・その逆・地になじむ）
+    pub pending_tone: crate::look::veil::ToneSetting,
+    /// 薄い矩形の色を地の明るさで選ぶ（中くらいの明るさは `pending_tone`）
+    pub pending_tone_auto: bool,
     /// 訳の文字の大きさ（元の文字に対する比率。1.0 が標準）
     pub scale: f32,
     /// 和文の em を小さくして、英字と見かけの高さを近づける（明示的に選んだときだけ）。
@@ -384,8 +435,8 @@ pub struct Options {
     pub right_click_without_focus: bool,
     /// 自作の検出器 K2（NPU）で、窓全体の OCR が読み落とした英語の行を見つけて読み直す（M8。NPU が無ければ何もしない）
     pub k2: bool,
-    /// UI Automation で窓の文字を読む（切ると OCR だけで読む: UIA が遅いアプリや、UIA の文字の位置がずれるアプリ用。
-    /// 標準は入）
+    /// UI Automation で窓の文字を読む（切ると OCR だけで読む）。標準は切: 誤った文字や位置を返すアプリが多く、
+    /// 読み取りの待ち時間も増えるので、使うときだけ入れる
     pub uia: bool,
     /// 小さな動きも追う: 字が変わって見えた訳ごとに、縦横 ±4 px の中で、描いたときの画素といちばん合う所（動いていない
     /// 所も含む）を選んで、そこへずらす（端数の位置で揺れるメニュー・ゲームの字を、隠さずに 1 px 単位で追う）。標準は入
@@ -451,6 +502,9 @@ pub struct Options {
     /// 読む言語（`source_lang`: en / ko / zh-Hans / zh-Hant / auto。標準は en。試験的。lang.rs）。OCR の言語と、翻訳器に
     /// 渡す元の言語。英語のほかは K2・R1 を使わず OCR だけで読む
     pub source_lang: crate::lang::SourceLang,
+    /// 読み上げソフト（ナレーター・NVDA）に重ねの窓の字を UIA で出す（`screen_reader*`。標準は切。プライベートの間・
+    /// チャットのアプリでは入りでも出さない: screen_reader.rs）
+    pub screen_reader: crate::screen_reader::Options,
 }
 
 /// 学習の組（窓の絵と読み取りの答え）を、端末の中に貯めるか（M3.5）。
@@ -534,13 +588,16 @@ impl Default for Options {
             shape: Shape::Soft,
             motion: Motion::Smooth,
             pending: true,
+            pending_style: PendingStyle::Bar,
+            pending_tone: crate::look::veil::ToneSetting::Dark,
+            pending_tone_auto: false,
             scale: 1.0,
             match_original_size: false,
             inline_color: false,
             capture: false,
             prefetch: true,
             k2: true,
-            uia: true,
+            uia: false,
             fine_motion: true,
             occlusion: true,
             w1_collect: false,
@@ -567,6 +624,7 @@ impl Default for Options {
             private: false,
             follow: false,
             source_lang: crate::lang::SourceLang::default(),
+            screen_reader: crate::screen_reader::Options::default(),
         }
     }
 }
@@ -642,10 +700,14 @@ pub fn options_from(v: Option<&Value>) -> Options {
         shape: match v["shape"].as_str() {
             Some("rect") => Shape::Rect,
             Some("brush") => Shape::Brush,
+            Some("slip") => Shape::Slip(slip_from(&v)),
             _ => d.shape,
         },
         motion: v["motion"].as_str().and_then(Motion::from_name).unwrap_or(d.motion),
         pending: v["pending"].as_bool().unwrap_or(d.pending),
+        pending_style: v["pending_style"].as_str().and_then(PendingStyle::from_name).unwrap_or(d.pending_style),
+        pending_tone: v["pending_tone"].as_str().and_then(crate::look::veil::ToneSetting::from_name).unwrap_or(d.pending_tone),
+        pending_tone_auto: v["pending_tone_auto"].as_bool().unwrap_or(d.pending_tone_auto),
         scale: v["scale"].as_f64().map(|s| (s as f32).clamp(0.6, 1.5)).unwrap_or(d.scale),
         match_original_size: v["match_original_size"].as_bool().unwrap_or(d.match_original_size),
         capture: v["capture"].as_bool().unwrap_or(d.capture),
@@ -691,6 +753,7 @@ pub fn options_from(v: Option<&Value>) -> Options {
         private: v["private"].as_bool().unwrap_or(d.private),
         follow: v["follow"].as_bool().unwrap_or(d.follow),
         source_lang: v["source_lang"].as_str().and_then(crate::lang::SourceLang::parse).unwrap_or(d.source_lang),
+        screen_reader: crate::screen_reader::Options::from_settings(v, process_list(&v["screen_reader_apps"])),
     }
 }
 
@@ -705,6 +768,71 @@ pub fn save_mode(mode: Mode) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_pending_mark_stays_a_bar_unless_the_veil_is_chosen() {
+        use crate::look::veil::ToneSetting as Tone;
+        let d = options_from(None);
+        assert!(d.pending && d.pending_style == PendingStyle::Bar);
+        assert_eq!((d.pending_tone, d.pending_tone_auto), (Tone::Dark, false));
+        let o = options_from(Some(&json!({"pending_style": "veil", "pending_tone": "light", "pending_tone_auto": true})));
+        assert_eq!((o.pending_style, o.pending_tone, o.pending_tone_auto), (PendingStyle::Veil, Tone::Light, true));
+        for (name, want) in [
+            ("system", Tone::System),
+            ("system_inverse", Tone::SystemInverse),
+            ("blend", Tone::Blend),
+        ] {
+            assert_eq!(options_from(Some(&json!({"pending_tone": name}))).pending_tone, want);
+        }
+        let bad = options_from(Some(&json!({"pending_style": "glass", "pending_tone": "auto"})));
+        assert_eq!((bad.pending_style, bad.pending_tone), (PendingStyle::Bar, Tone::Dark));
+        assert_eq!(PendingStyle::from_name("bar"), Some(PendingStyle::Bar));
+        assert_eq!(PendingStyle::from_name("veil"), Some(PendingStyle::Veil));
+        assert_eq!(PendingStyle::from_name("slip"), Some(PendingStyle::Slip));
+        let o = options_from(Some(&json!({"pending_style": "slip"})));
+        assert_eq!(o.pending_style, PendingStyle::Slip);
+    }
+
+    #[test]
+    fn the_slip_ground_is_opt_in_and_reads_its_tone_and_opacity() {
+        use crate::look::ground::{Slip, SlipTone};
+        // 標準は今のまま（柔らかい縁）。札の設定だけあっても形は変わらない
+        assert_eq!(options_from(None).shape, Shape::Soft);
+        assert_eq!(options_from(Some(&json!({"slip_tone": "dark"}))).shape, Shape::Soft);
+        assert_eq!(options_from(Some(&json!({"shape": "slip"}))).shape, Shape::Slip(Slip::default()));
+        let o = options_from(Some(&json!({"shape": "slip", "slip_tone": "light", "slip_opacity": 0.8})));
+        assert_eq!(o.shape, Shape::Slip(Slip { tone: SlipTone::Light, opacity: 80 }));
+        // 幅の外は端へ、変な値は標準へ
+        let o = options_from(Some(&json!({"shape": "slip", "slip_tone": "red", "slip_opacity": 3.0})));
+        assert_eq!(o.shape, Shape::Slip(Slip { tone: SlipTone::Auto, opacity: 95 }));
+        let o = options_from(Some(&json!({"shape": "slip", "slip_opacity": 0.0})));
+        assert_eq!(o.shape, Shape::Slip(Slip { tone: SlipTone::Auto, opacity: 20 }));
+    }
+
+    #[test]
+    fn screen_reader_is_opt_in_and_reads_its_apps() {
+        use crate::screen_reader::{Say, Text};
+        assert!(!options_from(None).screen_reader.on);
+        assert!(!options_from(Some(&json!({}))).screen_reader.on);
+        let o = options_from(Some(&json!({
+            "screen_reader": true,
+            "screen_reader_text": "both",
+            "screen_reader_say": "off",
+            "screen_reader_apps": ["C:\\Games\\Game.exe", "other"]
+        })));
+        assert!(o.screen_reader.on);
+        assert_eq!((o.screen_reader.text, o.screen_reader.say), (Text::Both, Say::Off));
+        assert_eq!(o.screen_reader.apps, ["game.exe", "other"]);
+        // 既存の `uia`（ほかのアプリを読む）とは別の設定
+        assert!(!o.uia);
+    }
+
+    #[test]
+    fn uia_is_opt_in() {
+        assert!(!options_from(None).uia);
+        assert!(!options_from(Some(&json!({}))).uia);
+        assert!(options_from(Some(&json!({"uia": true}))).uia);
+    }
 
     #[test]
     fn inline_color_is_opt_in_and_accepts_the_panel_setting() {

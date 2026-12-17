@@ -26,7 +26,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM}
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionTarget,
-    IDCompositionVisual2, IDCompositionVisual3,
+    IDCompositionVisual2, IDCompositionVisual3, DCOMPOSITION_OPACITY_MODE_LAYER,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::geom::{self, Rect};
 use crate::gfx::{rgba, Corner, Gfx};
 use crate::look::render::Painted;
+use crate::look::veil::{Tone, VeilArt};
 use crate::panel::{Mode, Motion};
 
 /// メインのスレッドへ: 知らせ（Event）が届いている。
@@ -184,6 +185,13 @@ pub enum Cmd {
         y: i32,
         painted: Painted,
     },
+    /// 翻訳を待っている印（文に重ねる薄い矩形。ふわっと現れ、動かない。look/veil.rs）。`x`・`y` は矩形の左上。
+    Veil {
+        key: u64,
+        x: i32,
+        y: i32,
+        art: Box<VeilArt>,
+    },
     /// 下の画素が変わった（スクロール・書き換え）ので隠す / 確かめ終わったので戻す。
     Pause {
         key: u64,
@@ -220,6 +228,15 @@ pub enum Cmd {
     /// 前の訳の地は不透明のまま残し、和文だけを同じ長さで薄くする（地も一緒に薄くすると、途中で原文が透けた）
     Retire {
         key: u64,
+    },
+    /// 読み上げソフトに出す・出さないと、出す字（screen_reader.rs。`on` が偽なら窓口を UIA から切り離す）。
+    Expose {
+        on: bool,
+        lines: Vec<crate::screen_reader::Line>,
+    },
+    /// 新しく出た字を、読み上げソフトに知らせる（UIA のお知らせ。出していなければ何もしない）。
+    Say {
+        text: String,
     },
 }
 
@@ -268,6 +285,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_POINTERACTIVATE => LRESULT(PA_NOACTIVATE as isize),
+        // 読み上げソフトに字を出している間だけ、UIA の窓口を返す（screen_reader.rs）
+        WM_GETOBJECT => match crate::screen_reader::on_get_object(h, w, l) {
+            Some(r) => r,
+            None => DefWindowProcW(h, m, w, l),
+        },
         _ => DefWindowProcW(h, m, w, l),
     }
 }
@@ -464,6 +486,7 @@ fn run(
         }
     }
     STATE.with(|s| s.borrow_mut().take()); // DComp を先に手放す
+    crate::screen_reader::release(ov);
     unsafe {
         let _ = DestroyWindow(ov);
     }
@@ -1120,6 +1143,41 @@ impl Pair {
     }
 }
 
+/// 待ちの薄い矩形の層（色ごと）。薄さは親（`group`）にまとめてかけるので、矩形が重なった所も 1 枚分の濃さ。
+/// 縁（白・1 px 広い）を `pair.grounds` に奥へ、矩形を `pair.texts` に手前へ積むので、縁は外周にだけ残る。
+struct VeilLayer {
+    _group: IDCompositionVisual2,
+    pair: Pair,
+}
+
+impl VeilLayer {
+    fn new(dcomp: &IDCompositionDesktopDevice, parent: &IDCompositionVisual2, tone: Tone) -> Result<Self> {
+        unsafe {
+            let group = dcomp.CreateVisual()?;
+            // 子をまとめて合成してから薄くする（子ごとに薄くすると、重なった所が濃くなる）
+            group.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)?;
+            group.cast::<IDCompositionVisual3>()?.SetOpacity2(tone.opacity())?;
+            parent.AddVisual(&group, false, None)?;
+            let pair = Pair::new(dcomp, &group, &group)?;
+            Ok(VeilLayer { _group: group, pair })
+        }
+    }
+}
+
+/// Windows の「アニメーション効果」が入っているか（切っていれば、待ちの印は動かさない）。読めなければ入っているとみなす。
+fn animations_on() -> bool {
+    let mut on = windows::core::BOOL(1);
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut _ as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || on.as_bool()
+}
+
 /// 訳の背景を保持し、和文と同じ位置・不透明度で動かす。
 struct Layers {
     ground: IDCompositionVisual2,
@@ -1209,7 +1267,7 @@ fn desired(b: &BlockVisual, mode: Mode) -> (bool, bool) {
             (on, false)
         }
         Kind::Note { .. } => (true, b.hovered),
-        Kind::Pending => (true, false),
+        Kind::Pending | Kind::Veil { .. } => (true, false),
     }
 }
 
@@ -1234,8 +1292,8 @@ fn keep_rects(cut: Rect, w: i32, h: i32) -> Vec<Rect> {
 
 /// 見せるべき状態に合わせる（`seconds` 秒でフェード。0 ならすぐ）。変えたら true。Commit は呼び出し側。
 fn sync(dcomp: &IDCompositionDesktopDevice, b: &mut BlockVisual, mode: Mode, seconds: f64) -> bool {
-    if matches!(b.kind, Kind::Pending) {
-        return false; // 待ちの線は自分で明滅している
+    if matches!(b.kind, Kind::Pending | Kind::Veil { .. }) {
+        return false; // 待ちの印は自分で明滅・フェードしている
     }
     let (want, chip) = desired(b, mode);
     let peek = want && b.peek && matches!(b.kind, Kind::Translation);
@@ -1284,6 +1342,8 @@ enum Kind {
     Note { chip: IDCompositionVisual2, chip3: IDCompositionVisual3, _surface: IDCompositionSurface, x: i32, y: i32 },
     /// 翻訳待ちの線: 乗せても何もしない
     Pending,
+    /// 翻訳待ちの薄い矩形: 乗せても何もしない。`tone` の層（`State::veils`）に置く。縁があれば `layers` の地にある
+    Veil { tone: Tone },
 }
 
 /// 四隅の括弧 1 つ。
@@ -1302,6 +1362,8 @@ struct State {
     root3: IDCompositionVisual3,
     /// 訳を載せる層（地と和文）と、括弧を載せる層（括弧が手前）
     blocks_layer: Pair,
+    /// 待ちの薄い矩形の層（黒寄り・白寄り。ふつうの訳より手前、はみ出した訳より奥）
+    veils: [VeilLayer; 2],
     /// 下にはみ出した訳の層（ふつうの訳より手前、吹き出しより奥）
     top_layer: Pair,
     /// 吹き出しの層（訳より手前）
@@ -1385,8 +1447,12 @@ impl State {
             root3.SetOpacity2(0.0).map_err(err)?;
             target.SetRoot(&root).map_err(err)?;
             // (false, None) = 兄弟の一番手前。(true, None) だと一番奥に入る（DComp の仕様）。奥から: ふつうの訳の
-            // 地・和文、はみ出した訳の地・和文、吹き出し、括弧
+            // 地・和文、待ちの薄い矩形（黒寄り・白寄り）、はみ出した訳の地・和文、吹き出し、括弧
             let blocks_layer = Pair::new(&gfx.dcomp, &root, &root).map_err(err)?;
+            let veils = [
+                VeilLayer::new(&gfx.dcomp, &root, Tone::Dark).map_err(err)?,
+                VeilLayer::new(&gfx.dcomp, &root, Tone::Light).map_err(err)?,
+            ];
             let top_layer = Pair::new(&gfx.dcomp, &root, &root).map_err(err)?;
             let notes_layer = gfx.dcomp.CreateVisual().map_err(err)?;
             let corners_layer: IDCompositionVisual3 = gfx.dcomp.CreateVisual().and_then(|v| v.cast()).map_err(err)?;
@@ -1400,6 +1466,7 @@ impl State {
                 _root: root,
                 root3,
                 blocks_layer,
+                veils,
                 top_layer,
                 notes_layer,
                 corners_layer,
@@ -1517,6 +1584,11 @@ impl State {
                         eprintln!("待ちの印を出せません: {e}");
                     }
                 }
+                Cmd::Veil { key, x, y, art } => {
+                    if let Err(e) = self.veil(key, x, y, &art) {
+                        eprintln!("待ちの印を出せません: {e}");
+                    }
+                }
                 Cmd::Pause { key, paused } => self.pause(key, paused),
                 Cmd::Cut { key, cut } => {
                     if let Err(e) = self.cut(key, cut) {
@@ -1559,6 +1631,8 @@ impl State {
                 }
                 Cmd::Remove { key } => self.remove(key),
                 Cmd::Retire { key } => self.retire(key),
+                Cmd::Expose { on, lines } => crate::screen_reader::expose(self.ov, on, lines),
+                Cmd::Say { text } => crate::screen_reader::say(&text),
             }
         }
         self.sweep();
@@ -1878,14 +1952,18 @@ impl State {
             visual.SetContent(&surface)?;
             visual.SetOffsetX2(x as f32)?;
             visual.SetOffsetY2(y as f32)?;
-            let anim = self.gfx.dcomp.CreateAnimation()?;
-            let half = 0.6;
-            for i in 0..50 {
-                let (from, to) = if i % 2 == 0 { (0.25f32, 0.9f32) } else { (0.9, 0.25) };
-                anim.AddCubic(i as f64 * half, from, ((to - from) as f64 / half) as f32, 0.0, 0.0)?;
+            if animations_on() {
+                let anim = self.gfx.dcomp.CreateAnimation()?;
+                let half = 0.6;
+                for i in 0..50 {
+                    let (from, to) = if i % 2 == 0 { (0.25f32, 0.9f32) } else { (0.9, 0.25) };
+                    anim.AddCubic(i as f64 * half, from, ((to - from) as f64 / half) as f32, 0.0, 0.0)?;
+                }
+                anim.End(50.0 * half, 0.6)?;
+                visual3.SetOpacity(&anim)?;
+            } else {
+                visual3.SetOpacity2(0.6)?; // アニメーション効果を切っているので明滅しない
             }
-            anim.End(50.0 * half, 0.6)?;
-            visual3.SetOpacity(&anim)?;
             self.blocks_layer.texts.AddVisual(&visual, false, None)?;
             let hover = Rect::default();
             self.blocks.insert(
@@ -1915,10 +1993,75 @@ impl State {
         Ok(())
     }
 
+    /// 翻訳待ちの薄い矩形を出す（左上 `x`・`y`）。絵は 1 回だけ貼り、現れる動きは DComp に任せる（毎コマ描き直さない）。
+    /// 縁は 1 px 左上にずらした子に置き、矩形と同じ位置で動く入れ物に入れる（`Move` でも縁と矩形がずれない）。
+    fn veil(&mut self, key: u64, x: i32, y: i32, art: &VeilArt) -> Result<()> {
+        self.remove_now(key);
+        let pair = &self.veils[art.tone as usize].pair;
+        let (rims, fills) = (pair.grounds.clone(), pair.texts.clone());
+        let animate = animations_on();
+        let surface = self.gfx.upload(art.w, art.h, &art.fill)?;
+        unsafe {
+            let visual = self.gfx.dcomp.CreateVisual()?;
+            let visual3: IDCompositionVisual3 = visual.cast()?;
+            visual.SetContent(&surface)?;
+            visual.SetOffsetX2(x as f32)?;
+            visual.SetOffsetY2(y as f32)?;
+            let layers = if art.rim.is_empty() {
+                None
+            } else {
+                let rim_surface = self.gfx.upload(art.w + 2, art.h + 2, &art.rim)?;
+                let ground = self.gfx.dcomp.CreateVisual()?;
+                let ground3: IDCompositionVisual3 = ground.cast()?;
+                ground.SetOffsetX2(x as f32)?;
+                ground.SetOffsetY2(y as f32)?;
+                let rim = self.gfx.dcomp.CreateVisual()?;
+                rim.SetContent(&rim_surface)?;
+                rim.SetOffsetX2(-1.0)?;
+                rim.SetOffsetY2(-1.0)?;
+                ground.AddVisual(&rim, false, None)?;
+                rims.AddVisual(&ground, false, None)?;
+                Some(Layers { ground, ground3, _surface: rim_surface })
+            };
+            fills.AddVisual(&visual, false, None)?;
+            for v in std::iter::once(&visual3).chain(layers.as_ref().map(|l| &l.ground3)) {
+                if animate {
+                    ease_in(&self.gfx.dcomp, v, crate::look::veil::FADE_IN_S)?;
+                } else {
+                    v.SetOpacity2(1.0)?;
+                }
+            }
+            self.blocks.insert(
+                key,
+                BlockVisual {
+                    visual,
+                    visual3,
+                    _surface: surface,
+                    layers,
+                    glide: Glide::rest((x as f32, y as f32)),
+                    x,
+                    y,
+                    hover: Rect::default(),
+                    hovered: false,
+                    hover_since: None,
+                    peek: false,
+                    peeking: false,
+                    paused: false,
+                    shown: true,
+                    chip_shown: false,
+                    top: false,
+                    container: 0,
+                    kind: Kind::Veil { tone: art.tone },
+                },
+            );
+        }
+        Ok(())
+    }
+
     /// 下の画素が変わった訳をすぐ隠す（ずれた所に訳が残らないように）/ 戻す。
     fn pause(&mut self, key: u64, paused: bool) {
         let Some(b) = self.blocks.get_mut(&key) else { return };
-        if b.paused == paused || matches!(b.kind, Kind::Pending) {
+        if b.paused == paused || matches!(b.kind, Kind::Pending | Kind::Veil { .. }) {
             return;
         }
         b.paused = paused;
@@ -1991,15 +2134,17 @@ impl State {
         let soft = crate::panel::options().fade_out;
         let Some(b) = self.blocks.remove(&key) else { return };
         log_motion(MotionEvent::Remove { t: crate::lag::now_100ns(), key });
-        if !soft || !b.shown || matches!(b.kind, Kind::Pending) {
+        let veil = matches!(b.kind, Kind::Veil { .. });
+        if !soft || !b.shown || matches!(b.kind, Kind::Pending) || (veil && !animations_on()) {
             return self.detach(&b);
         }
+        let seconds = if veil { crate::look::veil::FADE_OUT_S } else { BLOCK_FADE_OUT_S };
         let ground = b.layers.as_ref().map(|l| &l.ground3);
         let chip = if let Kind::Note { chip3, .. } = &b.kind { Some(chip3) } else { None };
         for v in std::iter::once(&b.visual3).chain(ground).chain(chip) {
-            let _ = fade(&self.gfx.dcomp, v, 1.0, 0.0, BLOCK_FADE_OUT_S);
+            let _ = fade(&self.gfx.dcomp, v, 1.0, 0.0, seconds);
         }
-        self.fading.push((Instant::now() + std::time::Duration::from_secs_f64(BLOCK_FADE_OUT_S), b));
+        self.fading.push((Instant::now() + std::time::Duration::from_secs_f64(seconds), b));
     }
 
     /// 置き換えで片付ける（`Cmd::Retire`）: 和文は新しい訳が現れるのと同じ長さで薄くし、地は不透明のまま、新しい訳が
@@ -2039,6 +2184,13 @@ impl State {
                 Kind::Note { chip, .. } => {
                     let _ = self.notes_layer.RemoveVisual(&b.visual);
                     let _ = self.notes_layer.RemoveVisual(chip);
+                }
+                Kind::Veil { tone } => {
+                    let pair = &self.veils[*tone as usize].pair;
+                    let _ = pair.texts.RemoveVisual(&b.visual);
+                    if let Some(l) = &b.layers {
+                        let _ = pair.grounds.RemoveVisual(&l.ground);
+                    }
                 }
                 _ => {
                     let _ = parent.texts.RemoveVisual(&b.visual);
@@ -2237,6 +2389,17 @@ fn make_layers(
         ground.SetContent(&surface)?;
         grounds.AddVisual(&ground, false, None)?;
         Ok(Layers { ground, ground3, _surface: surface })
+    }
+}
+
+/// visual の不透明度を 0 から 1 へ `seconds` 秒で、終わりほどゆっくり上げる（ふわっと現れる。Commit は呼び出し側）。
+fn ease_in(dcomp: &IDCompositionDesktopDevice, v: &IDCompositionVisual3, seconds: f64) -> Result<()> {
+    unsafe {
+        let anim = dcomp.CreateAnimation()?;
+        // o(t) = 2t/T - t²/T²（t = T で 1、傾き 0）
+        anim.AddCubic(0.0, 0.0, (2.0 / seconds) as f32, (-1.0 / (seconds * seconds)) as f32, 0.0)?;
+        anim.End(seconds, 1.0)?;
+        v.SetOpacity(&anim)
     }
 }
 

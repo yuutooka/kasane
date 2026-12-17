@@ -421,6 +421,7 @@ impl Renderer {
             blocks,
             // ファイルは英語の OCR で読む（韓国語・中国語の読みは窓の読み取りだけ。lang.rs）
             source: crate::lang::Source::En,
+            terms: Vec::new(),
         })?;
         let mut translated: HashMap<u32, (String, bool)> = HashMap::new();
         for (ids, ja, draft) in entries {
@@ -469,6 +470,7 @@ impl Renderer {
             context: false,
             blocks,
             source: crate::lang::Source::En,
+            terms: Vec::new(),
         })?;
         for (ids, ja, draft) in entries {
             for id in ids.into_iter().filter(|_| !draft) {

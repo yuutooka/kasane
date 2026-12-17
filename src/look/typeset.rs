@@ -286,6 +286,81 @@ fn best_breaks(
     Some((dp[k][p - 1], br))
 }
 
+/// 本文では途中の行の費用が最終行数によらない。始点 h を先頭から順にたどり、そこまでの
+/// 全行数の最安値を次の改行候補へ配る。区間の幅と費用は行数をまたいで一度だけ求める。
+/// 前提は非負の字幅、均等割りなし、句読点の加点なし（fill）。
+fn paragraph_breaks(
+    m: &Measure,
+    bps: &[usize],
+    n: usize,
+    kmax: usize,
+    maxw: f32,
+    nchars: &dyn Fn(usize, usize) -> usize,
+    mut visit: impl FnMut(usize, f32, Vec<usize>),
+) {
+    let mut pts = Vec::with_capacity(bps.len() + 2);
+    pts.push(0);
+    pts.extend_from_slice(bps);
+    pts.push(n);
+    let end = pts.len() - 1;
+    // cost[i * stride + j] は j 行で pts[i] まで組む最小費用。幅の表は作らない。
+    let stride = kmax + 1;
+    let mut cost = vec![f32::INFINITY; pts.len() * stride];
+    let mut from = vec![0; cost.len()];
+    cost[0] = 0.0;
+    for h in 0..end {
+        let prev = h * stride;
+        if cost[prev..prev + kmax].iter().all(|&c| c == f32::INFINITY) {
+            continue;
+        }
+        // 累積幅どうしの引き算では f32 の丸めが変わる。line_width と同じ始点から
+        // 左から足し、末尾の空白分は次の非空白が来るまで幅に含めない。
+        let mut sum = 0.0;
+        let mut width = 0.0;
+        for i in h + 1..=end {
+            for pos in pts[i - 1]..pts[i] {
+                sum += m.adv[pos];
+                if !m.ws[pos] {
+                    width = sum;
+                }
+            }
+            if width > maxw + 0.5 {
+                break;
+            }
+            let line = if i != end {
+                ((maxw - width) / maxw).powi(2)
+            } else if h > 0 && nchars(pts[h], n) <= 3 {
+                4.0
+            } else {
+                0.0
+            };
+            for j in 1..=kmax.min(h + 1) {
+                let next = i * stride + j;
+                let c = cost[prev + j - 1] + line;
+                // h は昇順。同点では best_breaks と同じく先の始点を残す。
+                if c < cost[next] {
+                    cost[next] = c;
+                    from[next] = h;
+                }
+            }
+        }
+    }
+    for k in 1..=kmax {
+        let c = cost[end * stride + k];
+        if c == f32::INFINITY {
+            continue;
+        }
+        let mut i = end;
+        let mut br = Vec::with_capacity(k - 1);
+        for j in (2..=k).rev() {
+            i = from[i * stride + j];
+            br.push(pts[i]);
+        }
+        br.reverse();
+        visit(k, c, br);
+    }
+}
+
 /// 割り付けの手ごとの重み（その手の費用に掛ける。1 が標準、小さいほど先に使い、大きいほど後に回す）。
 /// 設定の優先度（`priority_*`、−2〜+2）から 2^(−優先度)（panel::Fit::weights）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -319,7 +394,7 @@ pub fn fit(
     n0: usize,
     min_scale: f32,
 ) -> Result<Fit> {
-    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, false, &Weights::default())
+    fit_impl::<true>(dw, text, st, maxw, maxh, n0, min_scale, false, &Weights::default())
 }
 
 /// `fit`・`fit_bounded` の重み付き（縮める・行を増やすの費用に `weights` を掛ける）。
@@ -335,7 +410,7 @@ pub fn fit_weighted(
     bounded: bool,
     weights: &Weights,
 ) -> Result<Fit> {
-    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, bounded, weights)
+    fit_impl::<true>(dw, text, st, maxw, maxh, n0, min_scale, bounded, weights)
 }
 
 /// 移設先の箱では、字面だけでなく DirectWrite の行送り全体が収まる候補を選ぶ。
@@ -348,11 +423,12 @@ pub fn fit_bounded(
     n0: usize,
     min_scale: f32,
 ) -> Result<Fit> {
-    fit_impl(dw, text, st, maxw, maxh, n0, min_scale, true, &Weights::default())
+    fit_impl::<true>(dw, text, st, maxw, maxh, n0, min_scale, true, &Weights::default())
 }
 
+// 試験では PARAGRAPH_DP=false で従来の全探索と最終レイアウトまで比較する。
 #[allow(clippy::too_many_arguments)]
-fn fit_impl(
+fn fit_impl<const PARAGRAPH_DP: bool>(
     dw: &IDWriteFactory,
     text: &str,
     st: &Style,
@@ -393,7 +469,16 @@ fn fit_impl(
         .map(|&p| make_layout(dw, text, st, st.em, p, maxw).and_then(|l| measure(&l, n)))
         .collect::<Result<_>>()?;
     for &s in &scales {
+        let shrink = weights.shrink * 12.0 * (1.0 - s);
         for palt in [false, true] {
+            // 本文は行の費用が非負で、同点なら先に選んだ方が勝つ。見出しは句読点で
+            // 費用が下がるのでこの下限を使えない。palt の有無はそれぞれ判断する。
+            if PARAGRAPH_DP && st.fill && weights.wrap >= 0.0 {
+                let lower = if palt { shrink + 0.4 } else { shrink };
+                if best.as_ref().is_some_and(|b| lower >= b.0) {
+                    continue;
+                }
+            }
             let em = st.em * s;
             // advances scale linearly with the em size (natural rendering modes); the final layout re-checks
             let b = &base[palt as usize];
@@ -405,24 +490,30 @@ fn fit_impl(
             } else {
                 ((((maxh + 0.25 * em - em) / pitch).floor() as i64 + 1).max(1) as usize).min(8)
             };
-            for k in 1..=kmax {
-                // balance only centred blocks (headings, buttons); left/right-aligned text fills lines (user feedback c13, c20)
+            let mut consider = |k: usize, c: f32, br: Vec<usize>| {
+                let mut cost = shrink + c;
+                if palt {
+                    cost += 0.4;
+                }
+                if k > n0 {
+                    cost += weights.wrap * 1.5 * (k - n0) as f32;
+                }
+                if !st.fill {
+                    // 見出し・項目の名前は、少し縮めれば 1 行に収まるなら 1 行にする（0.95 倍の 1 行 > 等倍の 2 行）
+                    cost += weights.wrap * 0.5 * (k - 1) as f32;
+                }
+                // fewer lines than the original is fine (the caller centres the block vertically)
+                if best.as_ref().is_none_or(|b| cost < b.0) {
+                    best = Some((cost, s, palt, k, br));
+                }
+            };
+            if PARAGRAPH_DP && st.fill && m.adv.iter().all(|&a| a >= 0.0) {
+                paragraph_breaks(&m, &bps, n, kmax, maxw, &char_count, consider);
+            } else {
                 let balanced = st.align == Align::Center && !st.fill;
-                if let Some((c, br)) = best_breaks(&m, &bps, n, k, maxw, balanced, st.fill, &char_count, &prio) {
-                    let mut cost = weights.shrink * 12.0 * (1.0 - s) + c;
-                    if palt {
-                        cost += 0.4;
-                    }
-                    if k > n0 {
-                        cost += weights.wrap * 1.5 * (k - n0) as f32;
-                    }
-                    if !st.fill {
-                        // 見出し・項目の名前は、少し縮めれば 1 行に収まるなら 1 行にする（0.95 倍の 1 行 > 等倍の 2 行）
-                        cost += weights.wrap * 0.5 * (k - 1) as f32;
-                    }
-                    // fewer lines than the original is fine (the caller centres the block vertically)
-                    if best.as_ref().is_none_or(|b| cost < b.0) {
-                        best = Some((cost, s, palt, k, br));
+                for k in 1..=kmax {
+                    if let Some((c, br)) = best_breaks(&m, &bps, n, k, maxw, balanced, st.fill, &char_count, &prio) {
+                        consider(k, c, br);
                     }
                 }
             }
@@ -575,6 +666,102 @@ pub fn map_family(latin: &str, web: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paragraph_cost_and_breaks_match_each_line_count() {
+        // 空白の連続、幅ゼロのクラスタ、同点、0.5 px の許容幅、途中から足すと丸めが違う幅。
+        for adv in [vec![1.0; 12], vec![0.0; 12], vec![10.3, 9.2, 0.0, 0.1, 7.7, 0.1, 5.2, 0.0, 9.4, 0.3, 0.4, 6.1]] {
+            let n = adv.len();
+            let m = Measure { adv, ws: (0..n).map(|i| matches!(i, 2 | 3 | 4 | 9 | 11)).collect() };
+            for bps in [vec![], vec![2, 4, 7, 10], (1..n).collect()] {
+                for maxw in [0.5, 2.5, 4.5, 9.8, 19.0, 20.0, 55.0, 100.0] {
+                    let count = |a, b| b - a;
+                    let mut got = vec![None; 8];
+                    paragraph_breaks(&m, &bps, n, 8, maxw, &count, |k, c, br| got[k - 1] = Some((c.to_bits(), br)));
+                    for (i, result) in got.into_iter().enumerate() {
+                        let expected = best_breaks(&m, &bps, n, i + 1, maxw, false, true, &count, &|_| 0.0);
+                        assert_eq!(result, expected.map(|(c, br)| (c.to_bits(), br)), "{bps:?} {maxw} {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_same_fit(a: &Fit, b: &Fit) {
+        assert_eq!(a.text, b.text);
+        assert_eq!((a.palt, a.lines, a.overflow), (b.palt, b.lines, b.overflow));
+        let bits = |f: &Fit| [f.cost, f.scale, f.width, f.height, f.first_baseline].map(f32::to_bits);
+        assert_eq!(bits(a), bits(b));
+        // 描画に使う DirectWrite の各行・各ランの位置と大きさも比較する。
+        let positions = |f: &Fit| unsafe {
+            let mut len = 0;
+            let _ = f.layout.HitTestTextRange(0, u32::MAX / 2, 0.0, 0.0, None, &mut len);
+            let mut runs = vec![DWRITE_HIT_TEST_METRICS::default(); len as usize];
+            f.layout.HitTestTextRange(0, u32::MAX / 2, 0.0, 0.0, Some(&mut runs), &mut len).unwrap();
+            runs.iter()
+                .map(|r| (r.textPosition, r.length, [r.left, r.top, r.width, r.height].map(f32::to_bits)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(positions(a), positions(b));
+    }
+
+    #[test]
+    fn paragraph_fit_preserves_layout() {
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let weights = Weights { shrink: 0.35355338, wrap: 0.57434916, ..Weights::default() };
+        for align in [Align::Left, Align::Center, Align::Right] {
+            let st = Style {
+                latin: "Segoe UI".into(),
+                ja: "Yu Gothic UI".into(),
+                weight: 400,
+                italic: true,
+                em: 23.75,
+                align,
+                pitch: Some(34.25),
+                ja_scale: 1.0,
+                fill: true,
+            };
+            for (text, w, h, bounded) in [
+                ("「保存」したら、画面を閉じてください。次の章へ進みます。", 131.5, 180.0, false),
+                ("A12  あ　いう𠮷野家。か\u{3099}き（3,500円）…  ABC!  ", 148.25, 92.0, true),
+                ("一二三四五六七八九十一二三四五六七八九十", 95.0, 270.0, true),
+                ("VeryLongUnbreakableIdentifier", 4.0, 50.0, false),
+                ("短い文", 300.0, 2.0, true),
+            ] {
+                let old = fit_impl::<false>(&dw, text, &st, w, h, 2, 0.47, bounded, &weights).unwrap();
+                let new = fit_weighted(&dw, text, &st, w, h, 2, 0.47, bounded, &weights).unwrap();
+                assert_same_fit(&old, &new);
+            }
+        }
+    }
+
+    #[test]
+    fn skipping_uncompetitive_sizes_matches_exhaustive_search() {
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let mut st = Style {
+            latin: "Segoe UI".into(),
+            ja: "Yu Gothic UI".into(),
+            weight: 400,
+            italic: false,
+            em: 24.0,
+            align: Align::Left,
+            pitch: None,
+            ja_scale: 1.0,
+            fill: true,
+        };
+        for (text, w, h, shrink, wrap, fill) in [
+            ("一行に収まる", 320.0, 50.0, 0.0, 0.0, true), // 等費用でも先の倍率を残す
+            ("一二三四五六七八九十", 192.0, 40.0, 0.25, 4.0, true), // 縮めた方が安い
+            ("長い文章の最後に一字。", 104.5, 120.0, 1.0, -0.5, true),
+            ("短い句、次の句。最後の句。", 154.5, 110.0, 0.25, 0.25, false),
+        ] {
+            st.fill = fill;
+            let weights = Weights { shrink, wrap, ..Weights::default() };
+            let old = fit_impl::<false>(&dw, text, &st, w, h, 1, 0.5, false, &weights).unwrap();
+            let new = fit_weighted(&dw, text, &st, w, h, 1, 0.5, false, &weights).unwrap();
+            assert_same_fit(&old, &new);
+        }
+    }
 
     #[test]
     fn bounded_fit_includes_the_full_directwrite_line_height() {

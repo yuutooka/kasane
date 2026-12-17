@@ -276,6 +276,13 @@ impl Marian {
         Ok(values.into_iter().map(|ptr| Value { api: self.api, ptr }).collect())
     }
 
+    /// ブロック `text` を訳すとき翻訳器に渡す語片の数（文ごとの文末の印も。`translate` と同じに分ける。測る用）。
+    #[cfg(test)]
+    pub fn input_tokens(&self, text: &str) -> usize {
+        let body = text.split_once('\t').map_or(text, |(b, _)| b);
+        sentences(body).into_iter().filter(|s| !s.is_empty()).map(|s| self.ids(s).len()).sum()
+    }
+
     /// 語片の番号（文末の印つき）。
     fn ids(&self, sentence: &str) -> Vec<i64> {
         let mut ids: Vec<i64> =

@@ -800,6 +800,15 @@ impl Painter {
         });
         // A long accent can dominate the block-wide foreground estimator.
         let fg = runs.as_ref().map_or(fg, |(_, body)| body.map(f32::from));
+        // 札（shape = slip）: 札の黒・白と字の色（look/ground.rs `slip_colours`）。札が字との明暗の差を作るので、縁取りは付けない
+        let slip = match src.shape {
+            Shape::Slip(s) => Some((s, ground::slip_colours(s.tone, fg).0)),
+            _ => None,
+        };
+        let fg = match src.shape {
+            Shape::Slip(s) => ground::slip_colours(s.tone, fg).1,
+            _ => fg,
+        };
         let b = Block {
             w: src.w,
             h: src.h,
@@ -812,14 +821,23 @@ impl Painter {
             ja_cleartype: false,
             // 縁取りは OCR で読んだ字（ゲームの字幕など）だけ。見立てのままではなく、読みにくくなる組み合わせは付けず、
             // 太さは字の大きさで決める（look/outline.rs）。always は OCR 以外（UIA で読んだ字）にも付ける
-            outline: (src.ocr || src.outline == crate::panel::Outline::Always)
+            outline: (slip.is_none() && (src.ocr || src.outline == crate::panel::Outline::Always))
                 .then(|| outline::plan(src.outline, fg, st.outline.filter(|_| src.ocr), bg, sigma, em_ja))
                 .flatten()
                 .map(|(c, w)| (colour(c), w)),
             runs: runs.as_ref().map_or(&[], |(r, _)| &r[..]),
         };
         // 地の層: 消した絵を、選んだ形で切り抜く（四角なら和文の行の四角と、伸ばした訳の外接矩形も塗る）
-        let ja_boxes = if src.shape == Shape::Rect { block::line_boxes(&b)? } else { Vec::new() };
+        // 札は、和文の行ごとに文字の幅ぴったり（左右に 0.2 em、上下に少し）。地も札の四角を不透明にする（札の下に元の字や
+        // 生の画素が透けない）
+        let ja_boxes = match src.shape {
+            Shape::Rect => block::line_boxes(&b)?,
+            Shape::Slip(_) => {
+                let (pad_x, pad_y) = ((0.2 * em_ja).round().max(1.0) as usize, (0.06 * em_ja).round() as usize);
+                ground::slip_boxes(&block::line_boxes(&b)?, src.w, src.h, pad_x, pad_y)
+            }
+            _ => Vec::new(),
+        };
         let lines: Vec<Bx> = if src.boxes.is_empty() { vec![src.inner] } else { src.boxes.to_vec() };
         prof.mark("typeset");
         let shape = ground::shape(&ground::ShapeInput {
@@ -835,7 +853,10 @@ impl Painter {
             seed: src.seed,
         });
         prof.mark("shape");
-        let mut painted = self.draw(src.w as u32, src.h as u32, &b)?;
+        let mut painted = match slip {
+            Some((s, dark)) => self.draw_slip(src.w as u32, src.h as u32, &b, &ja_boxes, dark, s.opacity)?,
+            None => self.draw(src.w as u32, src.h as u32, &b)?,
+        };
         prof.mark("draw");
         painted.ground = ground::compose(&erased, &shape);
         prof.mark("compose");
@@ -933,6 +954,27 @@ impl Painter {
     /// 画面に出さないビットマップに描いて、CPU に読み戻す。
     fn draw(&self, w: u32, h: u32, b: &Block) -> Result<Painted> {
         self.render(w, h, |dc| block::paint(dc, b))
+    }
+
+    /// 札（shape = slip）: 角のある半透明の四角を敷いてから和文を描く（和文の層に一緒に入れるので、地を作り直しても
+    /// 札はそのまま）。四角は整数の px に、ぼかし無しで塗るので、角も辺もにじまない。縁は付けない。
+    fn draw_slip(&self, w: u32, h: u32, b: &Block, slips: &[Bx], dark: bool, opacity: u8) -> Result<Painted> {
+        let c = if dark { ground::SLIP_DARK } else { ground::SLIP_LIGHT };
+        let a = f32::from(opacity.clamp(20, 95)) / 100.0;
+        self.render(w, h, |dc| unsafe {
+            let fill = dc.CreateSolidColorBrush(
+                &rgba(f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, a),
+                None,
+            )?;
+            let mode = dc.GetAntialiasMode();
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            for &(x0, y0, x1, y1) in slips {
+                let rect = D2D_RECT_F { left: x0 as f32, top: y0 as f32, right: x1 as f32, bottom: y1 as f32 };
+                dc.FillRectangle(&rect, &fill);
+            }
+            dc.SetAntialiasMode(mode);
+            block::paint(dc, b)
+        })
     }
 
     /// Native glyph rasterization in a line's local frame. Ground is deliberately separate:
@@ -1774,7 +1816,8 @@ mod tests {
     }
 
     /// 見た目の確かめ用（KASANE_SHAPE_DUMP=フォルダ）: 暗いグラデーションの地の英語 2 行に、地の形ごとに和訳を
-    /// 重ねた絵を PPM で書く（shape_rect / shape_soft / shape_brush と、元の絵 shape_source）。
+    /// 重ねた絵を PPM で書く（shape_rect / shape_soft / shape_brush / shape_slip / shape_slip_light と、元の絵
+    /// shape_source）。
     #[test]
     #[ignore]
     fn shape_gallery() {
@@ -1807,7 +1850,14 @@ mod tests {
         write("shape_source", &px);
         let line_box = |y: usize| (20usize, y, 20 + 410, y + 26);
         let boxes = [line_box(30), line_box(64)];
-        for (shape, name) in [(Shape::Rect, "rect"), (Shape::Soft, "soft"), (Shape::Brush, "brush")] {
+        let slip_light = ground::Slip { tone: ground::SlipTone::Light, ..Default::default() };
+        for (shape, name) in [
+            (Shape::Rect, "rect"),
+            (Shape::Soft, "soft"),
+            (Shape::Brush, "brush"),
+            (Shape::Slip(ground::Slip::default()), "slip"),
+            (Shape::Slip(slip_light), "slip_light"),
+        ] {
             let src = Source {
                 pixels: &bgra,
                 w,
@@ -1844,6 +1894,13 @@ mod tests {
                 family: None,
             };
             let painted = p.paint(&src, "足を速めて彼を避けようとする。体力 -20").unwrap().unwrap();
+            if let Shape::Slip(s) = shape {
+                // 札: 字の無い所は札の濃さそのもの（ぼかしの途中の値が無い）。札の外は透明
+                let want = (f32::from(s.opacity) / 100.0 * 255.0).round() as u8;
+                let alphas: Vec<u8> = painted.pixels.chunks(4).map(|q| q[3]).collect();
+                assert!(alphas.iter().filter(|&&a| a.abs_diff(want) <= 1).count() > 1000, "{name}: 札が無い");
+                assert!(alphas.iter().all(|&a| a == 0 || a.saturating_add(1) >= want), "{name}: 札の縁がぼけている");
+            }
             // 地を重ね、その上に和文を重ねる（どちらも premultiplied）
             let over = |base: &[f32; 3], top: &[u8]| {
                 let a = top[3] as f32 / 255.0;

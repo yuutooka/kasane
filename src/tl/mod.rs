@@ -4,4 +4,5 @@
 pub mod jastyle;
 pub mod request;
 pub mod stream;
+pub mod terms;
 pub mod tmkey;

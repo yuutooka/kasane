@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::{k2, local, marian, net, ocr, panel, panel_path};
+use crate::{k2, keys, local, marian, ocr, panel, panel_path};
 
 fn line(ok: bool, name: &str, detail: impl AsRef<str>) {
     println!("{} {name}: {}", if ok { "[ok]" } else { "[--]" }, detail.as_ref());
@@ -70,16 +70,21 @@ pub fn run() -> i32 {
 
     let engine = panel::engine().unwrap_or_else(|| "（未設定: 初めての起動で決める）".into());
     println!("翻訳エンジン: {engine}");
-    let has = |k: &str| net::user_env(k).is_some();
-    for (label, ok) in [
-        ("DeepL の鍵（DEEPL_API_KEY）", has("DEEPL_API_KEY")),
+    // あれば読んだ所も添える（資格情報マネージャーが環境変数より先: keys.rs）
+    for (label, names) in [
+        ("DeepL の鍵（DEEPL_API_KEY）", &["DEEPL_API_KEY"][..]),
         (
             "Azure の鍵と地域（AZURE_TRANSLATOR_KEY・AZURE_TRANSLATOR_REGION）",
-            has("AZURE_TRANSLATOR_KEY") && has("AZURE_TRANSLATOR_REGION"),
+            &["AZURE_TRANSLATOR_KEY", "AZURE_TRANSLATOR_REGION"][..],
         ),
-        ("sarashina の鍵（SARASHINA_API_KEY）", has("SARASHINA_API_KEY")),
+        ("sarashina の鍵（SARASHINA_API_KEY）", &["SARASHINA_API_KEY"][..]),
     ] {
-        line(ok, label, if ok { "あり" } else { "なし" });
+        let found: Vec<_> = names.iter().map(|n| keys::source(n)).collect();
+        let ok = found.iter().all(Option::is_some);
+        let mut places: Vec<&str> = found.iter().flatten().map(|s| s.label()).collect();
+        places.dedup();
+        let detail = if ok { format!("あり（{}）", places.join("・")) } else { "なし".into() };
+        line(ok, label, detail);
     }
     line(
         local::light_ready(),

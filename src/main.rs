@@ -20,6 +20,7 @@ mod headless;
 mod inline_color;
 mod judge;
 mod k2;
+mod keys;
 mod lag;
 mod lang;
 mod learn;
@@ -29,6 +30,7 @@ mod look;
 mod map;
 mod marian;
 mod net;
+mod npu_churn;
 mod observe;
 mod ocr;
 mod overlay;
@@ -40,7 +42,9 @@ mod pipeline;
 mod probe;
 mod r1data;
 mod replay;
+mod screen_reader;
 mod selftest;
+mod snapshot;
 mod spell;
 mod stake;
 mod stake_keep;
@@ -49,6 +53,7 @@ mod stake_report;
 mod stake_scroll;
 mod stake_shadow;
 mod stake_synth;
+mod theme;
 #[allow(dead_code)]
 mod tl;
 mod tm;
@@ -74,6 +79,49 @@ const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_REFRESH: i32 = 2;
 const HOTKEY_MODE: i32 = 3;
 
+/// `kasane help`（`--help`・`-h` も）で出す使い方。知らないコマンドのときは標準エラーに出す。
+/// コマンドを足したら、ここにも足す（`config`・`render` は自分の `--help` で細かい使い方を出す）。
+const USAGE: &str = "\
+使い方: kasane [コマンド]
+
+よく使うもの:
+  kasane                          常駐して、ホットキーで選んだ窓に訳を重ねる
+  kasane --engine <名前>          エンジンを決めて常駐する（deepl・claude・sarashina・azure・local など。
+                                  無ければ操作パネルの設定）
+  kasane panel [--page <頁>]      操作パネルを開く（--godot で前の Godot のパネル）
+  kasane config <list|get|set|unset|path>   設定を見る・変える（kasane config --help）
+  kasane check                    この PC で動く用意ができているか（OCR・NPU・モデル・鍵・パネル）
+  kasane translate <エンジン> <英文>...     エンジンで訳してみる（英文 1 つが 1 ブロック）
+  kasane render <入力> <出力> [--engine 名前] [--settings JSON]   画像・動画を訳す（kasane render --help）
+  kasane help                     この使い方を出す（--help・-h も同じ）
+
+調べもの用:
+  kasane eval <build|read|label|score>      実画面の物差しを作る・読む・札を付ける・測る
+  kasane bench motion [--motion 方式] [--profile 形] [--runs N] [--json]   訳が窓に付いていく遅れを測る
+  kasane bench replay <フォルダ> [...]       残したコマを流して読み方を測る
+  kasane bench stakes <コマのフォルダ> [...] 杭の判定を測る
+  kasane stakes report [記録...] [--app 名前]   杭の影の記録から杭の行を出す
+  kasane probe <題名の一部> [--engine 名前] [--secs 15] [--out フォルダ] [--shot 秒]...   窓に重ねて動かし、決めた時刻の絵を残す
+  kasane shot <題名の一部> <ファイル.bmp>    窓の絵を BMP に残す
+  kasane clip [--fps 6] [--title 題名の一部]   Ctrl+Alt+J で、訳がおかしい所の前後を残す
+  kasane clips [--port N] [--no-open]        残した物を見て札を付けるページを開く
+  kasane judge                    残した物を、種類ごとの数と新しい順に出す
+  kasane judge <画面.bmp>         訳を重ねた画面の絵を、審判の規則で見る
+  kasane uia <題名の一部>         窓から UI Automation で読んだ文字を出す
+  kasane k2 <題名の一部|BMP>      窓の絵から K2（NPU）で文字の行を見つけて出す
+  kasane k2 bench [BMP] [--model ファイル] [--sessions 1,2] [--repeat N] [--all]   K2 の NPU の速さを測る
+
+開発用:
+  kasane selftest                 自前の窓で自動テスト
+  kasane selftest-capture [出力フォルダ]     自前の窓で取り込みと除外を確かめる
+  kasane selftest-target          試験に使う窓を出す
+  kasane replay-target <フォルダ> [--fps 30] [--loops 1] [...]   残したコマを映す窓
+  kasane w1 <t-2.bmp> <t-1.bmp> <t.bmp> [--dump 前置き]   3 枚の絵を W1（NPU）に流す
+  kasane npu-churn [--secs 120] [--threads 4] [--size 1280x720]   NPU（K2・R1・W1）を短命のスレッドから流し続ける（落ちないかの試し）
+  kasane r1data <一覧の txt> <出力フォルダ>  実画面から R1 の行の材料を集める
+  kasane above <題名の一部>       その窓の手前に開いている、同じアプリの窓を出す
+";
+
 fn main() {
     // ポータブル版: データの置き場所（exe の隣の data）を子のプロセス（操作パネル・llama-server）にも伝える
     if std::env::var_os("KASANE_HOME").is_none() {
@@ -92,8 +140,16 @@ fn main() {
         let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| matches!(a.as_str(), "help" | "--help" | "-h")) {
+        print!("{USAGE}");
+        std::process::exit(0);
+    }
     if args.first().is_some_and(|a| a == "render") {
         std::process::exit(headless::run(&args[1..]));
+    }
+    // NPU を動かす子のプロセス（k2/host.rs。kasane が自分で立てる）
+    if args.first().is_some_and(|a| a == "npu-host") {
+        std::process::exit(k2::host::serve(&args[1..]));
     }
     if let Err(e) = overlay::register_class() {
         eprintln!("オーバーレイの窓のクラスを登録できません: {e}");
@@ -133,6 +189,7 @@ fn main() {
         Some("uia") if args.len() == 2 => uia_dump(&args[1]),
         Some("judge") if args.len() == 2 => judge_file(&args[1]),
         Some("w1") => w1_file(&args[1..]),
+        Some("npu-churn") => npu_churn::run(&args[1..]),
         Some("clip") => clip::run(&args[1..]),
         Some("clips") => clip::serve(&args[1..]),
         Some("judge") => judge::report(),
@@ -140,15 +197,8 @@ fn main() {
         Some("k2") if args.len() == 2 => k2_dump(&args[1]),
         Some("translate") if args.len() >= 3 => translate_cli(&args[1], &args[2..]),
         Some(_) => {
-            eprintln!(
-                "使い方: kasane [--engine deepl|claude|sarashina|azure|local|local-npu|local-quality|local-light]   ホットキーで窓を選ぶ（既定は操作パネルの設定、無ければ deepl）\n\
-                 \x20      kasane selftest     自前の窓で自動テスト\n\
-                 \x20      kasane selftest-capture [出力フォルダ]   自前の窓で取り込みと除外を検証\n\
-                 \x20      kasane render <入力> <出力> [--engine 名前] [--settings ファイル]   画像・動画を訳す\n\
-                 \x20      kasane uia <題名>   題名にその文字を含む窓から UIA で読んだ文字を表示する\n\
-                 \x20      kasane k2 <題名>    題名にその文字を含む窓の文字の行を、K2（NPU）で見つけて表示する\n\
-                 \x20      kasane k2 bench [BMP] [--model ファイル] [--sessions 1,2] [--repeat N] [--all]   K2 の NPU の速さを測る"
-            );
+            eprintln!("分からない指定です: kasane {}\n", args.join(" "));
+            eprint!("{USAGE}");
             2
         }
     };
@@ -242,6 +292,7 @@ fn translate_cli(name: &str, texts: &[String]) -> i32 {
         kind: "desktop",
         context: true,
         source,
+        terms: Vec::new(),
         blocks: texts
             .iter()
             .enumerate()
@@ -926,7 +977,7 @@ const DEFAULT_ENGINE: &str = "deepl";
 /// local-light（鍵なしで訳せる。配る形に同梱する）、どちらも無ければ deepl（使えない理由を操作パネルに出し、訳さずに
 /// 動き続ける）。
 fn first_engine() -> String {
-    if net::user_env("DEEPL_API_KEY").is_some() {
+    if keys::get("DEEPL_API_KEY").is_some() {
         DEFAULT_ENGINE.into()
     } else if local::light_ready() {
         "local-light".into()
@@ -956,6 +1007,8 @@ struct App {
     auto: HashMap<isize, isize>,
     /// 前の見張りで見つけた、上に開いた窓（2 回続けて見えた窓だけに重ねる: 一瞬で消える窓に次々と重ねない）
     above_seen: Vec<isize>,
+    /// 重ねている見本の窓（操作パネルが出す英文の窓。panel::preview）と、パネルがそれを出した番号
+    preview: Option<(isize, u64)>,
 }
 
 /// `engine`: 起動のときに指定したエンジン（無ければ操作パネルの設定、それも無ければ DeepL）。
@@ -1032,6 +1085,7 @@ fn run_app(engine: Option<&str>) -> i32 {
         status_written: None,
         auto: HashMap::new(),
         above_seen: Vec::new(),
+        preview: None,
     };
     app.write_status(true);
     // 訳している窓の上で右ボタンをダブルクリックしても、やり直し（Ctrl+Alt+R と同じ）
@@ -1096,7 +1150,9 @@ impl App {
         if !on {
             return;
         }
-        let parents: Vec<isize> = targets.into_iter().filter(|t| !self.auto.contains_key(t)).collect();
+        // 見本の窓の上に開くのはパネルのメニューなどなので、見本の窓には付いていかない
+        let parents: Vec<isize> =
+            targets.into_iter().filter(|t| !self.auto.contains_key(t) && Some(*t) != self.preview.map(|p| p.0)).collect();
         let mut seen_now = Vec::new();
         for parent in parents {
             let ph = windows::Win32::Foundation::HWND(parent as *mut _);
@@ -1121,10 +1177,12 @@ impl App {
         self.above_seen = seen_now;
     }
 
-    /// やり直し（右ボタンのダブルクリック）: その窓を訳していれば、その窓だけ。
+    /// やり直し（右ボタンのダブルクリック）: その窓を訳していれば、その窓だけ。やり直す前に、その瞬間の状態と
+    /// 元の画面を残す（snapshot.rs。書き出しは別のスレッドで、やり直しを待たせない）。
     fn refresh_target(&mut self, target: isize) {
         if self.readers.targets().contains(&target) {
             println!("やり直します（右のダブルクリック）");
+            self.readers.snapshot(target);
             self.readers.refresh(target);
         }
     }
@@ -1136,6 +1194,45 @@ impl App {
         match under.filter(|h| targets.contains(h)) {
             Some(t) => self.readers.refresh(t),
             None => targets.into_iter().for_each(|t| self.readers.refresh(t)),
+        }
+    }
+
+    /// 見本の窓（操作パネルが出す英文の窓。設定を試すために本当に訳す）: パネルが出している間だけ重ね、消えたら外す。
+    /// パネルのプロセスの窓なので、ホットキーでは選べない（window_under_cursor が飛ばす）。入り口はここだけ。
+    /// パネルは窓を出すたびに番号を変えるので、隠してすぐ出した（その間に重ねが外れた）ときも重ね直す。
+    /// 重ねられなかったら、パネルが窓を出し直すまでやり直さない。
+    fn follow_preview(&mut self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+        let want = panel::preview().filter(|(w, _)| {
+            let h = HWND(*w as *mut _);
+            unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() }
+        });
+        if want == self.preview {
+            return;
+        }
+        if let Some((old, _)) = self.preview.take() {
+            let h = HWND(old as *mut _);
+            // 同じ窓を出し直しただけで、まだ重ねていればそのまま（下の is_on で止まる）
+            if want.map(|p| p.0) != Some(old) && self.overlays.is_on(h) {
+                self.overlays.stop(h);
+            }
+        }
+        self.preview = want;
+        let Some((w, _)) = want else { return };
+        let h = HWND(w as *mut _);
+        if self.overlays.is_on(h) {
+            return;
+        }
+        if let Err(why) = picker::check(h) {
+            println!("見本の窓には重ねられません: {why}");
+            return;
+        }
+        println!("見本の窓に重ねます");
+        self.names.insert(w, "見本の窓（操作パネル）".to_string());
+        self.overlays.start(h);
+        if let Some(feeder) = self.overlays.feeder(h) {
+            self.readers.start(h, feeder);
         }
     }
 
@@ -1185,6 +1282,7 @@ impl App {
     /// 操作パネルとのやり取り: 設定が変わったらエンジンを切り替え、頼みごとを実行し、状態を書く。
     fn tick(&mut self) {
         self.follow_popups();
+        self.follow_preview();
         // 切り替え中のエンジンの準備ができたか
         if let Some((name, rx)) = &self.switching {
             match rx.try_recv() {

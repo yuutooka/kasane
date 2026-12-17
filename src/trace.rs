@@ -76,6 +76,11 @@ pub struct Event {
 
 impl Event {
     fn to_json(&self) -> String {
+        self.to_value().to_string()
+    }
+
+    /// 1 行の JSON（trace.jsonl の行と同じ形。右ダブルクリックの記録 snapshot.rs にも入れる）。
+    pub fn to_value(&self) -> serde_json::Value {
         let mut v = json!({
             "t": self.t_ms,
             "app": self.app,
@@ -92,7 +97,7 @@ impl Event {
         if !self.detail.is_empty() {
             v["d"] = json!(self.detail);
         }
-        v.to_string()
+        v
     }
 }
 
@@ -209,8 +214,12 @@ pub fn record(
     let _ = t.tx.send(e);
 }
 
-/// 最近の記録（新しいものが後ろ）。
-#[allow(dead_code)] // 「調べる」表示（architecture-next §6）で使う
+/// 記録の時計（kasane が動き始めてからのミリ秒。記録の `t` と同じ）。記録を止めていれば 0。
+pub fn now_ms() -> u64 {
+    tracer().map_or(0, |t| t.start.elapsed().as_millis() as u64)
+}
+
+/// 最近の記録（新しいものが後ろ）。右ダブルクリックの記録（snapshot.rs）と「調べる」表示（architecture-next §6）で使う。
 pub fn recent(n: usize) -> Vec<Event> {
     tracer()
         .and_then(|t| t.recent.lock().ok().map(|r| r.iter().rev().take(n).rev().cloned().collect()))

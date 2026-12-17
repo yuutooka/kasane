@@ -10,7 +10,7 @@ public sealed partial class RecognitionPage : UserControl
         InitializeComponent();
         // 読む言語（本体の `source_lang`。src/lang.rs。韓国語・中国語は試験的）
         Bind.Choice(SourceLang, "source_lang", ["en", "ko", "zh-Hans", "zh-Hant", "auto"], "en");
-        Bind.Toggle(Uia, "uia", true);
+        Bind.Toggle(Uia, "uia", false);
         Bind.Toggle(K2, "k2", true);
         Bind.Toggle(ReadWhileMoving, "read_while_moving", false);
         Bind.Toggle(Prefetch, "prefetch", true);
