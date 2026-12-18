@@ -696,6 +696,9 @@ pub fn metrics(events: &[trace::Event], secs: f64) -> serde_json::Value {
         "show_ms": lag("show_ms"),
         "stalled_ms": sum("stalled_ms"),
         "painter_raised": sum("painter_raised"),
+        // 入力欄とパスワード欄の問い合わせ（設定 `protect_inputs`）の回数と 1 回の時間
+        "inputs": sum("inputs"),
+        "inputs_ms": lag("inputs_ms"),
     });
     serde_json::json!({
         "secs": (secs * 10.0).round() / 10.0,
@@ -791,8 +794,9 @@ pub fn bench(args: &[String]) -> i32 {
     let flag = |name: &str, base: bool| has(name) || (custom && base);
     let judge = has("--judge");
     crate::panel::set_options(crate::panel::Options {
-        // ゲームと同じ読み方: OCR だけ（試験用の窓に UIA で読める物は無い）
-        uia: false,
+        // ゲームと同じ読み方: OCR だけ（試験用の窓に UIA で読める物は無い）。入力欄の問い合わせ（`protect_inputs`）は
+        // 標準のまま入（配る版と同じ手間を測る。`--set protect_inputs=false` で切れる）
+        uia: Some(false),
         all_out: flag("--all-out", d.all_out),
         // --low-latency: 低遅延（lag.rs。全力も入る）
         low_latency: flag("--low-latency", d.low_latency),

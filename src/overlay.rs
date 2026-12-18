@@ -1343,7 +1343,7 @@ enum Kind {
     /// 翻訳待ちの線: 乗せても何もしない
     Pending,
     /// 翻訳待ちの薄い矩形: 乗せても何もしない。`tone` の層（`State::veils`）に置く。縁があれば `layers` の地にある
-    Veil { tone: Tone },
+    Veil { tone: Tone, started: Instant },
 }
 
 /// 四隅の括弧 1 つ。
@@ -2051,7 +2051,7 @@ impl State {
                     chip_shown: false,
                     top: false,
                     container: 0,
-                    kind: Kind::Veil { tone: art.tone },
+                    kind: Kind::Veil { tone: art.tone, started: Instant::now() },
                 },
             );
         }
@@ -2134,6 +2134,12 @@ impl State {
         let soft = crate::panel::options().fade_out;
         let Some(b) = self.blocks.remove(&key) else { return };
         log_motion(MotionEvent::Remove { t: crate::lag::now_100ns(), key });
+        // 現れかけの印を濃さ 1 から消すと一瞬光る。現れきるまではすぐ外す。
+        if let Kind::Veil { started, .. } = &b.kind {
+            if started.elapsed().as_secs_f64() < crate::look::veil::FADE_IN_S {
+                return self.detach(&b);
+            }
+        }
         let veil = matches!(b.kind, Kind::Veil { .. });
         if !soft || !b.shown || matches!(b.kind, Kind::Pending) || (veil && !animations_on()) {
             return self.detach(&b);
@@ -2185,7 +2191,7 @@ impl State {
                     let _ = self.notes_layer.RemoveVisual(&b.visual);
                     let _ = self.notes_layer.RemoveVisual(chip);
                 }
-                Kind::Veil { tone } => {
+                Kind::Veil { tone, .. } => {
                     let pair = &self.veils[*tone as usize].pair;
                     let _ = pair.texts.RemoveVisual(&b.visual);
                     if let Some(l) = &b.layers {

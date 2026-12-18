@@ -48,6 +48,7 @@ const BOOL_KEYS: &[&str] = &[
     "right_click_without_focus",
     "k2",
     "uia",
+    "protect_inputs",
     "fine_motion",
     "occlusion",
     "w1_collect",

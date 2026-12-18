@@ -199,19 +199,36 @@ impl UiaBlock {
 
 /// UIA を読む係（別のスレッド）。読み取りのスレッドは結果を待たずに見張りを続ける（UIA が 1 回 0.9 秒かかる窓で、
 /// 見張りが 15 秒のうち 11 秒止まり、訳が動く字に付いていかなかった: 7 Days、2026-10-31）。
+/// 文字を読む（`request`。設定 `uia`）ほかに、入力欄とパスワード欄の矩形だけを取る軽い問い合わせ（`request_inputs`。設定
+/// `protect_inputs`）も受ける。どちらも同じスレッドで順に答える。
 pub struct Worker {
-    jobs: std::sync::mpsc::Sender<(isize, Rect, bool, crate::lang::Source)>,
-    done: std::sync::mpsc::Receiver<(Rect, std::result::Result<Scan, String>, std::time::Duration)>,
+    jobs: std::sync::mpsc::Sender<Job>,
+    done: std::sync::mpsc::Receiver<Done>,
     /// 頼んで、まだ受け取っていない
     busy: bool,
     /// 届いて、まだ使っていない結果（読んだ窓の枠・結果・かかった時間）
     ready: Option<(Rect, std::result::Result<Scan, String>, std::time::Duration)>,
+    /// 入力欄の問い合わせを頼んで、まだ受け取っていない・届いてまだ使っていない答え
+    inputs_busy: bool,
+    inputs_ready: Option<(std::result::Result<Vec<(Rect, &'static str)>, String>, std::time::Duration)>,
+}
+
+/// 係への頼み。
+enum Job {
+    Scan(isize, Rect, bool, crate::lang::Source),
+    Inputs(isize, Rect),
+}
+
+/// 係の答え。
+enum Done {
+    Scan(Rect, std::result::Result<Scan, String>, std::time::Duration),
+    Inputs(std::result::Result<Vec<(Rect, &'static str)>, String>, std::time::Duration),
 }
 
 impl Worker {
     /// 係のスレッドを始める（その中で UIA を作る）。
     pub fn start() -> std::result::Result<Self, String> {
-        let (jobs, rx) = std::sync::mpsc::channel::<(isize, Rect, bool, crate::lang::Source)>();
+        let (jobs, rx) = std::sync::mpsc::channel::<Job>();
         let (tx, done) = std::sync::mpsc::channel();
         let (ok_tx, ok_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -227,34 +244,70 @@ impl Worker {
                         return;
                     }
                 };
-                for (h, frame, prefetch, source) in rx {
-                    SOURCE.with(|s| s.set(source));
+                for job in rx {
                     let t = Instant::now();
-                    let r = uia.scan_with_prefetch(HWND(h as *mut _), frame, prefetch).map_err(|e| e.to_string());
-                    if tx.send((frame, r, t.elapsed())).is_err() {
+                    let done = match job {
+                        Job::Scan(h, frame, prefetch, source) => {
+                            SOURCE.with(|s| s.set(source));
+                            let r =
+                                uia.scan_with_prefetch(HWND(h as *mut _), frame, prefetch).map_err(|e| e.to_string());
+                            Done::Scan(frame, r, t.elapsed())
+                        }
+                        Job::Inputs(h, frame) => {
+                            let r = uia.inputs(HWND(h as *mut _), frame).map_err(|e| e.to_string());
+                            Done::Inputs(r, t.elapsed())
+                        }
+                    };
+                    if tx.send(done).is_err() {
                         break;
                     }
                 }
             })
             .map_err(|e| e.to_string())?;
         ok_rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { jobs, done, busy: false, ready: None })
+        Ok(Self { jobs, done, busy: false, ready: None, inputs_busy: false, inputs_ready: None })
     }
 
     /// 読んでいなければ、窓 `h`（枠 `frame`）を読むよう頼む（待たない）。`source` は窓の読む言語（訳す文の決まり:
     /// `lang::source_line`）。
     pub fn request(&mut self, h: HWND, frame: Rect, prefetch: bool, source: crate::lang::Source) {
-        if !self.busy && self.ready.is_none() && self.jobs.send((h.0 as isize, frame, prefetch, source)).is_ok() {
+        if !self.busy
+            && self.ready.is_none()
+            && self.jobs.send(Job::Scan(h.0 as isize, frame, prefetch, source)).is_ok()
+        {
             self.busy = true;
+        }
+    }
+
+    /// 問い合わせていなければ、窓 `h`（枠 `frame`）の入力欄とパスワード欄の矩形を問い合わせる（待たない）。頼めたら true。
+    pub fn request_inputs(&mut self, h: HWND, frame: Rect) -> bool {
+        if self.inputs_busy || self.inputs_ready.is_some() || self.jobs.send(Job::Inputs(h.0 as isize, frame)).is_err()
+        {
+            return false;
+        }
+        self.inputs_busy = true;
+        true
+    }
+
+    /// 届いた答えを手元に移す。
+    fn drain(&mut self) {
+        while let Ok(d) = self.done.try_recv() {
+            match d {
+                Done::Scan(frame, r, took) => {
+                    self.busy = false;
+                    self.ready = Some((frame, r, took));
+                }
+                Done::Inputs(r, took) => {
+                    self.inputs_busy = false;
+                    self.inputs_ready = Some((r, took));
+                }
+            }
         }
     }
 
     /// 結果が届いているか（届いていれば手元に移す）。
     pub fn ready(&mut self) -> bool {
-        if let Ok(r) = self.done.try_recv() {
-            self.busy = false;
-            self.ready = Some(r);
-        }
+        self.drain();
         self.ready.is_some()
     }
 
@@ -266,6 +319,21 @@ impl Worker {
     pub fn take(&mut self) -> Option<(Rect, std::result::Result<Scan, String>, std::time::Duration)> {
         self.ready();
         self.ready.take()
+    }
+
+    /// 入力欄の問い合わせの答えが届いているか（届いていれば手元に移す）。
+    pub fn inputs_ready(&mut self) -> bool {
+        self.drain();
+        self.inputs_ready.is_some()
+    }
+
+    /// 入力欄の問い合わせの答え（矩形と種類・かかった時間）を受け取る。
+    #[allow(clippy::type_complexity)]
+    pub fn take_inputs(
+        &mut self,
+    ) -> Option<(std::result::Result<Vec<(Rect, &'static str)>, String>, std::time::Duration)> {
+        self.drain();
+        self.inputs_ready.take()
     }
 }
 
@@ -304,6 +372,9 @@ pub struct Uia {
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
     cond: IUIAutomationCondition,
+    /// 入力欄とパスワード欄だけを探す条件と、そのとき取る物（矩形・種類・パスワードか。名前は取らない）
+    inputs_cond: IUIAutomationCondition,
+    inputs_cache: IUIAutomationCacheRequest,
     mixed: windows::core::IUnknown,
     not_supported: windows::core::IUnknown,
 }
@@ -338,15 +409,46 @@ impl Uia {
                 });
             }
             let cond = uia.CreateAndCondition(&on_screen, &kinds.expect("WANTED is not empty"))?;
+            // 入力欄の問い合わせ: 見えている Edit か、パスワードの要素。答えは矩形と種類だけで、要素そのもの（相手の
+            // プロセスの中の物への参照）は作らせない（AutomationElementMode_None。数が多い窓でも軽く済ませる）
+            let edit =
+                uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0))?;
+            let password = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true))?;
+            let inputs_cond = uia.CreateAndCondition(&on_screen, &uia.CreateOrCondition(&edit, &password)?)?;
+            let inputs_cache = uia.CreateCacheRequest()?;
+            for p in [UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId] {
+                inputs_cache.AddProperty(p)?;
+            }
+            inputs_cache.SetAutomationElementMode(AutomationElementMode_None)?;
             let mixed = uia.ReservedMixedAttributeValue()?;
             let not_supported = uia.ReservedNotSupportedValue()?;
-            Ok(Self { uia, cache, cond, mixed, not_supported })
+            Ok(Self { uia, cache, cond, inputs_cond, inputs_cache, mixed, not_supported })
         }
     }
 
     /// 窓 `hwnd` の、`visible`（画面座標）に入っている文字を読む。
     pub fn scan(&self, hwnd: HWND, visible: Rect) -> Result<Scan> {
         self.scan_with_prefetch(hwnd, visible, false)
+    }
+
+    /// 窓 `hwnd` の、`visible`（画面座標）に入っている入力欄とパスワード欄の矩形と種類（"input" | "password"）。
+    /// 文字は読まない（名前も TextPattern も取らない。設定 `protect_inputs`: 読み取りの前に塗り、読んだ後も捨てる所）。
+    pub fn inputs(&self, hwnd: HWND, visible: Rect) -> Result<Vec<(Rect, &'static str)>> {
+        unsafe {
+            let root = self.uia.ElementFromHandle(hwnd)?;
+            let all = root.FindAllBuildCache(TreeScope_Subtree, &self.inputs_cond, &self.inputs_cache)?;
+            let n = all.Length()?;
+            let mut out = Vec::new();
+            for i in 0..n {
+                let e = all.GetElement(i)?;
+                let Some(kind) = input_kind(e.CachedControlType()?, e.CachedIsPassword()?.as_bool()) else { continue };
+                let r = rect_of(e.CachedBoundingRectangle()?);
+                if r.w > 0 && r.h > 0 && intersects(r, visible) {
+                    out.push((r, kind));
+                }
+            }
+            Ok(out)
+        }
     }
 
     /// `prefetch` なら、文書の見えている所のすぐ下の段落（8 つまで）も読む（スクロールする前に訳しておく）。
@@ -392,11 +494,10 @@ impl Uia {
             let mut masked: Vec<(Rect, &'static str)> = Vec::new();
             for e in &elements {
                 let kind = e.CachedControlType()?;
-                let password = e.CachedIsPassword()?.as_bool();
-                if password || kind == UIA_EditControlTypeId {
+                if let Some(input) = input_kind(kind, e.CachedIsPassword()?.as_bool()) {
                     let r = rect_of(e.CachedBoundingRectangle()?);
                     if r.w > 0 && r.h > 0 && intersects(r, visible) {
-                        masked.push((r, if password { "password" } else { "input" }));
+                        masked.push((r, input));
                     }
                     continue;
                 }
@@ -666,6 +767,17 @@ impl Uia {
     /// 「混ざっている」「対応していない」を表す特別な値か。
     fn is_special(&self, v: &VARIANT) -> bool {
         windows::core::IUnknown::try_from(v).is_ok_and(|u| u == self.mixed || u == self.not_supported)
+    }
+}
+
+/// 入力欄・パスワード欄なら、その種類（"input" | "password"。読まない・塗る所）。パスワードの要素は種類によらない。
+pub fn input_kind(kind: UIA_CONTROLTYPE_ID, password: bool) -> Option<&'static str> {
+    if password {
+        Some("password")
+    } else if kind == UIA_EditControlTypeId {
+        Some("input")
+    } else {
+        None
     }
 }
 
@@ -1054,6 +1166,16 @@ mod hint_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_boxes_and_password_boxes_are_inputs() {
+        assert_eq!(input_kind(UIA_EditControlTypeId, false), Some("input"));
+        // パスワード欄は Edit でも Edit でなくても（Web の独自部品）パスワード
+        assert_eq!(input_kind(UIA_EditControlTypeId, true), Some("password"));
+        assert_eq!(input_kind(UIA_CustomControlTypeId, true), Some("password"));
+        assert_eq!(input_kind(UIA_ButtonControlTypeId, false), None);
+        assert_eq!(input_kind(UIA_TextControlTypeId, false), None);
+    }
 
     #[test]
     fn filters_and_dedup() {

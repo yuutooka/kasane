@@ -3,7 +3,8 @@
 //! - 窓の絵 1 枚（PNG）と、その時刻の出どころごとの答え（UIA・OCR。混ぜない）・見た範囲・動き・入れ物を、
 //!   `%KASANE_HOME%\learn\<app>\<日付>\` に置く。モデル側の学び係が、タイルの切り方を決めて読む。
 //! - 端末の中だけ。文は入れない（指紋と字数だけ: 判定の記録と同じ）。
-//! - パスワード欄・入力欄は、保存の前に絵を塗りつぶす（`masked` にも書く）。
+//! - パスワード欄・入力欄は、保存の前に絵を塗りつぶす（`masked` にも書く）。その場所が分からない（設定 `protect_inputs` が
+//!   切・UIA の問い合わせの答えが無い・古い）ときは保存しない（`masked` が None）。
 //! - 設定で入れたときだけ動く（標準は切ってある）。チャットのアプリと、除外したアプリは貯めない。
 //! - 書き出し（PNG にする・上限を超えたら古い物から消す）は別のスレッド。読み取りのスレッドを止めない。
 use std::collections::{HashMap, HashSet};
@@ -37,10 +38,22 @@ impl Sampler {
     /// 今の欠片で貯めるか。貯めるなら理由（"first" / "new_scene" / "sample"）。画面が動いている間は貯めない
     /// （学習から外す組なので、はじめから貯めない）。
     pub fn due(&mut self, pieces: &[PieceId], moving: bool) -> Option<&'static str> {
+        let why = self.why(pieces, moving)?;
+        self.last = Some(Instant::now());
+        self.seen = pieces.iter().copied().collect();
+        Some(why)
+    }
+
+    /// `due` が貯めると答えるか（覚えは変えない）。
+    pub fn would_save(&self, pieces: &[PieceId], moving: bool) -> bool {
+        self.why(pieces, moving).is_some()
+    }
+
+    fn why(&self, pieces: &[PieceId], moving: bool) -> Option<&'static str> {
         if moving || pieces.is_empty() {
             return None;
         }
-        let why = match self.last {
+        Some(match self.last {
             None => "first",
             Some(t) if t.elapsed() >= EVERY => "sample",
             Some(t)
@@ -50,10 +63,7 @@ impl Sampler {
                 "new_scene"
             }
             _ => return None,
-        };
-        self.last = Some(Instant::now());
-        self.seen = pieces.iter().copied().collect();
-        Some(why)
+        })
     }
 }
 
@@ -67,7 +77,8 @@ pub struct Shot<'a> {
     pub bgra: &'a [u8],
     pub origin: (i32, i32),
     pub dpi: f32,
-    pub masked: &'a [(Rect, &'static str)],
+    /// 入力欄とパスワード欄（塗りつぶす）。None なら場所が分からない: 保存しない
+    pub masked: Option<&'a [(Rect, &'static str)]>,
     pub moving: bool,
     pub dirty_ratio: Option<f32>,
     pub since_ms: Option<u64>,
@@ -92,13 +103,20 @@ pub fn save(shot: &Shot, options: &crate::panel::Learn) {
     let day = crate::panel::today();
     let dir = crate::panel::dir().join("learn").join(safe(shot.app)).join(day);
     let stem = format!("{stamp}");
-    let mut bgra = shot.bgra.to_vec();
-    for (r, _) in shot.masked {
-        paint(&mut bgra, shot.w, shot.h, local(*r, shot.origin));
-    }
+    let Some(bgra) = masked_image(shot) else { return };
     let pair = pair(shot, &format!("f_{stem}.png"), stamp);
     let job = Job { dir, stem, w: shot.w, h: shot.h, bgra, json: pair.to_string(), cap: options.cap_mb * 1024 * 1024 };
     let _ = writer().send(job);
+}
+
+/// 保存する絵: 入力欄とパスワード欄を塗りつぶした写し。場所が分からなければ None（保存しない）。
+pub fn masked_image(shot: &Shot) -> Option<Vec<u8>> {
+    let masked = shot.masked?;
+    let mut bgra = shot.bgra.to_vec();
+    for (r, _) in masked {
+        paint(&mut bgra, shot.w, shot.h, local(*r, shot.origin));
+    }
+    Some(bgra)
 }
 
 /// 組の JSON（learn_pair/0.2）。座標は保存する絵の座標（左上が 0, 0）。
@@ -171,7 +189,7 @@ pub fn pair(shot: &Shot, file: &str, stamp: u64) -> Value {
         "frame": {"file": file, "w": shot.w, "h": shot.h, "dpi": shot.dpi, "capture": "wgc"},
         // タイルは窓の絵全体（学び係がタイルの切り方を決める）
         "tile": {"x": 0, "y": 0, "w": shot.w, "h": shot.h, "scale": 1.0, "mode": "native", "pad": [0, 0]},
-        "masked": shot.masked.iter().map(|(r, why)| json!({"quad": quad(*r), "why": why})).collect::<Vec<_>>(),
+        "masked": shot.masked.unwrap_or_default().iter().map(|(r, why)| json!({"quad": quad(*r), "why": why})).collect::<Vec<_>>(),
         "motion": {"moving": shot.moving, "dirty_ratio": shot.dirty_ratio, "since_ms": shot.since_ms},
         "looked": {
             "uia": shot.looked_uia.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
@@ -363,7 +381,7 @@ mod tests {
             bgra: &[],
             origin: (100, 200),
             dpi: 120.0,
-            masked: &masked,
+            masked: Some(&masked),
             moving: false,
             dirty_ratio: Some(0.02),
             since_ms: Some(900),
@@ -397,6 +415,53 @@ mod tests {
         assert_eq!(at(19, 1), 128);
         assert_eq!(at(14, 0), 0);
         assert_eq!(at(15, 2), 0);
+    }
+
+    #[test]
+    fn an_edit_box_and_a_password_box_are_painted_and_unknown_fields_are_not_saved() {
+        // 窓の絵（画面の (100, 200) が左上、40×20）。入力欄（左）とパスワード欄（右）の所に白い字がある
+        let (w, h) = (40u32, 20u32);
+        let bgra = vec![255u8; (w * h * 4) as usize];
+        let edit = Rect { x: 102, y: 204, w: 10, h: 6 };
+        let password = Rect { x: 120, y: 204, w: 12, h: 6 };
+        let masked = [(edit, "input"), (password, "password")];
+        let mut shot = Shot {
+            app: "app.exe",
+            why: "first",
+            w,
+            h,
+            bgra: &bgra,
+            origin: (100, 200),
+            dpi: 96.0,
+            masked: Some(&masked),
+            moving: false,
+            dirty_ratio: None,
+            since_ms: None,
+            looked_uia: vec![],
+            looked_ocr: vec![],
+            pieces: vec![],
+            containers: vec![],
+            chosen: vec![],
+        };
+        let img = masked_image(&shot).expect("場所が分かれば保存する");
+        let at = |x: u32, y: u32| img[((y * w + x) * 4) as usize];
+        // 入力欄・パスワード欄の中は塗り（128）、外は元のまま
+        assert_eq!((at(2, 4), at(11, 9)), (128, 128));
+        assert_eq!((at(20, 4), at(31, 9)), (128, 128));
+        assert_eq!((at(1, 4), at(15, 5), at(20, 10)), (255, 255, 255));
+        // 場所が分からなければ保存しない
+        shot.masked = None;
+        assert!(masked_image(&shot).is_none());
+    }
+
+    #[test]
+    fn would_save_matches_due_without_using_up_the_turn() {
+        let mut s = Sampler::new();
+        assert!(!s.would_save(&[1, 2], true));
+        assert!(s.would_save(&[1, 2], false));
+        assert!(s.would_save(&[1, 2], false), "覚えは変えない");
+        assert_eq!(s.due(&[1, 2], false), Some("first"));
+        assert!(!s.would_save(&[1, 2], false));
     }
 
     #[test]

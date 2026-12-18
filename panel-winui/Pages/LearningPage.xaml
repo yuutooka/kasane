@@ -15,7 +15,7 @@
             <TextBlock Style="{StaticResource PageLead}">
                 <Run Text="文字認識のモデルを育てるため、翻訳中のウィンドウの画像と読み取り結果を、この PC の中だけに保存します。" />
                 <LineBreak />
-                <Run Text="文章そのものは保存せず、入力欄とパスワード欄は塗りつぶしてから保存します。" />
+                <Run Text="文章そのものは保存しません。入力欄とパスワード欄は塗りつぶしてから保存し、その場所を確かめられないとき（文字認識の頁で「入力欄とパスワード欄を読まない」を切ったときを含む）は保存しません。" />
             </TextBlock>
             <c:SettingGroup>
                 <c:SettingRow Header="学習データを保存する" Description="保存先は %USERPROFILE%\.kasane\learn です。">

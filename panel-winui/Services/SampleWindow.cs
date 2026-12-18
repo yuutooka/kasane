@@ -82,6 +82,8 @@ public static class SamplePreview
             {
                 ["hwnd"] = hwnd.ToInt64(),
                 ["shown"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                // 本体は、窓がこのプロセスの物かを確かめてから重ねる（HWND は使い回されるので、番号だけでは別の窓のことがある）
+                ["pid"] = Environment.ProcessId,
             });
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

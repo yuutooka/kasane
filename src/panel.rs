@@ -5,8 +5,9 @@
 //! - `command.json`: パネルからの頼みごと。`{"id": 3, "cmd": "refresh"}`（refresh / clear_tm / quit）。
 //!   id が前と違うときだけ実行する
 //! - `status.json`: kasane が 1 秒ごとに書き、パネルが読む（動いているか・エンジン・訳している窓）
-//! - `preview.json`: パネルが出している見本の窓。`{"hwnd": 1234, "shown": 出した時刻（ミリ秒）}`、hwnd が 0 なら出していない。
-//!   kasane は、出している間だけその窓に重ねて訳す（ホットキーでは選べない窓のための入り口）
+//! - `preview.json`: パネルが出している見本の窓。`{"hwnd": 1234, "shown": 出した時刻（ミリ秒）, "pid": パネルのプロセス}`、
+//!   hwnd が 0 なら出していない。kasane は、出している間だけその窓に重ねて訳す（ホットキーでは選べない窓のための入り口）。
+//!   窓がパネルのプロセス（`kasane-panel`、書いてあれば `pid` も）の物でなければ使わない（main.rs の `follow_preview`）
 //!
 //! 書くときは一時ファイルに書いてから置き換える（読む側が書きかけを読まないように）。
 
@@ -81,11 +82,34 @@ pub fn command() -> Option<(u64, String)> {
     Some((v["id"].as_u64()?, v["cmd"].as_str()?.to_string()))
 }
 
-/// パネルが出している見本の窓（窓, 出した番号）。出していなければ None。
-pub fn preview() -> Option<(isize, u64)> {
-    let v = read("preview.json")?;
+/// パネルが出している見本の窓。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub hwnd: isize,
+    /// 出した番号（出すたびに変わる）
+    pub shown: u64,
+    /// 窓を出したパネルのプロセス（前のパネルは書いていない）
+    pub pid: Option<u32>,
+}
+
+/// パネルが出している見本の窓。出していなければ None。
+pub fn preview() -> Option<Preview> {
+    preview_from(&read("preview.json")?)
+}
+
+fn preview_from(v: &Value) -> Option<Preview> {
     let hwnd = v["hwnd"].as_i64()?;
-    (hwnd != 0).then(|| (hwnd as isize, v["shown"].as_u64().unwrap_or(0)))
+    let pid = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|p| *p != 0);
+    (hwnd != 0).then(|| Preview { hwnd: hwnd as isize, shown: v["shown"].as_u64().unwrap_or(0), pid })
+}
+
+/// 見本の窓として信じてよいか: 窓の持ち主がパネルのプロセス（`kasane-panel`）で、kasane 自身ではなく、パネルが
+/// pid を書いていればそれと同じ。HWND は使い回されるので、番号だけでは別のアプリの窓を指していることがある
+/// （パネルが落ちて preview.json が残った後など）。
+pub fn preview_owner_ok(owner_pid: u32, owner_exe: &str, own_pid: u32, claimed_pid: Option<u32>) -> bool {
+    let exe = owner_exe.to_ascii_lowercase();
+    let stem = exe.strip_suffix(".exe").unwrap_or(&exe);
+    owner_pid != 0 && owner_pid != own_pid && stem == "kasane-panel" && claimed_pid.is_none_or(|p| p == owner_pid)
 }
 
 /// いまの時刻（UNIX 秒）。
@@ -435,9 +459,13 @@ pub struct Options {
     pub right_click_without_focus: bool,
     /// 自作の検出器 K2（NPU）で、窓全体の OCR が読み落とした英語の行を見つけて読み直す（M8。NPU が無ければ何もしない）
     pub k2: bool,
-    /// UI Automation で窓の文字を読む（切ると OCR だけで読む）。標準は切: 誤った文字や位置を返すアプリが多く、
-    /// 読み取りの待ち時間も増えるので、使うときだけ入れる
-    pub uia: bool,
+    /// UI Automation で窓の文字を読む（切ると OCR だけで読む）。標準（None: 書いていない）は切: 誤った文字や位置を
+    /// 返すアプリが多く、読み取りの待ち時間も増えるので、使うときだけ入れる。ただし書いていなければ、窓の取り込みか OCR が
+    /// 使えない窓では UIA で読む（何も読めなくならないように。pipeline.rs の `read_plan`）。`false` と書けば読まない
+    pub uia: Option<bool>,
+    /// 入力欄とパスワード欄を守る（標準は入）: UIA の軽い問い合わせで場所だけを知り、OCR の前に塗り、読んだ文からも外し、
+    /// 学習の組の絵でも塗る。文字を読む `uia` とは別（pipeline/inputs.rs。docs/protect-inputs.md）
+    pub protect_inputs: bool,
     /// 小さな動きも追う: 字が変わって見えた訳ごとに、縦横 ±4 px の中で、描いたときの画素といちばん合う所（動いていない
     /// 所も含む）を選んで、そこへずらす（端数の位置で揺れるメニュー・ゲームの字を、隠さずに 1 px 単位で追う）。標準は入
     pub fine_motion: bool,
@@ -597,7 +625,8 @@ impl Default for Options {
             capture: false,
             prefetch: true,
             k2: true,
-            uia: false,
+            uia: None,
+            protect_inputs: true,
             fine_motion: true,
             occlusion: true,
             w1_collect: false,
@@ -658,6 +687,22 @@ pub fn stake_keep() -> bool {
     OPTIONS.read().is_ok_and(|o| o.stake_keep)
 }
 
+/// 設定 `uia`（書いていなければ None）。設定全体を写さずに読む。
+pub fn uia() -> Option<bool> {
+    OPTIONS.read().ok().and_then(|o| o.uia)
+}
+
+/// 切のときは設定の複製も前面の問い合わせも要らない。
+pub fn reader_options() -> Option<crate::screen_reader::Options> {
+    let o = OPTIONS.read().ok()?;
+    o.screen_reader.on.then(|| o.screen_reader.clone())
+}
+
+/// 設定 `protect_inputs`。
+pub fn protect_inputs() -> bool {
+    OPTIONS.read().map_or(true, |o| o.protect_inputs)
+}
+
 pub fn right_click_without_focus() -> bool {
     OPTIONS.read().is_ok_and(|o| o.right_click_without_focus)
 }
@@ -716,7 +761,8 @@ pub fn options_from(v: Option<&Value>) -> Options {
         right_click_without_focus: v["right_click_without_focus"].as_bool().unwrap_or(d.right_click_without_focus),
         inline_color: v["inline_color"].as_bool().unwrap_or(d.inline_color),
         k2: v["k2"].as_bool().unwrap_or(d.k2),
-        uia: v["uia"].as_bool().unwrap_or(d.uia),
+        uia: v["uia"].as_bool().or(d.uia),
+        protect_inputs: v["protect_inputs"].as_bool().unwrap_or(d.protect_inputs),
         fine_motion: v["fine_motion"].as_bool().unwrap_or(d.fine_motion),
         occlusion: v["occlusion"].as_bool().unwrap_or(d.occlusion),
         w1_collect: v["w1_collect"].as_bool().unwrap_or(d.w1_collect),
@@ -824,14 +870,42 @@ mod tests {
         assert_eq!((o.screen_reader.text, o.screen_reader.say), (Text::Both, Say::Off));
         assert_eq!(o.screen_reader.apps, ["game.exe", "other"]);
         // 既存の `uia`（ほかのアプリを読む）とは別の設定
-        assert!(!o.uia);
+        assert_eq!(o.uia, None);
     }
 
     #[test]
     fn uia_is_opt_in() {
-        assert!(!options_from(None).uia);
-        assert!(!options_from(Some(&json!({}))).uia);
-        assert!(options_from(Some(&json!({"uia": true}))).uia);
+        // 書いていない（None）と、切と書いた（Some(false)）を分ける: 書いていなければ、OCR が使えない窓では UIA で読む
+        assert_eq!(options_from(None).uia, None);
+        assert_eq!(options_from(Some(&json!({}))).uia, None);
+        assert_eq!(options_from(Some(&json!({"uia": false}))).uia, Some(false));
+        assert_eq!(options_from(Some(&json!({"uia": true}))).uia, Some(true));
+    }
+
+    #[test]
+    fn inputs_are_protected_by_default_apart_from_uia_reading() {
+        assert!(options_from(None).protect_inputs);
+        assert!(options_from(Some(&json!({"uia": false}))).protect_inputs);
+        assert!(!options_from(Some(&json!({"protect_inputs": false}))).protect_inputs);
+    }
+
+    #[test]
+    fn preview_needs_the_panel_process() {
+        let v = json!({"hwnd": 1234, "shown": 5, "pid": 77});
+        assert_eq!(preview_from(&v), Some(Preview { hwnd: 1234, shown: 5, pid: Some(77) }));
+        assert_eq!(preview_from(&json!({"hwnd": 0, "shown": 5})), None);
+        assert_eq!(preview_from(&json!({"hwnd": 9})).map(|p| p.pid), Some(None));
+        // パネルの窓で、書いた pid と同じ
+        assert!(preview_owner_ok(77, "kasane-panel.exe", 10, Some(77)));
+        assert!(preview_owner_ok(77, "Kasane-Panel.EXE", 10, None));
+        // HWND が使い回されて、別のアプリの窓になった
+        assert!(!preview_owner_ok(88, "notepad.exe", 10, Some(77)));
+        assert!(!preview_owner_ok(88, "notepad.exe", 10, None));
+        // パネルの別のプロセス（前のパネルの残り）・kasane 自身・持ち主が分からない
+        assert!(!preview_owner_ok(88, "kasane-panel.exe", 10, Some(77)));
+        assert!(!preview_owner_ok(10, "kasane-panel.exe", 10, None));
+        assert!(!preview_owner_ok(0, "", 10, None));
+        assert!(!preview_owner_ok(77, "kasane.exe", 10, Some(77)));
     }
 
     #[test]

@@ -8,10 +8,12 @@
 
 mod edge;
 mod edit;
+mod inputs;
 mod occlusion;
 mod painter;
 mod probe;
 mod snapshot_take;
+mod w2;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -388,6 +390,11 @@ impl DraftLane {
             .ok()?;
         Some(lane)
     }
+}
+
+/// 画面の字を PC の外へ送らないエンジンか（ローカルのエンジンと、試し用の mock・訳さない none）。
+fn keeps_text_here(engine: &str) -> bool {
+    crate::local::is_local(engine) || matches!(engine, "mock" | "none")
 }
 
 /// 下訳の係を付けるエンジンか（ネットの向こうの翻訳器。ローカルのエンジンは、そのものが速いか、自分で下訳を出す）。
@@ -874,8 +881,8 @@ struct OcrWorker {
 }
 
 impl OcrWorker {
-    /// 読む係を始める（OCR のエンジンはそのスレッドで作る）。英語の OCR が使えなければ None。
-    fn start() -> Option<Self> {
+    /// 読む係を始める（OCR のエンジンはそのスレッドで作る）。英語の OCR が使えなければ、その理由。
+    fn start() -> Result<Self, String> {
         let (tx, jobs) = std::sync::mpsc::channel::<OcrJob>();
         let (out, rx) = std::sync::mpsc::channel::<OcrDone>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::result::Result<String, String>>();
@@ -949,19 +956,19 @@ impl OcrWorker {
                     }
                 }
             })
-            .ok()?;
+            .map_err(|e| e.to_string())?;
         match ready_rx.recv() {
             Ok(Ok(language)) => {
                 if std::env::var_os("KASANE_DEBUG").is_some() {
                     eprintln!("  （OCR の言語: {language}）");
                 }
-                Some(Self { tx, rx, busy: false, done: None })
+                Ok(Self { tx, rx, busy: false, done: None })
             }
             Ok(Err(e)) => {
                 eprintln!("OCR を使えません: {e}");
-                None
+                Err(e)
             }
-            Err(_) => None,
+            Err(_) => Err("OCR の係が始まりませんでした".into()),
         }
     }
 
@@ -1007,6 +1014,46 @@ struct OcrPending {
     epoch: u64,
 }
 
+/// 窓ごとの、読み方についての知らせ（窓の取り込みや OCR が使えない・代わりに UIA で読んでいる）。status.json に出す
+/// （main.rs の `write_status`）。読み取りのスレッドが書き、終わるときに消す。
+static READ_NOTES: std::sync::LazyLock<Mutex<HashMap<isize, String>>> = std::sync::LazyLock::new(Default::default);
+
+fn set_read_note(target: isize, note: Option<&str>) {
+    if let Ok(mut notes) = READ_NOTES.lock() {
+        match note {
+            Some(n) => notes.insert(target, n.to_string()),
+            None => notes.remove(&target),
+        };
+    }
+}
+
+/// 読み方についての知らせ（窓, 知らせ）。窓の番号の順。
+pub fn read_notes() -> Vec<(isize, String)> {
+    let mut v: Vec<(isize, String)> =
+        READ_NOTES.lock().map(|n| n.iter().map(|(k, v)| (*k, v.clone())).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// 文字の読み方を決める: UI Automation で文字を読むか（設定 `uia`。書いていなければ None）と、状態に出す知らせ。
+/// 窓の取り込みか OCR が使えない窓では、OCR では何も読めない。`uia` を書いていなければ代わりに UIA で読み、`false` と
+/// 書いてあれば読まない（どちらも知らせる。前は既定のままだと、知らせずに何も訳さなかった）。
+fn read_plan(uia: Option<bool>, capture_err: Option<&str>, ocr_err: Option<&str>) -> (bool, Option<String>) {
+    let why = match (capture_err, ocr_err) {
+        (Some(c), _) => Some(format!("窓の取り込みを使えません（{c}）")),
+        (None, Some(o)) => Some(format!("OCR を使えません（{o}）")),
+        (None, None) => None,
+    };
+    match (uia, why) {
+        (on, None) => (on.unwrap_or(false), None),
+        (Some(true), Some(w)) => (true, Some(format!("{w}。UI Automation で読める文字だけを訳します"))),
+        (None, Some(w)) => (true, Some(format!("{w}。代わりに UI Automation で読みます（アプリが知らせる文字だけ）"))),
+        (Some(false), Some(w)) => {
+            (false, Some(format!("{w}。UI Automation で読む設定が切なので、この窓は訳せません（入れると読めます）")))
+        }
+    }
+}
+
 /// 窓ごとの読み取りのスレッドの一覧（メインのスレッドが持つ）。
 pub struct Readers {
     live: HashMap<isize, ReaderHandle>,
@@ -1026,9 +1073,12 @@ impl Readers {
         let (translator, tm, reply) = (self.translator.clone(), self.tm.clone(), tx.clone());
         let join = std::thread::Builder::new()
             .name("kasane-reader".into())
-            .spawn(move || match Reader::new(key, feeder, translator, tm, reply) {
-                Ok(mut r) => r.run(rx),
-                Err(e) => eprintln!("読み取りを始められません: {e}"),
+            .spawn(move || {
+                match Reader::new(key, feeder, translator, tm, reply) {
+                    Ok(mut r) => r.run(rx),
+                    Err(e) => eprintln!("読み取りを始められません: {e}"),
+                }
+                set_read_note(key, None);
             })
             .expect("failed to spawn the reader thread");
         self.live.insert(key, ReaderHandle { tx, join: Some(join) });
@@ -1075,6 +1125,7 @@ impl Readers {
                 let _ = j.join();
             }
         }
+        set_read_note(target, None);
     }
 }
 
@@ -1238,11 +1289,18 @@ struct Reader {
     harmonize_due: bool,
     /// 待ちの薄い矩形の色を、この窓の地の明るさで選ぶ（設定 `pending_tone_auto`。look/veil.rs）
     veil_tone: crate::look::veil::ToneChooser,
-    /// 窓の取り込み（使えなければ BitBlt で画面から読む）
+    /// 窓の取り込み（使えなければ OCR では読めない: `read_plan`）
     wgc: Option<WindowCapture>,
-    /// OCR（英語が入っていなければ無し）
-    /// OCR・K2・R1 を読む係（別のスレッド）
+    /// OCR・K2・R1 を読む係（別のスレッド。英語の OCR が入っていなければ無し）
     ocr: Option<OcrWorker>,
+    /// 窓の取り込み・OCR が使えなかった理由（`read_plan`）と、いま状態に出している知らせ
+    capture_err: Option<String>,
+    ocr_err: Option<String>,
+    read_note: Option<String>,
+    /// 入力欄とパスワード欄の覚え（設定 `protect_inputs`。pipeline/inputs.rs）と、問い合わせが答えない窓として
+    /// 読んでいるか（変わったら記録する）
+    guard: inputs::InputGuard,
+    inputs_unreachable: bool,
     /// 読む係に頼んで、まだ結果を使っていない 1 枚
     ocr_job: Option<OcrPending>,
     read_stakes: Vec<crate::stake_keep::ReadStake>,
@@ -1374,6 +1432,10 @@ struct Reader {
     tm_generation: Arc<AtomicU64>,
     /// 読み上げソフトに出している物（出しているか・木の中身。変わったときだけ重ねの窓へ送る: screen_reader.rs）
     sr_sent: (bool, Vec<crate::screen_reader::Line>),
+    sr_pending: Vec<u64>,
+    sr_checked: Option<Instant>,
+    sr_source: Vec<(u64, Rect, String, String)>,
+    sr_mode: Option<(crate::screen_reader::Text, Rect)>,
     /// 新しく出た字のうち、何を読み上げさせるかの見立て
     sr_brain: crate::screen_reader::Brain,
     /// UIA の読み取り（設定 `uia`）が見つけたパスワード欄（画面の座標）。重なる字は読み上げソフトに出さない
@@ -1391,16 +1453,30 @@ impl Reader {
         reply: Sender<ReaderMsg>,
     ) -> Result<Self, String> {
         let t = HWND(target as *mut _);
-        let uia = crate::uia::Worker::start()?;
+        let mut uia = crate::uia::Worker::start()?;
+        // 初回の照会は画面取り込み・OCR の準備に重ねる。位置が分かる前に画素を渡さない。
+        let mut guard = inputs::InputGuard::default();
+        if crate::panel::protect_inputs() && !crate::panel::uia().unwrap_or(false) {
+            if let Some(frame) = geom::frame_bounds(t) {
+                let focus = Self::focus_key(t);
+                let now = Instant::now();
+                if uia.request_inputs(t, frame) {
+                    guard.asked(now, frame, focus);
+                }
+            }
+        }
         let painter = painter::Painter::start(reply.clone())?;
-        let wgc = match WindowCapture::new(t) {
-            Ok(c) => Some(c),
+        let (wgc, capture_err) = match WindowCapture::new(t) {
+            Ok(c) => (Some(c), None),
             Err(e) => {
-                eprintln!("窓の取り込みを使えません（画面から読みます）: {e}");
-                None
+                eprintln!("窓の取り込みを使えません: {e}");
+                (None, Some(e.to_string()))
             }
         };
-        let ocr = OcrWorker::start();
+        let (ocr, ocr_err) = match OcrWorker::start() {
+            Ok(w) => (Some(w), None),
+            Err(e) => (None, Some(e)),
+        };
         let process = picker::process_name(t);
         let tm_generation = tm.lock().map(|tm| tm.generation()).unwrap_or_default();
         Ok(Self {
@@ -1422,6 +1498,11 @@ impl Reader {
             veil_tone: crate::look::veil::ToneChooser::default(),
             wgc,
             ocr,
+            capture_err,
+            ocr_err,
+            read_note: None,
+            guard,
+            inputs_unreachable: false,
             ocr_job: None,
             read_stakes: Vec::new(),
             motion_epoch: 0,
@@ -1498,6 +1579,10 @@ impl Reader {
             glossary: GlossaryCache::default(),
             tm_generation,
             sr_sent: (false, Vec::new()),
+            sr_pending: Vec::new(),
+            sr_checked: None,
+            sr_source: Vec::new(),
+            sr_mode: None,
             sr_brain: Default::default(),
             sr_password: Vec::new(),
             sr_front: Default::default(),
@@ -1571,7 +1656,13 @@ impl Reader {
     /// （出していた物も切る）。前面かどうかは、動きの審判と同じく根の窓どうしで比べる。
     fn sync_screen_reader(&mut self) {
         use crate::screen_reader as sr;
-        let o = crate::panel::options().screen_reader;
+        let Some(o) = crate::panel::reader_options() else {
+            self.sr_pending.clear();
+            if self.sr_sent.0 {
+                self.clear_reader();
+            }
+            return;
+        };
         let fg = unsafe { GetForegroundWindow() };
         let fg_root = unsafe { GetAncestor(fg, GA_ROOT) };
         let raw_front = fg_root == unsafe { GetAncestor(self.t, GA_ROOT) };
@@ -1600,48 +1691,75 @@ impl Reader {
                 self.map.placements.len(),
             )
         });
-        if !on && !self.sr_sent.0 {
+        if !on {
+            self.clear_reader();
             return;
         }
-        let lines = if on {
-            let frame = self.frame;
-            let password = &self.sr_password;
-            let items: Vec<sr::Item> = self
-                .map
-                .placements
-                .iter()
-                .filter(|s| !s.paused)
-                .filter(|s| {
-                    let at = abs_of(s.rel, frame);
-                    !password.iter().any(|p| {
-                        let c = clip(*p, at);
-                        c.w > 0 && c.h > 0
-                    })
-                })
+        if sr::hold_tree(&o, raw_front, front) {
+            self.sr_pending.clear();
+            return;
+        }
+        // 先に公開の可否を確かめ、まとめるのは木の作り直しだけ。
+        if self.sr_checked.is_some_and(|t| t.elapsed() < Duration::from_millis(16)) {
+            return;
+        }
+        self.sr_checked = Some(Instant::now());
+        let frame = self.frame;
+        let password = &self.sr_password;
+        let visible = self.map.placements.iter().filter(|s| {
+            !s.paused && !password.iter().any(|p| {
+                let c = clip(*p, abs_of(s.rel, frame));
+                c.w > 0 && c.h > 0
+            })
+        });
+        let mode = (o.text, frame);
+        let unchanged = self.sr_mode == Some(mode) && visible.clone()
+            .map(|s| (s.id, s.rel, s.text.as_str(), s.ja.as_str()))
+            .eq(self.sr_source.iter().map(|(id, r, src, ja)| (*id, *r, src.as_str(), ja.as_str())));
+        if !unchanged {
+            let items: Vec<_> = visible
                 .map(|s| sr::Item { id: s.id, original: &s.text, translation: &s.ja, rel: s.rel })
                 .collect();
-            sr::arrange(&items, o.text, (frame.x, frame.y))
-        } else {
-            Vec::new()
-        };
-        if on == self.sr_sent.0 && lines == self.sr_sent.1 {
-            return;
+            let lines = sr::arrange(&items, o.text, (frame.x, frame.y));
+            if !self.sr_sent.0 || lines != self.sr_sent.1 {
+                if !self.feeder.send(Cmd::Expose { on: true, lines: lines.clone() }) {
+                    return;
+                }
+                self.sr_sent = (true, lines);
+            }
+            self.sr_mode = Some(mode);
+            self.sr_source = items.iter()
+                .map(|i| (i.id, i.rel, i.original.to_owned(), i.translation.to_owned())).collect();
         }
-        if self.feeder.send(Cmd::Expose { on, lines: lines.clone() }) {
-            self.sr_sent = (on, lines);
+        for id in std::mem::take(&mut self.sr_pending) {
+            self.say_line(id, o.say);
         }
     }
 
-    /// 新しく出した字 `id` を、せりふらしければ読み上げソフトに知らせる（木に出している字だけ。見立ては
-    /// screen_reader.rs の `Brain`）。下訳から確定の訳への差し替えでは呼ばない（同じせりふを 2 回読まない）。
-    fn announce(&mut self, id: u64) {
-        self.sync_screen_reader();
-        if !self.sr_sent.0 {
-            return;
+    fn clear_reader(&mut self) {
+        self.sr_pending.clear();
+        self.sr_mode = None;
+        self.sr_checked = None;
+        self.sr_source.clear();
+        if self.sr_sent.0 && self.feeder.send(Cmd::Expose { on: false, lines: Vec::new() }) {
+            self.sr_sent = (false, Vec::new());
         }
+    }
+
+    fn announce(&mut self, id: u64) {
+        if let Some(o) = crate::panel::reader_options() {
+            let front = !o.auto || !o.front_only || unsafe {
+                GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(self.t, GA_ROOT)
+            };
+            if crate::screen_reader::allowed(&o, &self.app, crate::panel::private(), self.kind, front) {
+                self.sr_pending.push(id);
+            }
+        }
+    }
+
+    fn say_line(&mut self, id: u64, say: crate::screen_reader::Say) {
         let Some(line) = self.sr_sent.1.iter().find(|l| l.id == id) else { return };
         let Some(s) = self.map.placements.iter().find(|s| s.id == id) else { return };
-        let say = crate::panel::options().screen_reader.say;
         let cand = crate::screen_reader::Cand {
             role: s.role,
             original: &s.text,
@@ -1768,9 +1886,11 @@ impl Reader {
     fn tick(&mut self, next: &mut Instant) -> bool {
         // UIA・OCR の結果が届いた: 読み取りの続きを進める
         let uia_ready = self.uia.ready();
-        let ocr_ready = self.ocr.as_mut().is_some_and(OcrWorker::ready);
-        let needs_uia = (uia_ready || ocr_ready) && self.uia_rest.is_none() && crate::panel::options().uia;
-        if result_can_advance(needs_uia && uia_ready, needs_uia && self.uia.pending(), ocr_ready) {
+        let ocr_ready = self.mask_settled(self.frame) && self.ocr.as_mut().is_some_and(OcrWorker::ready);
+        let needs_uia = (uia_ready || ocr_ready) && self.uia_rest.is_none() && self.uia_reads();
+        // 入力欄のはじめの答えが届いた: 控えていた OCR をすぐ頼む（次の読み直しの回まで待たない）
+        let guard_ready = self.guard.first_pending() && self.uia.inputs_ready();
+        if guard_ready || result_can_advance(needs_uia && uia_ready, needs_uia && self.uia.pending(), ocr_ready) {
             if !self.scan() {
                 return false;
             }
@@ -2615,7 +2735,12 @@ impl Reader {
         let mut probed: Vec<(usize, Option<(i32, i32)>)> = Vec::new();
         let mut digit_frames = Vec::new();
         let mut edits = Vec::new();
+        let mut asked_w2 = false;
         let mut settled_back: Vec<usize> = Vec::new();
+        // 杭の段 2 の確かめ（`same_after_shift`）だけが通らなかった、近くに見つけたずれ（訳と、そのずれ）。字が描いたときと
+        // 同じに見えた訳（待っていた訳を戻す: `shift_grace`）
+        let mut refused_shift: Vec<(usize, (i32, i32))> = Vec::new();
+        let mut steady: Vec<usize> = Vec::new();
         // 出している訳を先に、隠している訳（見直す間・手前の物に隠れた訳）をあとに見る: 先に見る訳でこの回のずれが
         // 分かれば、隠している訳（多くは見えている範囲の外へ出ていった）は、そのずれで確かめるだけで済む（速い道）
         let order: Vec<usize> = (0..self.map.placements.len())
@@ -2647,14 +2772,20 @@ impl Reader {
             let known = frame_shifts.iter().rev().find(|(a, _)| *a == area).map(|&(_, d)| d);
             if let Some(d) = known.filter(|_| quick) {
                 let sample = sub_image(&s.sample, s.region, core);
-                if matches!(fit_at(img, abs_of(core, frame), &sample, area, d, (0, 0)), Some(Ok(()))) && stays(d) {
-                    pre_moves.push((i, d, false));
-                    changed.push(i);
-                    continue;
+                if matches!(fit_at(img, abs_of(core, frame), &sample, area, d, (0, 0)), Some(Ok(()))) {
+                    if stays(d) {
+                        pre_moves.push((i, d, false));
+                        changed.push(i);
+                        continue;
+                    }
+                    refused_shift.push((i, d));
                 }
             }
             let Some(px) = img.crop(abs_of(part, frame)) else { continue };
             let Some(c) = compare(s, &px, part, view) else { continue };
+            if !c.text_changed() {
+                steady.push(i);
+            }
             // 端の外にかかった訳で、見えている所の字が今の所で描いたときと同じ: 動いていない（同じ範囲のほかの訳が動いても、
             // 入れ物のずれで運ばない: pipeline/edge.rs。窓の端で切れた、止まっている帯の字など）
             if s.edge.is_some() && !c.text_changed() {
@@ -2671,11 +2802,15 @@ impl Reader {
                 let sample = sub_image(&s.sample, s.region, core);
                 let r = probe::probe_shift(img, abs_of(core, frame), &sample, area, true);
                 probed.push((i, r));
-                if let Some(d) = r.filter(|&d| stays(d)) {
-                    frame_shifts.push((area, d));
-                    pre_moves.push((i, d, true));
-                    changed.push(i);
-                    continue;
+                match r {
+                    Some(d) if stays(d) => {
+                        frame_shifts.push((area, d));
+                        pre_moves.push((i, d, true));
+                        changed.push(i);
+                        continue;
+                    }
+                    Some(d) => refused_shift.push((i, d)),
+                    None => {}
                 }
             }
             if s.zero_digit_frame.is_some() && !c.text_changed() {
@@ -2769,6 +2904,21 @@ impl Reader {
                     Some((0, 0)) => {
                         if o.k2 && self.k2_text.is_some() && needs_zero_digit_read(s, c) {
                             digit_frames.push((i, Some(img.id)));
+                        } else if self.ocr.is_some() && self.ocr_job.is_none() && !self.early
+                            && s.zero_digit_frame.is_none() && edits.is_empty() && known.is_none() && !asked_w2
+                        {
+                            // W2 can only corroborate a local exchange of strokes. Use
+                            // the normal 50 ms edit timer, fresh-read check and retry.
+                            if let Some(answer) = w2::check(s, &img.bgra, relative(img.bounds(), frame), view) {
+                                asked_w2 = true;
+                                trace::record(&self.app, img.id, Stage::Motion, "w2", s.id, "", Some(s.rel),
+                                    format!("us={} score={:?} local_edit={}", answer.elapsed.as_micros(),
+                                        answer.score, u8::from(answer.edit.is_some())));
+                                if let Some(edit::Evidence { area: r, chroma }) = answer.edit {
+                                    edits.push((i, Some((r, sub_image(&px, part, r), chroma))));
+                                    continue;
+                                }
+                            }
                         }
                         if s.held_at.is_some() {
                             settled_back.push(i);
@@ -2786,7 +2936,8 @@ impl Reader {
                         changed.push(i);
                         continue;
                     }
-                    _ => {}
+                    Some(d) => refused_shift.push((i, d)),
+                    None => {}
                 }
             }
             if !kept && c.text_changed() {
@@ -2839,6 +2990,9 @@ impl Reader {
                 && (kept || c.ground_changed() || (s.block.ocr && s.ink_light.changed(s.region, &px, part))) {
                 self.ground_due.push(s.id);
             }
+        }
+        for i in steady {
+            self.map.placements[i].shift_grace = None;
         }
         for (i, evidence) in edits {
             let s = &mut self.map.placements[i];
@@ -3008,8 +3162,11 @@ impl Reader {
                 let sample = sub_image(&s.sample, s.region, core);
                 // 他のラベルからのヒントが当たっただけでは、個体固有の候補と見なさない。
                 // ヒントで見つからなかった時だけ、候補自身の全探索を行う。
-                let hinted =
-                    hint.and_then(|h| find_shift(img, at, &sample, area, Some(h), false)).filter(|&d| stays(i, d));
+                let hinted_at = hint.and_then(|h| find_shift(img, at, &sample, area, Some(h), false));
+                let hinted = hinted_at.filter(|&d| stays(i, d));
+                if let (Some(d), None) = (hinted_at, hinted) {
+                    refused_shift.push((i, d));
+                }
                 // ほかの訳でずれが見つかっていれば（窓全体がそろって動いた分はヒントで見つかる）、近くだけを探す
                 let far = hint.is_none();
                 // 同じ入れ物のほかの訳と同じだけ動いたなら見えている範囲の外へ出ていく訳は、探さない（見えないから
@@ -3019,7 +3176,7 @@ impl Reader {
                 let full = missed < FULL_SEARCHES && !gone && lost < budget;
                 let started = Instant::now();
                 let d = hinted.or_else(|| {
-                    full.then(|| {
+                    let found = full.then(|| {
                         // 目印で当たりを付けてから（速い道で付けていれば、その結果。小さな箱は付けない）、見つからなければ
                         // いままでの探し方で
                         let known = probed.iter().find(|(j, _)| *j == i).map(|&(_, r)| r);
@@ -3032,8 +3189,12 @@ impl Reader {
                                 find_shift_until(img, at, &sample, area, None, true, far, Some(until))
                             })
                     })
-                    .flatten()
-                    .filter(|&d| stays(i, d))
+                    .flatten();
+                    let kept = found.filter(|&d| stays(i, d));
+                    if let (Some(d), None) = (found, kept) {
+                        refused_shift.push((i, d));
+                    }
+                    kept
                 });
                 if full && hinted.is_none() && d.is_none() {
                     lost += started.elapsed();
@@ -3314,6 +3475,19 @@ impl Reader {
                 }
                 continue;
             }
+            // 杭の段 2: 動いている訳で、近くに見つけたずれが確かめ（`same_after_shift`）だけ通らなかった。隠さずに
+            // その場で次の絵を待つ（揺れるメニューで 1〜2 px ずつ動く項目が端数の位置で 1〜4 フレーム通らず、隠しては
+            // 戻していた: 標準 + stake_keep で 28 秒に 146 回）。`GRACE_FOR` を過ぎてもまだ通らなければ、下で隠す
+            let refused = refused_shift.iter().filter(|(j, _)| *j == i).map(|&(_, d)| d);
+            if shifts[k].is_none() {
+                if let Some((dx, dy)) = grace_shift(o.stake_keep, leaving[k], s.moved_at, s.shift_grace, refused) {
+                    s.shift_grace.get_or_insert_with(Instant::now);
+                    self.w1_labels.push((s.id, crate::w1data::Label::Held));
+                    trace::record(&app, fno, Stage::Motion, "shift_grace", s.id, &s.text, Some(s.rel),
+                        format!("dx={dx} dy={dy}"));
+                    continue;
+                }
+            }
             s.held_at = None;
             // 隠す訳は、端の外の訳として運ぶのもやめる（入れ物のずれが分からない: 前どおり `leaving`）
             s.edge = None;
@@ -3418,6 +3592,9 @@ impl Reader {
             }
         }
         let Some(frame) = geom::frame_bounds(self.t) else { return true };
+        let reads_uia = self.uia_reads();
+        self.sync_read_note(reads_uia);
+        self.update_guard(frame, reads_uia);
         let prefetch = crate::panel::options().prefetch;
         // UIA は別のスレッドで読む: 届いていれば続きを進め、届いていなければ頼んで、届いたら（見張りの回に）続ける。
         // 何も読めない遅い窓は、空の結果が古くなるまで休ませて、その結果ですぐ進める
@@ -3425,8 +3602,10 @@ impl Reader {
         if self.uia_rest.as_ref().is_some_and(|(until, k)| Instant::now() >= *until || *k != key) {
             self.uia_rest = None;
         }
-        // UIA を切ってある（設定 `uia`）か、何も読めない遅い窓で休ませている: 空の結果ですぐ進める（OCR だけで読む）
-        let scanned = if self.uia_rest.is_some() || !crate::panel::options().uia {
+        // UIA で文字を読まない（設定 `uia`: `read_plan`）か、何も読めない遅い窓で休ませている: 空の結果ですぐ進める
+        // （OCR だけで読む。入力欄は `guard` の覚えで守る）
+        let real_scan = reads_uia && self.uia_rest.is_none();
+        let scanned = if !real_scan {
             Ok(crate::uia::Scan::default())
         } else {
             match self.uia.take() {
@@ -3450,7 +3629,7 @@ impl Reader {
                 }
             }
         };
-        let (mut blocks, documents, covered, masked, ahead) = match scanned {
+        let (mut blocks, documents, covered, scan_masked, ahead) = match scanned {
             Ok(s) => {
                 // UIA が遅い窓（Arc は 1 回 48 秒: research-2026-10-22-npu-cnn.md）を、あとで見える範囲だけの読み方に
                 // 切り替える材料にする
@@ -3481,10 +3660,24 @@ impl Reader {
         // 動きの段を先に通す: この回の絵で動いた訳をずらしてから、読んだ物と突き合わせる（先に突き合わせると、
         // 読み直しで見つかった行だけが動き、端で切れて読めなかった行が取り残されて隠れる）
         self.watch();
+        // 入力欄とパスワード欄: 文字を読む UIA が読んだ回はその答え（覚えにも入れる）、ほかは覚え（設定 `protect_inputs`）
+        let masked = if real_scan {
+            let focus = Self::focus_key(self.t);
+            self.guard.answer_from_scan(Instant::now(), frame, focus, &scan_masked);
+            scan_masked
+        } else if crate::panel::protect_inputs() || reads_uia {
+            self.guard.rects(frame)
+        } else {
+            Vec::new()
+        };
         let inputs: Vec<Rect> = masked.iter().map(|(r, _)| *r).collect();
         self.sr_password = masked.iter().filter(|(_, kind)| *kind == "password").map(|(r, _)| *r).collect();
         prof.mark("before_ocr");
-        self.read_ocr(&blocks, &documents, &covered, &inputs);
+        // 失敗・時間切れ・サイズ変更のあとも、未確認の画像を読み取りに渡さない（問い合わせが答えない窓は除く:
+        // `mask_settled`）。先に来た OCR の結果も、新しいマスクを確認してから取り込む。
+        if self.mask_settled(frame) {
+            self.read_ocr(&blocks, &documents, &covered, &inputs);
+        }
         // 同じ OCR 結果を再利用する回にも、確認済みの現在位置で地図と障害物を組み直す。
         let fno = self.frame_no();
         for anchor in self.read_stakes.iter().filter(|a| a.moved && !a.lost && a.frame_id == fno) {
@@ -3516,7 +3709,7 @@ impl Reader {
         // Do this before assigning pieces: the first OCR row can already account for the
         // painted paragraph in the one-to-one match below. Keep the raw rows as obstacles.
         blocks.retain(|b| !self.painted_wrap_tail(b));
-        // 欠片に番号を付ける（前の回と同じ物は同じ番号）。消えた・動いた欠片の待ちの線は片付ける
+        // 欠片に番号を付ける（前の回と同じ物は同じ番号）。消えた欠片の待ち印は片付ける
         let (bars, containers) = self.map.read(blocks, frame, self.scale);
         prof.mark("map_read");
         // OCR で読み直した回: OCR の欠片の、続けて読めた回数を数える（はじめての物は、辺りが止まっていたかも）。
@@ -3996,7 +4189,93 @@ impl Reader {
         true
     }
 
-    /// 学習の組を貯める（設定で入れたときだけ。learn.rs）。この回に読んだ物と、窓の取り込みの絵から。
+    /// UI Automation で文字を読むか（設定 `uia`。書いていなければ、窓の取り込みか OCR が使えない窓だけ: `read_plan`）。
+    fn uia_reads(&self) -> bool {
+        read_plan(crate::panel::uia(), self.capture_err.as_deref(), self.ocr_err.as_deref()).0
+    }
+
+    /// 読み方の知らせ（`read_plan`）を、状態に出している物と合わせる（設定が変わったときも）。
+    fn sync_read_note(&mut self, reads_uia: bool) {
+        let (_, note) = read_plan(crate::panel::uia(), self.capture_err.as_deref(), self.ocr_err.as_deref());
+        let note = note.or_else(|| self.inputs_note());
+        if note == self.read_note {
+            return;
+        }
+        if let Some(n) = &note {
+            println!("[{}] {n}", self.process);
+        }
+        let detail = format!("capture={} ocr={} uia={reads_uia}", self.capture_err.is_none(), self.ocr_err.is_none());
+        self.record(Stage::Read, "read_plan", 0, "", None, detail);
+        set_read_note(self.t.0 as isize, note.as_deref());
+        self.read_note = note;
+    }
+
+    /// 入力の焦点の目印（焦点のある窓と、窓が前面か）。変わったら入力欄を問い合わせ直す（pipeline/inputs.rs）。
+    fn focus_key(t: HWND) -> isize {
+        use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO};
+        unsafe {
+            let tid = GetWindowThreadProcessId(t, None);
+            let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            let focus =
+                if tid != 0 && GetGUIThreadInfo(tid, &mut info).is_ok() { info.hwndFocus.0 as isize } else { 0 };
+            let front = GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(t, GA_ROOT);
+            (focus << 1) ^ front as isize
+        }
+    }
+
+    /// 読み取りに画素を渡してよいか（設定 `protect_inputs`）: 窓の枠 `frame` で塗る所が分かっているか、問い合わせが
+    /// 答えない窓か（そのときは塗らずに読み、外へ送る依頼と学習の組を控える。`request`・`keep_for_learning`）。
+    fn mask_settled(&self, frame: Rect) -> bool {
+        !crate::panel::protect_inputs() || self.guard.known(frame, None) || self.guard.unreachable(Instant::now())
+    }
+
+    /// 問い合わせが答えない窓の知らせ（状態に出す。`sync_read_note`）。
+    fn inputs_note(&self) -> Option<String> {
+        if !crate::panel::protect_inputs()
+            || !self.guard.unreachable(Instant::now())
+            || self.guard.known(self.frame, None)
+        {
+            return None;
+        }
+        let why = "入力欄の位置を UI Automation で確かめられません（アプリが応答しないなど）";
+        Some(if keeps_text_here(self.translator.engine()) {
+            format!("{why}。入力欄も隠さずに手元のエンジンで訳します（学習用の画像は保存しません）")
+        } else {
+            format!("{why}。確かめられるまで、外部の翻訳器には送りません")
+        })
+    }
+
+    /// 入力欄とパスワード欄の覚えを進める: 届いた答えを入れ、要るときだけ問い合わせを頼む（待たない）。文字を読む
+    /// UIA（設定 `uia`）が動いていれば、その読みに入っているので問い合わせない。
+    fn update_guard(&mut self, frame: Rect, reads_uia: bool) {
+        if let Some((r, took)) = self.uia.take_inputs() {
+            self.lag.inputs(took);
+            if self.guard.first_pending() {
+                self.record(Stage::Read, "inputs_first", 0, "", None, format!("ms={}", took.as_millis()));
+            }
+            if let Err(e) = &r {
+                self.record(Stage::Read, "inputs_error", 0, "", None, format!("ms={} {e}", took.as_millis()));
+            }
+            self.guard.answer(r, took);
+        }
+        let now = Instant::now();
+        let unreachable = crate::panel::protect_inputs() && self.guard.unreachable(now);
+        if unreachable != self.inputs_unreachable {
+            self.inputs_unreachable = unreachable;
+            let code = if unreachable { "inputs_unreachable" } else { "inputs_back" };
+            self.record(Stage::Read, code, 0, "", None, format!("engine={}", self.translator.engine()));
+        }
+        if (reads_uia && self.uia_rest.is_none()) || !crate::panel::protect_inputs() {
+            return;
+        }
+        let focus = Self::focus_key(self.t);
+        if self.guard.due(now, frame, focus, self.changed_at).is_some() && self.uia.request_inputs(self.t, frame) {
+            self.guard.asked(now, frame, focus);
+        }
+    }
+
+    /// 学習の組を貯める（設定で入れたときだけ。learn.rs）。この回に読んだ物と、窓の取り込みの絵から。入力欄と
+    /// パスワード欄の場所が分からない（`protect_inputs` が切・問い合わせの答えがまだ・古い・失敗した）ときは貯めない。
     fn keep_for_learning(&mut self, masked: &[(Rect, &'static str)]) {
         let options = crate::panel::options().learn;
         if !options.on || options.excludes(&self.app) {
@@ -4004,6 +4283,14 @@ impl Reader {
         }
         let ids: Vec<PieceId> = self.map.pieces.iter().map(|p| p.id).collect();
         let moving = !self.settled();
+        if !self.sampler.would_save(&ids, moving) {
+            return;
+        }
+        if !self.guard.known(self.frame, self.changed_at) {
+            // 塗る所が分からない: 保存しない（次の回に分かるよう、間を待たずに問い合わせ直す）
+            self.guard.hurry();
+            return;
+        }
         let Some(why) = self.sampler.due(&ids, moving) else { return };
         let Some(img) = self.wgc.as_ref().and_then(|c| c.last()) else { return };
         let frame = self.frame;
@@ -4021,7 +4308,7 @@ impl Reader {
             bgra: &img.bgra,
             origin: img.origin,
             dpi: self.scale * 96.0,
-            masked,
+            masked: Some(masked),
             moving,
             dirty_ratio,
             since_ms: self.changed_at.map(|t| t.elapsed().as_millis() as u64),
@@ -4044,6 +4331,14 @@ impl Reader {
     /// 訳の無いブロックを、画面の文脈といっしょに翻訳に頼む。`misses` の先頭 `visible` 個が見えている物、残りは
     /// 先に訳しておく物（長さの目安を付けない）。
     fn request(&mut self, misses: Vec<UiaBlock>, visible: usize) {
+        // 再依頼（下訳・翻訳待ちの続き）にも同じ保護を適用する。問い合わせが答えない窓（固まった・UIA を拒む）では、
+        // 塗らずに読んだ字を、手元のエンジンでだけ訳す（外へ送る翻訳器には、塗る所が分かるまで送らない）。
+        if crate::panel::protect_inputs()
+            && !self.guard.known(self.frame, None)
+            && !(self.guard.unreachable(Instant::now()) && keeps_text_here(self.translator.engine()))
+        {
+            return;
+        }
         self.gen += 1;
         let mut ids = HashMap::new();
         let mut blocks = Vec::new();
@@ -4143,11 +4438,24 @@ impl Reader {
         }
         // 待ちの線を切っている・訳を隠しているなら、出している線も片付ける
         if !crate::panel::options().pending || crate::panel::mode() == crate::panel::Mode::Off {
-            let bars: Vec<u64> = self.map.units.values_mut().filter_map(|u| u.waiting.as_mut()?.bar.take()).collect();
+            let bars: Vec<_> = self.map.units.values_mut().filter_map(|u| u.waiting.as_mut()?.bar.take()).collect();
             for bar in bars {
-                self.feeder.send(Cmd::Remove { key: bar });
+                self.feeder.send(Cmd::Remove { key: bar.key });
             }
             return;
+        }
+        for p in &self.map.pieces {
+            let Some(w) = self.map.units.get_mut(&p.id).and_then(|u| u.waiting.as_mut()) else { continue };
+            let Some(mark) = &mut w.bar else { continue };
+            if !mark.fits(p) {
+                self.feeder.send(Cmd::Remove { key: mark.key });
+                w.bar = None;
+            } else {
+                let (dx, dy) = mark.follow(p);
+                if (dx, dy) != (0, 0) {
+                    self.feeder.send(Cmd::Move { key: mark.key, dx, dy, at: 0 });
+                }
+            }
         }
         let opts = crate::panel::options();
         // 札（slip）は矩形と同じ出し方で、角を立てて縁を付けないだけ
@@ -4232,7 +4540,7 @@ impl Reader {
     fn clear_waiting(&mut self, key: PieceId) {
         if let Some(w) = self.map.units.get_mut(&key).and_then(|u| u.waiting.take()) {
             if let Some(bar) = w.bar {
-                self.feeder.send(Cmd::Remove { key: bar });
+                self.feeder.send(Cmd::Remove { key: bar.key });
             }
         }
     }
@@ -5041,6 +5349,7 @@ impl Reader {
                 edit: None,
                 zero_digit_frame: None,
                 held_at: None,
+                shift_grace: None,
                 cut: None,
                 cut_seen: None,
                 occluded_at: None,
@@ -5070,9 +5379,7 @@ impl Reader {
                 self.paint_block(Want::Replace, key, &block, &newer, Some(i));
             }
             // 組み直し（前の訳があった）は新しいせりふではないので、読み上げソフトには知らせない（木は合わせる）
-            if matches!(t.want, Want::Retype { .. }) {
-                self.sync_screen_reader();
-            } else {
+            if !matches!(t.want, Want::Retype { .. }) {
                 self.announce(id);
             }
             return;
@@ -5256,6 +5563,7 @@ impl Reader {
                 edit: None,
                 zero_digit_frame: None,
                 held_at: None,
+                shift_grace: None,
                 cut: None,
                 cut_seen: None,
                 occluded_at: None,
@@ -5273,20 +5581,32 @@ impl Reader {
         }
     }
 
+    /// 描画中に移動していれば今の位置へ。入れ物や大きさが違えば次の読み直しで再依頼する。
+    fn current_mark(&self, t: &Ticket) -> Option<crate::map::Mark> {
+        let w = self.map.units.get(&t.key)?.waiting.as_ref()?;
+        let p = self.map.pieces.iter().find(|p| p.id == t.key)?;
+        let mut mark = crate::map::Mark {
+            key: PENDING_BIT | (t.key & !PENDING_BIT),
+            rel: relative(t.bounds, t.frame),
+            container: t.container,
+        };
+        if w.bar.is_some() || w.since > t.asked || !mark.fits(p) {
+            return None;
+        }
+        mark.follow(p);
+        Some(mark)
+    }
+
     /// 待ちの印が描けた: まだ待っていれば出す。
     fn bar_painted(&mut self, t: Ticket, painted: crate::look::render::Painted) {
         if !crate::panel::options().pending || crate::panel::mode() == crate::panel::Mode::Off {
             return;
         }
-        let key = t.key;
-        if !self.map.units.get(&key).and_then(|u| u.waiting.as_ref()).is_some_and(|w| w.bar.is_none()) {
-            return;
-        }
-        let rel = relative(t.bounds, t.frame);
-        let bar = PENDING_BIT | (key & !PENDING_BIT);
+        let Some(mark) = self.current_mark(&t) else { return };
+        let (key, bar, rel) = (t.key, mark.key, mark.rel);
         if self.feeder.send(Cmd::Pending { key: bar, x: rel.x, y: rel.y + rel.h + 1, painted }) {
             if let Some(w) = self.map.units.get_mut(&key).and_then(|u| u.waiting.as_mut()) {
-                w.bar = Some(bar);
+                w.bar = Some(mark);
             }
         }
     }
@@ -5296,16 +5616,12 @@ impl Reader {
         if !crate::panel::options().pending || crate::panel::mode() == crate::panel::Mode::Off {
             return;
         }
-        let key = t.key;
-        if !self.map.units.get(&key).and_then(|u| u.waiting.as_ref()).is_some_and(|w| w.bar.is_none()) {
-            return;
-        }
-        let rel = relative(t.bounds, t.frame);
-        let bar = PENDING_BIT | (key & !PENDING_BIT);
+        let Some(mark) = self.current_mark(&t) else { return };
+        let (key, bar, rel) = (t.key, mark.key, mark.rel);
         let (x, y) = (rel.x - art.pad, rel.y - art.pad);
         if self.feeder.send(Cmd::Veil { key: bar, x, y, art: Box::new(art) }) {
             if let Some(w) = self.map.units.get_mut(&key).and_then(|u| u.waiting.as_mut()) {
-                w.bar = Some(bar);
+                w.bar = Some(mark);
             }
         }
     }
@@ -5594,6 +5910,35 @@ impl Reader {
         }
         let before: HashSet<&str> = self.map.ocr.iter().map(|b| b.text.as_str()).collect();
         let before: HashSet<String> = before.into_iter().map(str::to_string).collect();
+        if drift == (0, 0) && !self.map.placements.is_empty() && edit::leading::enabled() {
+            // Only reconcile a one-to-one reread. Do this before assigning
+            // pieces so the spurious prefix cannot start a new translation.
+            for s in &self.map.placements {
+                if s.block.clip != Some(area) || (s.raster_scale - self.scale).abs() > 0.001 {
+                    continue;
+                }
+                let mut hits = blocks.iter().enumerate().filter(|(_, b)| overlaps(s.rel, b.bounds()));
+                let Some((index, b)) = hits.next() else { continue };
+                if hits.next().is_some() || !edit::leading::reuse(s, b, px, client)
+                    || self.map.placements.iter().any(|p| p.id != s.id && overlaps(p.rel, b.bounds()))
+                {
+                    continue;
+                }
+                let Some(now) = latest else { continue };
+                if now.id != job.frame_id && !edit::leading::reuse(s, b, &now.bgra, relative(now.bounds(), frame)) {
+                    continue;
+                }
+                let pos = s.block.bounds();
+                let mut kept = shift(&s.block, s.rel.x - pos.x, s.rel.y - pos.y);
+                kept.clip = Some(client);
+                if s.text == b.text && b.sure_words() > kept.sure_words() {
+                    kept.words.clone_from(&b.words);
+                }
+                trace::record(&self.app, now.id, Stage::Fuse, "edge_read_kept", s.id, "", Some(s.rel),
+                    if s.text == b.text { "box" } else { "prefix" }.into());
+                blocks[index] = kept;
+            }
+        }
         if drift == (0, 0) && checks.iter().any(|check| check.verdict == NumberVerdict::Sure) {
             if let Some(now) = self.wgc.as_ref().and_then(|cap| cap.last()) {
                 self.map.placements.retain(|s| {
@@ -8816,6 +9161,27 @@ fn sub_image(px: &[u8], region: Rect, sub: Rect) -> Vec<u8> {
     out
 }
 
+/// 杭の段 2 の確かめ（`same_after_shift`）だけが通らなかった訳を、隠さずに待つか（`shift_grace`）。少し前に動かした訳で、
+/// `GRACE_STEP` 以内の近いずれが見つかっていたときだけ。続けて通らない間も待つが、待ち始め（`waiting`）から
+/// `GRACE_FOR` を過ぎたら待たない。返すのはそのずれ。動いていない訳（その場で字が変わった）・端から出ていく訳・
+/// 遠いずれ（速いスクロール: 待つと 1 フレーム外れた所に出る）は待たない
+fn grace_shift(
+    stake_keep: bool,
+    leaving: bool,
+    moved_at: Option<Instant>,
+    waiting: Option<Instant>,
+    refused: impl IntoIterator<Item = (i32, i32)>,
+) -> Option<(i32, i32)> {
+    if !stake_keep
+        || leaving
+        || !moved_at.is_some_and(|t| t.elapsed() < RETRY_FOR)
+        || waiting.is_some_and(|t| t.elapsed() >= GRACE_FOR)
+    {
+        return None;
+    }
+    refused.into_iter().find(|&(dx, dy)| (dx, dy) != (0, 0) && dx.abs().max(dy.abs()) <= GRACE_STEP)
+}
+
 /// 訳 `s` の元の字が、`d` だけずれた所にそのままあるか（`compare` を、ずらした所の今の画素で。`part`・`view` は
 /// ずらす前の、取り込んだ範囲と見えている所: 窓の枠からの相対）。
 fn same_after_shift(
@@ -8890,6 +9256,11 @@ fn similar(a: &str, b: &str) -> bool {
 const SHIFT_XY: i32 = 48;
 /// 動きの段が隠した訳を、次の絵でも見直す間（描き直しの途中の絵で、動いた文が見えなかっただけのことがある）
 const RETRY_FOR: Duration = Duration::from_millis(1000);
+/// `shift_grace` で待つ、近いずれの大きさ（揺れる項目は 1 フレームに 1〜3 px）
+const GRACE_STEP: i32 = 8;
+/// `shift_grace` で続けて待つ長さ。揺れるメニュー（menu-wobble）で確かめが通らないのは、続けて 1 フレーム（7 割）〜
+/// 4 フレーム（30 fps で 0.13 秒）。字が本当に変わっていても、訳はこれより長くは残らない（少しの変わりを待つ `HOLD_FOR` より短い）
+const GRACE_FOR: Duration = Duration::from_millis(200);
 /// 手前の物に隠れた訳を覚えておく長さ（隠れている間は読めなくても消さず、どいたら読み直さずに戻す）
 const COVER_KEEP: Duration = Duration::from_secs(20);
 /// 手前の物に隠れた形だった訳が、1 枚だけ形が崩れて見えても、切り抜きを外さずに待つ長さ（物の縁が字にかかり始めた・
@@ -9891,6 +10262,33 @@ fn debug(text: &str, why: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn without_capture_or_ocr_the_default_reads_with_uia_and_says_why() {
+        // ふつう: 設定どおり（書いていなければ切）、知らせ無し
+        assert_eq!(read_plan(None, None, None), (false, None));
+        assert_eq!(read_plan(Some(true), None, None), (true, None));
+        // OCR が使えない窓: 書いていなければ UIA で読む。切と書いてあれば読まないが、理由を知らせる
+        let (on, note) = read_plan(None, None, Some("no English OCR"));
+        assert!(on && note.as_deref().is_some_and(|n| n.contains("no English OCR") && n.contains("代わりに")));
+        let (on, note) = read_plan(Some(false), None, Some("no English OCR"));
+        assert!(!on && note.as_deref().is_some_and(|n| n.contains("訳せません")));
+        // 窓の取り込みが使えない窓も同じ（OCR に渡す絵が無い）
+        let (on, note) = read_plan(None, Some("WGC unavailable"), None);
+        assert!(on && note.as_deref().is_some_and(|n| n.contains("WGC unavailable")));
+        assert!(read_plan(Some(true), Some("x"), None).0);
+    }
+
+    #[test]
+    fn read_notes_are_per_window_and_cleared() {
+        set_read_note(-7, Some("note a"));
+        set_read_note(-8, Some("note b"));
+        let notes = read_notes();
+        assert!(notes.contains(&(-7, "note a".into())) && notes.contains(&(-8, "note b".into())));
+        set_read_note(-7, None);
+        set_read_note(-8, None);
+        assert!(!read_notes().iter().any(|(k, _)| *k == -7 || *k == -8));
+    }
+
     /// 掘る係が終わるまで待つ（試験用。5 秒まで）
     fn wait_mined(cache: &GlossaryCache) {
         let until = Instant::now() + Duration::from_secs(5);
@@ -9924,8 +10322,13 @@ mod tests {
         cache.start(tm.clone(), "game.exe".into());
         wait_mined(&cache);
         let note = cache.collect(cleared);
-        assert!(note.is_some_and(|(rows, names, _)| rows == 2 && names == 1), "{note:?}");
-        assert_eq!(cache.get(cleared).map(|g| g.len()), Some(1));
+        // 綴り辞書が使えない環境でも、空の用語帳を採用し、世代が変われば捨てる。
+        let expected = if crate::spell::known("bruno").is_none() { None } else { Some("ブルーノ") };
+        let count = usize::from(expected.is_some());
+        assert!(note.is_some_and(|(rows, names, _)| rows == 2 && names == count), "{note:?}");
+        let glossary = cache.get(cleared).unwrap();
+        assert_eq!(glossary.len(), count);
+        assert_eq!(glossary.get("Bruno"), expected);
         assert!(!cache.due(cleared));
         // もう一度消すと、手元の用語帳も捨てる
         tm.lock().unwrap().clear();
@@ -9939,6 +10342,26 @@ mod tests {
         assert!(needs_glossary("local-light") && needs_glossary("local") && needs_glossary("local-npu"));
         // 7B は画面の全文を読むので名前をそろえない。ローカルのエンジンに下訳の係は付かない
         assert!(!needs_glossary("local-quality"));
+    }
+
+    #[test]
+    fn a_moving_label_waits_briefly_for_a_near_shift_the_stake_check_refused() {
+        let now = Some(Instant::now());
+        // 揺れる項目: 少し前に動かし、近くに見つけたずれだけが確かめで通らなかった → 待つ
+        assert_eq!(grace_shift(true, false, now, None, [(-1, 0)]), Some((-1, 0)));
+        assert_eq!(grace_shift(true, false, now, None, [(0, 0), (2, -1)]), Some((2, -1)));
+        // 続けて通らなくても、待ち始めから `GRACE_FOR` までは待つ
+        assert_eq!(grace_shift(true, false, now, now, [(-2, 0)]), Some((-2, 0)));
+        let waited = Instant::now().checked_sub(GRACE_FOR + Duration::from_millis(10));
+        assert_eq!(grace_shift(true, false, now, waited, [(-2, 0)]), None);
+        // stake_keep 切（確かめをしない）・端から出ていく・その場で字が変わった（動いていない）・遠いずれは待たない
+        assert_eq!(grace_shift(false, false, now, None, [(-1, 0)]), None);
+        assert_eq!(grace_shift(true, true, now, None, [(-1, 0)]), None);
+        assert_eq!(grace_shift(true, false, None, None, [(-1, 0)]), None);
+        let long_ago = Instant::now().checked_sub(RETRY_FOR + Duration::from_millis(10));
+        assert_eq!(grace_shift(true, false, long_ago, None, [(-1, 0)]), None);
+        assert_eq!(grace_shift(true, false, now, None, [(0, GRACE_STEP + 1)]), None);
+        assert_eq!(grace_shift(true, false, now, None, std::iter::empty()), None);
     }
 
     #[test]
@@ -11842,6 +12265,10 @@ mod tests {
         include!("pipeline/edit_cases.rs");
     }
 
+    mod w2_cases {
+        include!("pipeline/w2_cases.rs");
+    }
+
     mod zero_digit_cases {
         include!("pipeline/zero_digit_cases.rs");
     }
@@ -11933,6 +12360,7 @@ mod tests {
             edit: None,
             zero_digit_frame: None,
             held_at: None,
+            shift_grace: None,
             cut: None,
             cut_seen: None,
             occluded_at: None,

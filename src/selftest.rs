@@ -31,6 +31,162 @@ use crate::uia::Uia;
 
 pub(crate) mod capture_check;
 
+/// 入力欄とパスワード欄の問い合わせ（設定 `protect_inputs`）が、本物の窓の Edit とパスワード欄を見つける（文字を読む UIA
+/// は使わない。塗るのは pipeline の試験 `review_input_disappears_between_dispatch_and_completion` と learn の試験）。
+/// 試験用の窓は前に出さない（SW_SHOWNOACTIVATE）。
+#[cfg(test)]
+#[test]
+#[ignore = "opens a private Windows test window; build the release executable first"]
+fn inputs_query_finds_the_edit_box_and_the_password_box() {
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+    let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("kasane.exe");
+    let child = KillOnDrop(std::process::Command::new(exe).arg("selftest-target").spawn().unwrap());
+    let mut target = HWND::default();
+    assert!(pump_until(5000, || {
+        target = window_of(child.id());
+        !target.is_invalid()
+    }));
+    pump(300);
+    let (edit, password) = unsafe {
+        let first = FindWindowExW(Some(target), None, w!("Edit"), None).unwrap_or_default();
+        (
+            window_rect(first),
+            window_rect(FindWindowExW(Some(target), Some(first), w!("Edit"), None).unwrap_or_default()),
+        )
+    };
+    assert!(edit.w > 0 && password.w > 0, "試験用の窓に入力欄とパスワード欄が無い");
+    let th = target.0 as isize;
+    let (found, took) = std::thread::spawn(move || {
+        let h = HWND(th as *mut _);
+        let uia = Uia::new().unwrap();
+        let frame = geom::frame_bounds(h).unwrap();
+        let started = Instant::now();
+        let found = uia.inputs(h, frame).unwrap();
+        let first = started.elapsed();
+        // 2 回目からは同じ窓への問い合わせ（実際に繰り返される方）
+        let mut again: Vec<_> = (0..9)
+            .map(|_| {
+                let started = Instant::now();
+                uia.inputs(h, frame).unwrap();
+                started.elapsed()
+            })
+            .collect();
+        again.sort();
+        (found, (first, again[4], again[8]))
+    })
+    .join()
+    .unwrap();
+    let covers = |kind: &str, want: Rect| {
+        found.iter().any(|(r, k)| {
+            let c = geom::clip(*r, want);
+            *k == kind && c.w * c.h * 2 >= want.w * want.h
+        })
+    };
+    assert!(covers("input", edit), "入力欄が見つからない: {found:?} ({took:?})");
+    assert!(covers("password", password), "パスワード欄が見つからない: {found:?} ({took:?})");
+    assert!(
+        !found.iter().any(|(r, _)| geom::clip(*r, edit).w == 0 && geom::clip(*r, password).w == 0),
+        "ほかの部品まで入力欄とした: {found:?}"
+    );
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    println!(
+        "inputs query: {} rects, first {:.2} ms, again median {:.2} ms max {:.2} ms",
+        found.len(),
+        ms(took.0),
+        ms(took.1),
+        ms(took.2)
+    );
+}
+
+/// 入力欄の問い合わせが答えない窓（重ねたあとでアプリが固まった）でも、入力欄の保護（`protect_inputs`）のために読み取り
+/// が止まったままにならない: 問い合わせを諦めたら、塗らずに読み、手元のエンジン（mock）で訳して描く。固まっている窓には
+/// はじめから重ねない（overlay.rs）ので、重ねてから固まらせ、そのあとで読み始める。試験用の窓は前に出さない。
+#[cfg(test)]
+#[test]
+#[ignore = "opens a private Windows test window; build the release executable first"]
+fn a_hung_window_is_still_read_and_translated() {
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    crate::overlay::register_class().unwrap();
+    crate::panel::set_options(crate::panel::Options {
+        capture: true,
+        peek: false,
+        mode: crate::panel::Mode::Always,
+        ..Default::default()
+    });
+    assert!(crate::panel::protect_inputs() && crate::panel::uia().is_none());
+    const HANG_MS: u64 = 20_000;
+    let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("kasane.exe");
+    let child = KillOnDrop(
+        std::process::Command::new(exe)
+            .args(["selftest-target", "--hang-ms", &HANG_MS.to_string(), "--hang-after-ms", "1500"])
+            .spawn()
+            .unwrap(),
+    );
+    let mut target = HWND::default();
+    assert!(pump_until(5000, || {
+        target = window_of(child.id());
+        !target.is_invalid()
+    }));
+    let hung =
+        |t: HWND| unsafe { SendMessageTimeoutW(t, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 200, None).0 == 0 };
+    let translator = Translator::start("mock").unwrap();
+    let mut readers = Readers::new(translator, Arc::new(Mutex::new(Tm::in_memory())));
+    let mut ovs = Overlays::new();
+    // 出た直後の窓は、まだ応答しないことがある（固まっている窓には重ねない）
+    assert!(pump_until(1000, || !hung(target)), "試験用の窓が応答しない");
+    ovs.start(target);
+    wait_event(&mut ovs, 3000, |e| match e {
+        Event::Ready { .. } => Some(Ok(())),
+        Event::Failed { reason, .. } => Some(Err(reason.clone())),
+        _ => None,
+    })
+    .expect("重ねられない（3 秒）")
+    .expect("重ねられない");
+    assert!(!hung(target), "重ね終える前に固まった（試験の段取りが遅い）");
+    assert!(pump_until(4000, || hung(target)), "試験用の窓が固まらない");
+    let from = crate::trace::recent(1).last().map_or(0, |e| e.t_ms);
+    let started = Instant::now();
+    readers.start(target, ovs.feeder(target).unwrap());
+    let mut seen: Vec<(&'static str, u64)> = Vec::new();
+    let shown = pump_until(12_000, || {
+        let _ = ovs.drain();
+        for e in crate::trace::recent(2000).into_iter().filter(|e| e.t_ms > from) {
+            if matches!(e.code, "inputs_first" | "inputs_error" | "inputs_unreachable" | "inputs_back" | "ocr" | "show")
+                && !seen.iter().any(|(c, t)| *c == e.code && *t == e.t_ms)
+            {
+                seen.push((e.code, e.t_ms));
+            }
+        }
+        seen.iter().any(|(c, _)| *c == "show")
+    });
+    let still_hung = hung(target);
+    let at = |code: &str| seen.iter().find(|(c, _)| *c == code).map(|(_, t)| t - from);
+    let errors = seen.iter().filter(|(c, _)| *c == "inputs_error").count();
+    println!(
+        "hung window: {:.1} s after attach | first query answer {:?} ms, errors {errors}, gave up at {:?} ms, \
+         first OCR {:?} ms, first show {:?} ms, still hung {still_hung}",
+        started.elapsed().as_secs_f64(),
+        at("inputs_first"),
+        at("inputs_unreachable"),
+        at("ocr"),
+        at("show"),
+    );
+    readers.stop(target.0 as isize);
+    ovs.stop(target);
+    assert!(shown, "固まった窓で訳が出ない: {seen:?}");
+    assert!(still_hung, "訳が出る前に窓が戻った（試験になっていない）");
+    assert!(at("inputs_unreachable").is_some(), "問い合わせを諦めていない: {seen:?}");
+    assert!(at("inputs_back").is_none());
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "opens a private Windows test window; build the release executable first"]
@@ -458,6 +614,8 @@ unsafe fn draw_quarter(
 }
 
 /// GDI で描く英文のずれ（px）。試験から EV_SHIFT で、ずらす・戻すを切り替える（窓の中身だけが動く）
+/// 出てから固まる長さ（ms。`selftest-target --hang-ms N --hang-after-ms M`。0 なら固まらない）
+static HANG_AT_START_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SHIFTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// GDI で描く英文を上へずらして、最初の行の上半分を窓の中身の外へ出す（EV_EDGE で切り替える）
 static AT_EDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -548,6 +706,11 @@ pub fn target() -> i32 {
         }
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         SetTimer(Some(h), 1, 10, None);
+        if let Some(ms) = arg("--hang-ms").and_then(|v| v.parse::<u64>().ok()) {
+            HANG_AT_START_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+            let after = arg("--hang-after-ms").and_then(|v| v.parse::<u32>().ok()).unwrap_or(500);
+            SetTimer(Some(h), 2, after, None);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -602,6 +765,23 @@ unsafe fn add_controls(parent: HWND, instance: HINSTANCE) {
         WS_CHILD | WS_VISIBLE,
         edit_x,
         edit_y,
+        px(220.0),
+        px(26.0),
+        Some(parent),
+        None,
+        Some(instance),
+        None,
+    ) {
+        SendMessageW(ctl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+    }
+    // パスワード欄（UIA の Edit で IsPassword）。入力欄のすぐ下。伏せ字で見える
+    if let Ok(ctl) = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        w!("EDIT"),
+        w!("Not a real secret"),
+        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_PASSWORD as u32),
+        edit_x,
+        edit_y + px(34.0),
         px(220.0),
         px(26.0),
         Some(parent),
@@ -815,6 +995,13 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                     let _ = writeln!(s.log, "{} {} {mask} {cycle}", crate::lag::now_100ns(), xy.join(" "));
                 }
             }
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == 2 => {
+            // 出て、描き終えたあとで固まる（UIA が答えない窓の代わり。応答なしの窓に差し替わらないよう ghosting は切る）
+            let _ = KillTimer(Some(h), 2);
+            windows::Win32::UI::WindowsAndMessaging::DisableProcessWindowsGhosting();
+            std::thread::sleep(Duration::from_millis(HANG_AT_START_MS.load(std::sync::atomic::Ordering::Relaxed)));
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1388,6 +1575,33 @@ pub fn run() -> i32 {
                 rep.check("UIA で文字が読める", false, why);
             }
         }
+        // 入力欄とパスワード欄の場所だけの問い合わせ（設定 `protect_inputs`。文字を読む UIA が切でも動く）
+        let inputs = std::thread::spawn(move || {
+            let h = HWND(th as *mut _);
+            let uia = Uia::new().map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            let found = uia.inputs(h, geom::frame_bounds(h).unwrap_or_default()).map_err(|e| e.to_string())?;
+            Ok::<_, String>((found, started.elapsed()))
+        })
+        .join()
+        .unwrap_or_else(|_| Err("問い合わせのスレッドが落ちた".into()));
+        let first_edit = FindWindowExW(Some(t), None, w!("Edit"), None).unwrap_or_default();
+        let edit_box = window_rect(first_edit);
+        let password_box = window_rect(FindWindowExW(Some(t), Some(first_edit), w!("Edit"), None).unwrap_or_default());
+        let has = |found: &[(Rect, &str)], kind: &str, want: Rect| {
+            found.iter().any(|(r, k)| {
+                let c = geom::clip(*r, want);
+                *k == kind && want.w > 0 && c.w * c.h * 2 >= want.w * want.h
+            })
+        };
+        match inputs {
+            Ok((found, took)) => rep.check(
+                "入力欄とパスワード欄の場所",
+                has(&found, "input", edit_box) && has(&found, "password", password_box),
+                format!("{} 個（{:.1} ms）", found.len(), took.as_secs_f64() * 1000.0),
+            ),
+            Err(why) => rep.check("入力欄とパスワード欄の場所", false, why),
+        };
         // もとから上にあった窓が消えていれば（ツールチップなど）比べない
         let still_there = !above_before.is_invalid() && IsWindow(Some(above_before)).as_bool();
         // 窓の取り込み（WGC）の絵の位置が画面と合う: 切り出したラベルが、画面から読んだラベルと同じ
@@ -1488,6 +1702,14 @@ pub fn run() -> i32 {
             "入力欄は訳さない",
             edit.w > 0 && (0.0..0.01).contains(&d),
             format!("入力欄の {:.1}% に訳の絵", d * 100.0),
+        );
+        let first_edit = FindWindowExW(Some(t), None, w!("Edit"), None).unwrap_or_default();
+        let password = window_rect(FindWindowExW(Some(t), Some(first_edit), w!("Edit"), None).unwrap_or_default());
+        let d = overlay_coverage(&ovs, t, ov, password);
+        rep.check(
+            "パスワード欄は訳さない",
+            password.w > 0 && (0.0..0.01).contains(&d),
+            format!("パスワード欄の {:.1}% に訳の絵", d * 100.0),
         );
         // 取り込みから外すと、画面の画素には対象そのものが写る（背景はここから読む）
         if screen_ok {

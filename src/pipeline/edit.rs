@@ -5,6 +5,9 @@ use super::{clip, Placement, Rect, UiaBlock};
 use crate::map::PendingEdit;
 use crate::stake_keep::bgra_rows;
 
+pub(super) mod leading;
+mod motion_rows;
+
 fn eligible(s: &Placement) -> bool {
     let r = s.rel;
     s.block.ocr && !s.note && s.block.lines.len() == 1 && (6..=96).contains(&r.h) && r.w > 0 && r.w <= 24_576 / r.h
@@ -145,7 +148,7 @@ pub(super) struct Evidence {
 
 /// A solid object crossing the entire line can erase many old edges
 /// and add a few at either side. It is not evidence of new lettering.
-fn solid_band(old: &[u8], new: &[u8], part: Rect, prev: Rect, r: Rect) -> bool {
+fn solid_band(old: &[u8], new: &[u8], part: Rect, prev: Rect, r: Rect, focus: Rect) -> bool {
     let stride = part.w as usize * 4;
     let start = ((r.y - part.y) * part.w + r.x - part.x) as usize * 4;
     let origin = ((r.y - prev.y) * prev.w + r.x - prev.x) as usize * 4;
@@ -156,7 +159,11 @@ fn solid_band(old: &[u8], new: &[u8], part: Rect, prev: Rect, r: Rect) -> bool {
             && (1..r.h as usize).all(|y| delta(top, &new[start + x + y * stride..]) <= 6)
         {
             run += 1;
-            if run == (r.h / 2).max(6) {
+            let end = r.x + x as i32 / 4;
+            let width = (r.h / 2).max(6);
+            if (run == width || (run > width && end == focus.x))
+                && end >= focus.x && end - run + 1 < focus.x + focus.w
+            {
                 // A plain margin occupied by a newly appended glyph is
                 // also a flat band in the old image. Do not treat the
                 // predominant background itself as a foreground object.
@@ -181,12 +188,16 @@ fn vertical_motion(s: &Placement, pixels: &[u8], part: Rect, view: Rect) -> bool
     let Some(old) = bgra_rows(&s.sample, s.region, r) else { return false };
     let Some(now) = bgra_rows(pixels, part, r) else { return false };
     let mut changed = 0;
+    // Both callers require a complete line no higher than 96 px.
+    // Reuse the exact stationary denominator for every vertical offset.
+    let mut changes = [0usize; 48];
     let (mut left, mut right) = (r.w, 0);
-    for (a, b) in old.zip(now).step_by(2) {
+    for (row, (a, b)) in old.zip(now).step_by(2).enumerate() {
         for x in (0..r.w).step_by(2) {
             let i = x as usize * 4;
             if delta(&a[i..], &b[i..]) > 40 {
                 changed += 1;
+                changes[row] += 1;
                 left = left.min(x);
                 right = right.max(x);
             }
@@ -204,41 +215,94 @@ fn vertical_motion(s: &Placement, pixels: &[u8], part: Rect, view: Rect) -> bool
         }
         let at = Rect { y: v.y - dy, ..v };
         let Some(old) = bgra_rows(&s.sample, s.region, at) else { continue };
-        let Some(now) = bgra_rows(pixels, part, at) else { continue };
         let Some(moved) = bgra_rows(pixels, part, v) else { continue };
+        let first = (at.y - r.y) as usize;
+        let stationary: usize = changes[first.div_ceil(2)..(first + v.h as usize).div_ceil(2)].iter().sum();
+        if stationary * 2 < changed {
+            continue;
+        }
+        if dy.abs() > super::FINE_R {
+            let mut errors = 0;
+            for (a, c) in old.zip(moved).skip(first % 2).step_by(2) {
+                errors += motion_rows::errors(a, c);
+                if errors * 5 > stationary * 2 {
+                    break;
+                }
+            }
+            if errors * 5 <= stationary * 2 {
+                return true;
+            }
+            continue;
+        }
+        let Some(now) = bgra_rows(pixels, part, at) else { continue };
         // The best fit may lie between two nonzero shifts (e.g. 1 and
         // 2 px). Both ends of the interval must move with the candidate.
-        let fractional = dy.abs() <= super::FINE_R;
         let neighbour = Rect { y: v.y - dy.signum(), ..v };
         let Some(adjacent) = bgra_rows(pixels, part, neighbour) else { continue };
-        let mut stationary = 0;
         let mut errors = 0;
         let mut outside = 0;
         let pairs = old.zip(now).zip(moved.zip(adjacent));
         'rows: for ((a, b), (c, d)) in pairs.skip((at.y - r.y) as usize % 2).step_by(2) {
             for i in (0..a.len()).step_by(8) {
-                let differs = delta(&a[i..], &b[i..]) > 40;
-                stationary += usize::from(differs);
                 // When neither endpoint is the original position, test the
                 // stationary strokes too. A partial edit cannot move them.
-                if fractional && (differs || dy.abs() > 1) && (i..i + 3).any(|j| {
+                if (dy.abs() > 1 || delta(&a[i..], &b[i..]) > 40) && (i..i + 3).any(|j| {
                     a[j] < d[j].min(c[j]).saturating_sub(24) || a[j] > d[j].max(c[j]).saturating_add(24)
                 }) {
                     outside += 1;
                 }
                 if delta(&a[i..], &c[i..]) > 40 {
                     errors += 1;
-                    if errors * 5 > changed * 2 && (!fractional || outside * 10 > changed) {
+                    if errors * 5 > stationary * 2 && outside * 10 > stationary {
                         break 'rows;
                     }
                 }
             }
         }
-        if stationary * 2 >= changed && (errors * 5 <= stationary * 2 || (fractional && outside * 10 <= stationary)) {
+        if errors * 5 <= stationary * 2 || outside * 10 <= stationary {
             return true;
         }
     }
     false
+}
+
+/// The margin past the last glyph is there for a glyph appended to this line, which lands on the line's own ground.
+/// When the line sits on a plain plate (the rows just above and below it agree), end the margin where that ground
+/// ends. Past a label's plate the scene can move (a strand of hair in an idle animation), and that is not new
+/// lettering. A gap as narrow as a stem right after the text is crossed. Without a plain ground, keep the margin.
+fn own_ground(s: &Placement, r: Rect) -> Rect {
+    let core = s.rel;
+    let end = core.x + core.w;
+    if r.x + r.w <= end {
+        return r;
+    }
+    let row = |y| bgra_rows(&s.sample, s.region, Rect { y, h: 1, ..core }).and_then(|mut rows| rows.next());
+    let (Some(above), Some(below)) = (row(core.y - 1), row(core.y + core.h)) else { return r };
+    let border: Vec<&[u8]> = above.chunks_exact(4).chain(below.chunks_exact(4)).collect();
+    let mut ground = [0u8; 3];
+    for (k, g) in ground.iter_mut().enumerate() {
+        let mut v: Vec<u8> = border.iter().map(|p| p[k]).collect();
+        v.sort_unstable();
+        *g = v[v.len() / 2];
+    }
+    let near = |p: &[u8]| delta(p, &ground) <= 24;
+    if border.iter().filter(|p| near(p)).count() * 10 < border.len() * 9 {
+        return r;
+    }
+    let plain = |x| {
+        bgra_rows(&s.sample, s.region, Rect { x, w: 1, ..core })
+            .is_some_and(|rows| rows.filter(|p| near(p)).count() * 2 >= core.h as usize)
+    };
+    let gap = (core.h / 3).max(2);
+    let mut last = end;
+    for x in end..r.x + r.w {
+        if plain(x) {
+            last = x + 1;
+        } else if x + 1 - last > gap {
+            break;
+        }
+    }
+    Rect { w: last - r.x, ..r }
 }
 
 pub(super) fn detect(s: &Placement, pixels: &[u8], part: Rect, view: Rect) -> Option<Evidence> {
@@ -249,8 +313,13 @@ pub(super) fn detect(s: &Placement, pixels: &[u8], part: Rect, view: Rect) -> Op
     if clip(r, s.rel) != s.rel {
         return None;
     }
+    let same = |r| Some(bgra_rows(&s.sample, s.region, r)?.zip(bgra_rows(pixels, part, r)?).all(|(a, b)| a == b));
+    if same(r)? {
+        return None;
+    }
+    let r = own_ground(s, r);
     let rows = || Some(bgra_rows(&s.sample, s.region, r)?.zip(bgra_rows(pixels, part, r)?));
-    if rows()?.all(|(a, b)| a == b) {
+    if same(r)? {
         return None;
     }
     // Integer translations of an opaque row are common and cheap to
@@ -315,6 +384,46 @@ pub(super) fn detect(s: &Placement, pixels: &[u8], part: Rect, view: Rect) -> Op
         return None;
     }
     // Reject movement / subpixel rerasterization before the dense check.
+    stroke_change(s, pixels, part, view, r, r)
+}
+
+// At zero displacement the ground may be moving. Require both directions
+// of change in a compact area and some old strokes still in place.
+pub(super) fn replacement(s: &Placement, pixels: &[u8], part: Rect, view: Rect) -> Option<Evidence> {
+    let r = s.rel;
+    if !eligible(s) || s.paused || s.edge.is_some() || s.covered || s.cut.is_some()
+        || s.occluded_at.is_some() || s.edit.is_some() || clip(r, view) != r
+    {
+        return None;
+    }
+    let mut plus = 0;
+    let mut minus = 0;
+    let (mut left, mut right) = (r.w, 0);
+    for (old, now) in bgra_rows(&s.sample, s.region, r)?.zip(bgra_rows(pixels, part, r)?) {
+        for (x, (a, b)) in old.chunks_exact(4).zip(now.chunks_exact(4)).enumerate() {
+            let d = luma(b) - luma(a);
+            if d.abs() < 96 {
+                continue;
+            }
+            plus += i32::from(d > 0);
+            minus += i32::from(d < 0);
+            left = left.min(x as i32);
+            right = right.max(x as i32);
+            if right - left + 1 > 2 * r.h {
+                return None;
+            }
+        }
+    }
+    if plus.min(minus) < 2 || plus + minus < 5 {
+        return None;
+    }
+    // A band elsewhere in the line cannot explain these strokes.
+    let focus = Rect { x: r.x + left, w: right - left + 1, ..r };
+    stroke_change(s, pixels, part, view, r, focus)
+}
+
+fn stroke_change(s: &Placement, pixels: &[u8], part: Rect, view: Rect, r: Rect, focus: Rect) -> Option<Evidence> {
+    let rows = || Some(bgra_rows(&s.sample, s.region, r)?.zip(bgra_rows(pixels, part, r)?));
     // Count actual edges, not the large flat areas between glyphs.
     let mut total = 0;
     let mut fixed = 0;
@@ -347,9 +456,11 @@ pub(super) fn detect(s: &Placement, pixels: &[u8], part: Rect, view: Rect) -> Op
     }
     if !edges.changed()
         || (edges.chroma == 0 && same_edges(s, pixels, part, r))
-        || solid_band(&s.sample, pixels, part, s.region, r)
-        || solid_band(pixels, &s.sample, s.region, part, r)
+        || solid_band(&s.sample, pixels, part, s.region, r, focus)
+        || solid_band(pixels, &s.sample, s.region, part, r, focus)
         || vertical_motion(s, pixels, part, view)
+        || (edges.chroma * 2 <= edges.count()
+            && leading::enabled() && leading::crossing(s, pixels, part, view))
     {
         return None;
     }

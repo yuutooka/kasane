@@ -25,8 +25,11 @@
                         <x:String>自動（英語・韓国語・中国語）</x:String>
                     </ComboBox>
                 </c:SettingRow>
-                <c:SettingRow Header="UI オートメーションで読む" Description="標準はオフです。オンにすると、アプリが知らせる文字も手がかりにします。誤った文字を返すアプリや、読み取りが遅くなるアプリがあります。">
+                <c:SettingRow Header="UI オートメーションで読む" Description="標準はオフです。オンにすると、アプリが知らせる文字も手がかりにします。誤った文字を返すアプリや、読み取りが遅くなるアプリがあります。一度も切り替えていなければ、OCR が使えないウィンドウでは代わりに使います。">
                     <ToggleSwitch x:Name="Uia" />
+                </c:SettingRow>
+                <c:SettingRow Header="入力欄とパスワード欄を読まない" Description="標準はオンです。入力欄とパスワード欄の場所だけを UI オートメーションで調べ、読み取る前に隠し、翻訳にも学習データにも入れません。">
+                    <ToggleSwitch x:Name="ProtectInputs" />
                 </c:SettingRow>
                 <c:SettingRow Header="NPU で文字を検出する" Description="OCR が見落とした文字（模様の上の文字や飾り文字など）を補います。">
                     <ToggleSwitch x:Name="K2" />

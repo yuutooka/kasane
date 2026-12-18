@@ -186,6 +186,22 @@ pub fn allowed(o: &Options, app: &str, private: bool, kind: &str, front: bool) -
     o.apps.is_empty() || crate::panel::matches_process(&o.apps, app)
 }
 
+/// 切り替え直後の猶予は既存の木に限る。前面を離れた窓の新しい文は公開・通知しない。
+pub fn hold_tree(o: &Options, raw_front: bool, front: bool) -> bool {
+    o.auto && o.front_only && !raw_front && front
+}
+
+#[cfg(test)]
+#[test]
+fn no_new_lines_during_grace() {
+    let mut o = Options { on: true, auto: true, ..Default::default() };
+    assert!(hold_tree(&o, false, true));
+    assert!(!hold_tree(&o, true, true));
+    assert!(!hold_tree(&o, false, false));
+    o.front_only = false;
+    assert!(!hold_tree(&o, false, true));
+}
+
 /// 伏せ字（パスワード欄の ●●● など）だけの字か。出さない。
 pub fn looks_masked(text: &str) -> bool {
     let mut any = false;

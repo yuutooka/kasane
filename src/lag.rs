@@ -103,6 +103,8 @@ pub struct Lag {
     readback: Vec<f32>,
     move_ages: Vec<f32>,
     uia: Vec<f32>,
+    /// 入力欄とパスワード欄の問い合わせ（設定 `protect_inputs`）1 回の時間（ms）
+    inputs: Vec<f32>,
     ocr: Vec<f32>,
     last_ocr: Option<Instant>,
     ocr_gaps: Vec<f32>,
@@ -137,6 +139,7 @@ impl Lag {
             readback: Vec::new(),
             move_ages: Vec::new(),
             uia: Vec::new(),
+            inputs: Vec::new(),
             ocr: Vec::new(),
             last_ocr: None,
             ocr_gaps: Vec::new(),
@@ -192,6 +195,11 @@ impl Lag {
 
     pub fn uia(&mut self, d: Duration) {
         self.uia.push(ms(d));
+    }
+
+    /// 入力欄とパスワード欄を問い合わせた（pipeline/inputs.rs）。
+    pub fn inputs(&mut self, d: Duration) {
+        self.inputs.push(ms(d));
     }
 
     /// OCR で読んだ（K2・R1 を含む時間）。
@@ -262,8 +270,8 @@ impl Lag {
         let frames = self.work.len();
         format!(
             "mode={} ticks={} tick_ms={} stalled_ms={stalled:.0} age_ms={} wgc_ms={} readback_ms={} move_age_ms={} \
-             uia={} uia_ms={} ocr={} ocr_ms={} ocr_gap_ms={} moves={} hides={} shows={} show_ms={} frames={frames} \
-             work_ms={} busy={busy:.1}% painter_raised={}",
+             uia={} uia_ms={} inputs={} inputs_ms={} ocr={} ocr_ms={} ocr_gap_ms={} moves={} hides={} shows={} show_ms={} \
+             frames={frames} work_ms={} busy={busy:.1}% painter_raised={}",
             if low_latency() {
                 "low_latency"
             } else if all_out() {
@@ -279,6 +287,8 @@ impl Lag {
             q(&mut self.move_ages),
             self.uia.len(),
             q(&mut self.uia),
+            self.inputs.len(),
+            q(&mut self.inputs),
             self.ocr.len(),
             q(&mut self.ocr),
             q(&mut self.ocr_gaps),

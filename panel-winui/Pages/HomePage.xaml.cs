@@ -67,6 +67,11 @@ public sealed partial class HomePage : UserControl
                 ? $"{Engines.Label(loading)} を読み込んでいます。その間は {Engines.Label(engine)} で翻訳します。"
                 : $"翻訳エンジン：{Engines.Label(engine)}")
             : "kasane は動いていません。");
+        // 窓の取り込みか OCR が使えないウィンドウの知らせ（本体の read_notes。代わりに UI オートメーションで読む・読めない）
+        var notes = (status?["read_notes"] as System.Text.Json.Nodes.JsonArray)?
+            .Select(n => n?.GetValue<string>() ?? "").Where(n => n.Length > 0).ToList() ?? [];
+        if (running && _launchNote is null && notes.Count > 0) StateDetail.Text += "　" + notes[0];
+        ToolTipService.SetToolTip(StateDetail, notes.Count > 0 ? string.Join("\n", notes) : null);
         StartStop.Content = running ? "停止" : _starting is not null ? "起動中…" : "起動";
         // 止まっているときの主な操作は起動なので、差し色のボタンにする
         StartStop.Style = (Style)Application.Current.Resources[running ? "DefaultButtonStyle" : "AccentButtonStyle"];

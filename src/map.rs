@@ -94,8 +94,28 @@ impl Unit {
 /// 翻訳を待っている単位。
 pub struct Waiting {
     pub since: Instant,
-    /// 出している待ちの線（オーバーレイの番号）
-    pub bar: Option<u64>,
+    pub bar: Option<Mark>,
+}
+
+/// 待ち印は窓の直下に置く。寸法の比較は毎回、実際に描いた大きさを使う。
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    pub key: u64,
+    pub rel: Rect,
+    pub container: ContainerId,
+}
+
+impl Mark {
+    pub fn fits(&self, p: &Piece) -> bool {
+        self.container == p.container && self.rel.w.abs_diff(p.rel.w) <= 2 && self.rel.h.abs_diff(p.rel.h) <= 2
+    }
+
+    pub fn follow(&mut self, p: &Piece) -> (i32, i32) {
+        let delta = (p.rel.x - self.rel.x, p.rel.y - self.rel.y);
+        self.rel.x = p.rel.x;
+        self.rel.y = p.rel.y;
+        delta
+    }
 }
 
 /// オーバーレイに出している訳 1 つ（描く単位）。
@@ -157,6 +177,10 @@ pub struct Placement {
     pub zero_digit_frame: Option<u64>,
     /// 字が少しだけ変わって見えたが、隠さずに待っている（読み直しで同じ文と分かれば、その場で描き直す）
     pub held_at: Option<Instant>,
+    /// 動いている訳で、近くに見つけたずれが杭の段 2 の確かめ（`same_after_shift`）だけ通らなかったので、隠さずに
+    /// 次の絵を待ち始めた時（揺れる項目の端数の位置で、1〜4 フレーム通らないことがある）。ずらせた・字が同じに見えたら
+    /// 外す。待ち始めから `GRACE_FOR` を過ぎてもまだ通らなければ、前どおり隠す
+    pub shift_grace: Option<Instant>,
     /// 手前の物に字の一部が隠れているので、訳のその所を切り抜いている（窓の枠からの相対。pipeline/occlusion.rs）
     pub cut: Option<Rect>,
     /// 前の回に、手前の物に隠れていると見た所（先まで広げる前。物の動きを測る）
@@ -221,6 +245,7 @@ impl Placement {
         self.block.move_lines(dx, dy);
         self.moved_at = Some(Instant::now());
         self.last_step = (dx, dy);
+        self.shift_grace = None;
         self.zero_digit_frame = None;
         self.edit = None;
         self.shift = (self.shift.0 + dx, self.shift.1 + dy);
@@ -405,15 +430,7 @@ impl Map {
         for (((block, rel), j), container) in blocks.into_iter().zip(rels).zip(found).zip(boxes) {
             let age = j.map_or(1, |j| prev[j].age + 1);
             let id = match j {
-                Some(j) => {
-                    if prev[j].rel != rel {
-                        if let Some(bar) = self.units.get_mut(&prev[j].id).and_then(|u| u.waiting.as_mut()?.bar.take())
-                        {
-                            bars.push(bar);
-                        }
-                    }
-                    prev[j].id
-                }
+                Some(j) => prev[j].id,
                 None => {
                     self.next += 1;
                     self.next
@@ -424,7 +441,7 @@ impl Map {
         let alive: HashSet<PieceId> = pieces.iter().map(|p| p.id).collect();
         self.units.retain(|id, u| {
             if !alive.contains(id) {
-                bars.extend(u.waiting.as_ref().and_then(|w| w.bar));
+                bars.extend(u.waiting.as_ref().and_then(|w| w.bar).map(|m| m.key));
             }
             alive.contains(id)
         });
@@ -641,15 +658,27 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_piece_gives_back_its_waiting_bar() {
+    fn only_lost_pieces_return_marks_and_resize_is_measured_from_the_art() {
         let mut m = Map::new();
         m.read(vec![block("Save", 110, 120), block("Open", 110, 150)], FRAME, 1.0);
         let (save, open) = (m.pieces[0].id, m.pieces[1].id);
-        m.unit(save).waiting = Some(Waiting { since: Instant::now(), bar: Some(7) });
-        m.unit(open).waiting = Some(Waiting { since: Instant::now(), bar: Some(8) });
-        // Save は動いた（線は今の位置に出し直す）、Open は消えた（線を片付ける）
+        for (id, key) in [(save, 7), (open, 8)] {
+            let p = m.pieces.iter().find(|p| p.id == id).unwrap();
+            let bar = Some(Mark { key, rel: p.rel, container: p.container });
+            m.unit(id).waiting = Some(Waiting { since: Instant::now(), bar });
+        }
         let (bars, _) = m.read(vec![block("Save", 110, 220)], FRAME, 1.0);
-        assert_eq!(bars, vec![7, 8]);
-        assert!(m.units[&save].waiting.as_ref().is_some_and(|w| w.bar.is_none()));
+        assert_eq!(bars, vec![8]);
+        let mut mark = m.units[&save].waiting.as_ref().unwrap().bar.unwrap();
+        let p = &mut m.pieces[0];
+        p.rel.w += 2;
+        assert!(mark.fits(p));
+        assert_eq!(mark.follow(p), (0, 100));
+        assert_eq!(mark.follow(p), (0, 0));
+        p.rel.w += 1;
+        assert!(!mark.fits(p));
+        p.rel.w -= 3;
+        p.container += 1;
+        assert!(!mark.fits(p));
     }
 }

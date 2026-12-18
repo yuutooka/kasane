@@ -929,6 +929,26 @@ fn uia_dump(part: &str) -> i32 {
             return 1;
         }
     };
+    // 設定 protect_inputs の問い合わせ（入力欄とパスワード欄の場所だけ）。1 回目と、同じ窓へ繰り返したときの速さ
+    let mut took = Vec::new();
+    let mut inputs = 0;
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        match uia.inputs(h, frame) {
+            Ok(found) => inputs = found.len(),
+            Err(e) => {
+                println!("入力欄の問い合わせに失敗: {e}");
+                break;
+            }
+        }
+        took.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    if let Some(first) = took.first() {
+        let mut again = took[1..].to_vec();
+        again.sort_by(f64::total_cmp);
+        let median = again.get(again.len() / 2).copied().unwrap_or(*first);
+        println!("入力欄とパスワード欄 {inputs} 個（1 回目 {first:.1} ms、繰り返し {median:.1} ms）");
+    }
     match uia.scan(h, frame) {
         Ok(scan) => {
             println!("{} から {} 個（{:.0} ms）", picker::describe(h), scan.blocks.len(), scan.ms);
@@ -1009,6 +1029,8 @@ struct App {
     above_seen: Vec<isize>,
     /// 重ねている見本の窓（操作パネルが出す英文の窓。panel::preview）と、パネルがそれを出した番号
     preview: Option<(isize, u64)>,
+    /// 見本の窓として信じなかった窓と番号（同じ物を毎回知らせない）
+    preview_refused: Option<(isize, u64)>,
 }
 
 /// `engine`: 起動のときに指定したエンジン（無ければ操作パネルの設定、それも無ければ DeepL）。
@@ -1086,6 +1108,7 @@ fn run_app(engine: Option<&str>) -> i32 {
         auto: HashMap::new(),
         above_seen: Vec::new(),
         preview: None,
+        preview_refused: None,
     };
     app.write_status(true);
     // 訳している窓の上で右ボタンをダブルクリックしても、やり直し（Ctrl+Alt+R と同じ）
@@ -1203,11 +1226,24 @@ impl App {
     /// 重ねられなかったら、パネルが窓を出し直すまでやり直さない。
     fn follow_preview(&mut self) {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
-        let want = panel::preview().filter(|(w, _)| {
-            let h = HWND(*w as *mut _);
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, IsWindowVisible};
+        let seen = panel::preview().filter(|p| {
+            let h = HWND(p.hwnd as *mut _);
             unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() }
         });
+        // 窓の持ち主を確かめる: HWND は使い回されるので、パネルが落ちて残った preview.json が別のアプリの窓を指して
+        // いることがある（選んでいない窓を訳して外へ送らない）。パネルのプロセスの窓だけを信じる
+        let want = seen.filter(|p| {
+            let h = HWND(p.hwnd as *mut _);
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            let ok = panel::preview_owner_ok(pid, &picker::process_name(h), std::process::id(), p.pid);
+            if !ok && self.preview_refused != Some((p.hwnd, p.shown)) {
+                println!("見本の窓として知らされた窓が操作パネルの物ではないので、重ねません");
+                self.preview_refused = Some((p.hwnd, p.shown));
+            }
+            ok
+        }).map(|p| (p.hwnd, p.shown));
         if want == self.preview {
             return;
         }
@@ -1413,6 +1449,14 @@ impl App {
     /// 状態を status.json に書く（変わったとき、変わらなくても 1 秒ごと: パネルは古ければ止まっているとみなす）。
     fn write_status(&mut self, running: bool) {
         let windows: Vec<&String> = self.names.values().collect();
+        // 読み方についての知らせ（窓の取り込みか OCR が使えない窓。pipeline::read_plan）。「窓の名前: 知らせ」
+        let read_notes: Vec<String> = pipeline::read_notes()
+            .into_iter()
+            .map(|(t, note)| match self.names.get(&t) {
+                Some(name) => format!("{name}: {note}"),
+                None => note,
+            })
+            .collect();
         let state = match (&self.switching, &self.engine_error) {
             (Some(_), _) => "loading",
             (None, Some(_)) => "error",
@@ -1428,6 +1472,7 @@ impl App {
             "mode": panel::mode().name(),
             "message": self.engine_error.clone().unwrap_or_default(),
             "windows": windows,
+            "read_notes": read_notes,
             "tm": self.tm.lock().map(|t| t.len()).unwrap_or(0),
         });
         let key = body.to_string();
