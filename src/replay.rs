@@ -807,6 +807,7 @@ pub fn bench(args: &[String]) -> i32 {
         // 杭の影（stake_shadow.rs）を切って、同じ版で入り切りを比べる
         stake_shadow: !has("--no-stakes"),
         stake_keep: flag("--stake-keep", d.stake_keep),
+        clean_reading: flag("--clean-reading", d.clean_reading),
         read_while_moving: flag("--read-while-moving", d.read_while_moving),
         auto_display_timing: flag("--auto-display-timing", d.auto_display_timing),
         temporal_ground: flag("--temporal-ground", d.temporal_ground),

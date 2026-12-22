@@ -31,6 +31,15 @@
                 <c:SettingRow Header="原文の明暗が変わっても訳を保つ" Description="文字の形を杭で確かめます。スクロール中や翻訳を待っている間も、原文を追って訳を表示する試験機能です。">
                     <ToggleSwitch x:Name="StakeKeep" />
                 </c:SettingRow>
+                <c:SettingRow Header="行頭にかかる物や飾りを、文字と読み違えないようにする（試験的）" Description="行の頭に人物や模様が重なる画面で、余分な文字や文字の欠けを減らします。拡大・縮小された画面では、読み違いが増えることがあります。">
+                    <ToggleSwitch x:Name="CleanReading" />
+                </c:SettingRow>
+                <c:SettingRow Header="右ダブルクリックのとき、元の画面と状態を保存" Description="訳し直す前の画面を、この PC の snapshots フォルダーに保存します。プライベートの間と、チャットのアプリでは保存しません。">
+                    <ToggleSwitch x:Name="SaveSnapshot" />
+                </c:SettingRow>
+                <c:SettingRow Header="追跡の判定を記録" Description="文字を追えたかどうかの数値を、この PC の stakes フォルダーに記録します。文と画面は残しません。">
+                    <ToggleSwitch x:Name="StakeShadow" />
+                </c:SettingRow>
                 <c:SettingRow Header="読み上げソフトに自動で出すとき、前面の窓にだけ出す"
                               Description="切ると、重ねている窓が後ろにあっても出します（Accessibility Insights などで木を見るとき用）。プライベート・チャットのアプリ・パスワードの欄では、切っても出しません。">
                     <ToggleSwitch x:Name="SrFrontOnly" />

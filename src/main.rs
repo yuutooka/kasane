@@ -1370,8 +1370,8 @@ impl App {
                 if source_changed {
                     println!("読む言語: {}", new.source_lang.name());
                 }
-                // 言語と文中の採色は OCR 結果から作るため、現在の窓を読み直す。
-                if source_changed || inline_color_changed {
+                // 言語・文中の採色・読み方は OCR 結果から作るため、現在の窓を読み直す。
+                if source_changed || inline_color_changed || new.clean_reading != old.clean_reading {
                     self.refresh_all();
                 }
             }

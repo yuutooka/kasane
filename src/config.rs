@@ -54,6 +54,7 @@ const BOOL_KEYS: &[&str] = &[
     "w1_collect",
     "stake_shadow",
     "stake_keep",
+    "clean_reading",
     "read_while_moving",
     "auto_display_timing",
     "context",

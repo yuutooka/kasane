@@ -146,6 +146,11 @@ fn cases_dir() -> PathBuf {
 
 #[test]
 fn decoder_matches_every_reference_case() {
+    // 公開版のソースには見本のデータを入れていないので、そのときは飛ばす
+    if !cases_dir().exists() {
+        eprintln!("skipped: no reference cases in {}", cases_dir().display());
+        return;
+    }
     let mut specs: Vec<(String, Value)> = std::fs::read_dir(cases_dir())
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))

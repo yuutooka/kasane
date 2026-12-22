@@ -479,6 +479,9 @@ pub struct Options {
     pub stake_shadow: bool,
     /// 杭の段2。原文の形が同じ場所に残った訳を保つ（標準は切）。
     pub stake_keep: bool,
+    /// 行頭にかかる物・飾り・数字と紛れる I を、取り込んだ画素で確かめて読む（標準は切。pipeline/reading.rs と
+    /// pipeline/edit/leading.rs の両方。片方だけでは字の欠けか行の一時的な消えが残る）
+    pub clean_reading: bool,
     /// 動いている間も読んで訳す（標準は切）。切: 画面が動いている間は OCR を 1.5 秒おきに控え、動いている所で新しく
     /// 読めた文は止まってから描く。入: 動いている間も 0.6 秒（か OCR の時間の 3 倍）おきに読み、止まるのを待たずに描く
     /// （読んだあとに訳の位置がずれて読んだ位置が古いときだけ待つ）
@@ -632,6 +635,7 @@ impl Default for Options {
             w1_collect: false,
             stake_shadow: true,
             stake_keep: false,
+            clean_reading: false,
             read_while_moving: false,
             auto_display_timing: false,
             context: true,
@@ -685,6 +689,16 @@ pub fn temporal_ground() -> bool {
 
 pub fn stake_keep() -> bool {
     OPTIONS.read().is_ok_and(|o| o.stake_keep)
+}
+
+/// 設定 `clean_reading`。測定用に、環境変数 `name` が 1 か 0 なら、その処理だけをそちらに合わせる。
+pub fn clean_reading(env: &std::sync::OnceLock<Option<bool>>, name: &str) -> bool {
+    let forced = *env.get_or_init(|| match std::env::var(name).as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    forced.unwrap_or_else(|| OPTIONS.read().is_ok_and(|o| o.clean_reading))
 }
 
 /// 設定 `uia`（書いていなければ None）。設定全体を写さずに読む。
@@ -768,6 +782,7 @@ pub fn options_from(v: Option<&Value>) -> Options {
         w1_collect: v["w1_collect"].as_bool().unwrap_or(d.w1_collect),
         stake_shadow: v["stake_shadow"].as_bool().unwrap_or(d.stake_shadow),
         stake_keep: v["stake_keep"].as_bool().unwrap_or(d.stake_keep),
+        clean_reading: v["clean_reading"].as_bool().unwrap_or(d.clean_reading),
         read_while_moving: v["read_while_moving"].as_bool().unwrap_or(d.read_while_moving),
         auto_display_timing: v["auto_display_timing"].as_bool().unwrap_or(d.auto_display_timing),
         context: v["context"].as_bool().unwrap_or(d.context),

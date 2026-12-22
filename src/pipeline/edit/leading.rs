@@ -4,8 +4,8 @@ use super::{bgra_rows, clip, delta, luma, Placement, Rect, UiaBlock};
 use std::sync::OnceLock;
 
 pub(in crate::pipeline) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("KASANE_EDGE_GUARD").as_deref() == Some("1".as_ref()))
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    crate::panel::clean_reading(&ENV, "KASANE_EDGE_GUARD")
 }
 
 pub(in crate::pipeline) fn crossing(s: &Placement, now: &[u8], part: Rect, view: Rect) -> bool {

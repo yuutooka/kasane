@@ -8,10 +8,12 @@
 
 mod edge;
 mod edit;
+mod glyph;
 mod inputs;
 mod occlusion;
 mod painter;
 mod probe;
+mod reading;
 mod snapshot_take;
 mod w2;
 
@@ -927,6 +929,9 @@ impl OcrWorker {
                     if k2_on {
                         crate::k2::start();
                     }
+                    // 色を持ち上げた再確認では、その色と数字の判定を優先する。
+                    let ink = (k2_on && reading::enabled() && lifted.is_empty())
+                        .then(|| reading::isolate(&mut job.px, w as usize));
                     // 低遅延: K2 の行の検出（NPU。画素だけを見る）を、OCR（CPU）と同時に回す（続けて回すと、1 回の読みが
                     // 検出の 50 ms ほど長い）。R1 の読みは OCR の語と突き合わせるので、OCR のあと
                     let ((read, ocr_ms), detected) = std::thread::scope(|s| {
@@ -945,6 +950,9 @@ impl OcrWorker {
                         _ => None,
                     };
                     let k2_loading = k2_on && k2.is_none() && crate::k2::loading();
+                    if let Some(ink) = ink {
+                        ink.restore(&mut job.px, w as usize);
+                    }
                     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
                     // Retain the raw capture for ground, motion and freshness checks.
                     for (i, bgr) in original.into_iter().rev() {
@@ -6339,6 +6347,9 @@ pub(crate) fn shape_read(
         .into_iter()
         .zip(code)
         .map(|(mut l, code)| {
+            if support.is_some() && reading::enabled() && glyph::ornament(px, area.w as usize, l.rect) {
+                l.text.clear();
+            }
             l.rect.x += area.x;
             l.rect.y += area.y;
             // 字の間をあけた題の切れ端: 字をつなぎ、4 字以上の辞書の語にならなければ訳さない（記号だけの行にする）
@@ -7827,7 +7838,7 @@ pub fn k2_reread_with(
         Some(d) => d,
         None => crate::k2::detect_wait(px, pw, area.h as usize),
     };
-    let (found, t) = match detected? {
+    let (mut found, t) = match detected? {
         Ok(r) => r,
         Err(e) => {
             return Some(K2Read {
@@ -7841,6 +7852,9 @@ pub fn k2_reread_with(
             })
         }
     };
+    if reading::enabled() {
+        found.retain(|l| l.score < K2_SUPPORT_SCORE || !glyph::ornament(px, pw, quad_bounds(&l.quad_window)));
+    }
     let lines: Vec<_> = found.iter().filter(|l| l.score >= crate::k2::MIN_SCORE).collect();
     let as_seen = |l: &&crate::k2::decode::Line| K2Seen {
         rect: quad_bounds(&l.quad_window),
@@ -8134,6 +8148,22 @@ pub fn k2_reread_with(
                 }
                 WordCall::Differed { text, took_r1, by_dict, digits } => {
                     count_align.differed += 1;
+                    if *digits && reading::enabled() && glyph::capital_i(px, pw, w, r, todo.iter().flat_map(|line| {
+                        line.reading.iter().flat_map(|reading| line.on.iter().map(move |&(_, _, v)| (v, reading)))
+                    })) {
+                        count_align.took_r1 += 1;
+                        revised[i][j].text = "I".into();
+                        revised[i][j].sure = false;
+                        // この語だけを数の保護から外す。ほかの数や未読の区間は残す。
+                        numbers.retain_mut(|n| {
+                            if n.line != d.core {
+                                return true;
+                            }
+                            n.words.retain(|&rect| rect != w.rect);
+                            !n.words.is_empty()
+                        });
+                        continue;
+                    }
                     let repeated = *digits && edit::steady_digit(
                         &previous_digits, &mut memo.edited_digits, &memo.rechecks, w.rect, &w.text, &r.text,
                     );

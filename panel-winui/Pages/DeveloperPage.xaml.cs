@@ -36,6 +36,9 @@ public sealed partial class DeveloperPage : UserControl
         };
         Bind.Toggle(Tilted, "tilted_text", TiltedDefault);
         Bind.Toggle(StakeKeep, "stake_keep", false);
+        Bind.Toggle(CleanReading, "clean_reading", false);
+        Bind.Toggle(SaveSnapshot, "snapshot", true);
+        Bind.Toggle(StakeShadow, "stake_shadow", true);
         Bind.Toggle(SrFrontOnly, "screen_reader_front_only", true);
         SampleHover.SelectedIndex = Prefs.SampleHover == "zebra" ? 1 : 0;
         SampleHover.SelectionChanged += (_, _) =>
