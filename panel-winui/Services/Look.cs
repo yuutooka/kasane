@@ -115,6 +115,7 @@ public static class Look
         var palette = new Dictionary<string, Color>(Palettes[(Style, Dark)]);
         if (Flat && Style is LookStyle.Standard or LookStyle.Acrylic)
             palette["PageBrush"] = Dark ? Color.FromArgb(255, 0x20, 0x20, 0x20) : Color.FromArgb(255, 0xF3, 0xF3, 0xF3);
+        if (_clear) palette["NavigationViewContentBackground"] = Colors.Transparent;
         foreach (var theme in new[] { "Dark", "Light" })
         {
             if (Application.Current.Resources.MergedDictionaries.Count < 2) break;
@@ -149,6 +150,19 @@ public static class Look
         bar.ButtonPressedBackgroundColor = Dark ? Color.FromArgb(0x10, 255, 255, 255) : Color.FromArgb(0x0A, 0, 0, 0);
 
         Applied?.Invoke();
+    }
+
+    static bool _clear;
+
+    /// <summary>
+    /// 中身の面を敷かず、窓の地（Mica・アクリル）をそのまま見せる。頁の側が、要る所だけ PageLayerBrush で面を敷く
+    /// （表示の頁の小さな窓の後ろだけを透かすため）。
+    /// </summary>
+    public static void ClearContent(bool on)
+    {
+        if (_clear == on) return;
+        _clear = on;
+        Apply();
     }
 
     /// <summary>中身の面が見た目にどの色か（窓の地の代わりの色に、中身の層を重ねた色。画像を撮るとき用）。</summary>
@@ -208,7 +222,7 @@ public static class Look
         uint text1, uint text2, uint text3, uint accent, uint ink, uint page, uint titleBar, uint navPane,
         uint list, uint rowHover, uint rowSelected, uint rowBorder, uint detail, uint frame, uint ring,
         uint navSelected, uint navHover, uint navText, uint caution, uint sampleSurface,
-        uint content = 0, uint contentBorder = 0)
+        uint content = 0, uint contentBorder = 0, uint band = 0)
     {
         var accentColor = C(accent);
         Color Alpha(Color c, byte a) => Color.FromArgb(a, c.R, c.G, c.B);
@@ -235,6 +249,11 @@ public static class Look
             // 普段も線を出しておく形の、ごく薄い灰色
             ["RowRestBrush"] = Color.FromArgb(0x24, C(text1).R, C(text1).G, C(text1).B),
             ["RowGlowBrush"] = C(text1).R > 0x80 ? Color.FromArgb(0x16, 0xE8, 0xB0, 0x70) : Color.FromArgb(0x1C, 0xF0, 0x9A, 0x3C),
+            // 頁の上の帯（その頁を代表する物を置く所）: 色は付けず、地より沈める（2026-12-22。前は差し色の青をうっすら）。紙は紙の色で決める
+            ["BandBrush"] = band != 0 ? C(band) : C(text1).R > 0x80 ? Color.FromArgb(0x30, 0, 0, 0) : Color.FromArgb(0x0C, 0, 0, 0),
+            // 表示の頁の小さな窓: 後ろの帯が透けない地と、細い縁
+            ["MiniWindowBrush"] = C(text1).R > 0x80 ? Color.FromArgb(255, 0x17, 0x17, 0x1A) : Color.FromArgb(255, 0xFB, 0xFB, 0xFA),
+            ["MiniWindowLineBrush"] = Alpha(C(text1), 0x38),
             ["SampleSurfaceBrush"] = C(sampleSurface),
             ["AccentFillColorDefaultBrush"] = accentColor,
             ["AccentFillColorSecondaryBrush"] = Alpha(accentColor, 0xE6),
@@ -260,6 +279,7 @@ public static class Look
             ["CardStrokeColorDefaultBrush"] = C(rowBorder),
             // 中身の面（左の列より少し明るい層。左上だけ丸い）と、その縁
             ["NavigationViewContentBackground"] = C(content),
+            ["PageLayerBrush"] = C(content),
             ["NavigationViewContentGridBorderBrush"] = C(contentBorder),
         };
         foreach (var key in AccentKeys)
@@ -350,7 +370,7 @@ public static class Look
             detail: 0xFFFAF8F2, frame: 0x00000000, ring: 0xFF8A8274,
             navSelected: 0x1F8A6A3C, navHover: 0x0D3C321E, navText: 0xFF3D3933, caution: 0xFF9A6A2E,
             sampleSurface: 0xFFFFFFFF,
-            content: 0xFFF6F3EC, contentBorder: 0x14000000),
+            content: 0xFFF6F3EC, contentBorder: 0x14000000, band: 0x2E8A6A3C),
         [(LookStyle.Paper, true)] = Palette(
             text1: 0xFFECE6DA, text2: 0xFFB4AC9E, text3: 0xFF8E8678, accent: 0xFF9DB8D8, ink: 0xFF1B1A17,
             page: 0xFF1A1916, titleBar: 0x00000000, navPane: 0x00000000,
@@ -358,7 +378,7 @@ public static class Look
             detail: 0xFF2A2824, frame: 0x00000000, ring: 0xFF8E8678,
             navSelected: 0x1CE8D8BC, navHover: 0x0AFFF8E8, navText: 0xFFD8D1C4, caution: 0xFFD9A55A,
             sampleSurface: 0xFFF4F1EA,
-            content: 0xFF25231F, contentBorder: 0x40000000),
+            content: 0xFF25231F, contentBorder: 0x40000000, band: 0x24E8D8BC),
         [(LookStyle.Acrylic, true)] = Palette(
             text1: 0xEBFFFFFF, text2: 0xB3FFFFFF, text3: 0x8CFFFFFF, accent: 0xFF6AB0E8, ink: 0xFF111111,
             page: 0x00000000, titleBar: 0x00000000, navPane: 0x00000000,
@@ -501,6 +521,43 @@ public static class Prefs
         }
     }
 
+    /// <summary>表示の頁の小さな窓の後ろ: "thin"（地より少しだけ沈める。標準）、"none"（何も敷かない）、"clear"（窓の地まで透かす）。</summary>
+    public static string Stage
+    {
+        get => Live.Str(Read(), "stage", "thin") switch
+        {
+            "none" => "none",
+            "clear" => "clear",
+            _ => "thin",
+        };
+        set
+        {
+            Change(p => p["stage"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>設定の説明を、いつも行の中に出すか（標準は出さず、ポイントしたときに一言で出す）。入り切りは開発者向けの頁。</summary>
+    public static bool NotesAlways
+    {
+        get => Live.Bool(Read(), "notes_always", false);
+        set
+        {
+            Change(p => p["notes_always"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    public static bool Trials
+    {
+        get => KasaneFiles.AppRoot is null && Live.Bool(Read(), "trials", false);
+        set
+        {
+            Change(p => p["trials"] = value);
+            Changed?.Invoke();
+        }
+    }
+
     /// <summary>
     /// 見本の窓（パネルの横に出す英文の窓。本体が今の設定で本当に訳す）を出すか。標準は出さない
     /// （訳すと翻訳エンジンを使うので、入れたときだけ）。Services/SampleWindow.cs
@@ -515,11 +572,11 @@ public static class Prefs
         }
     }
 
-    /// <summary>見本にポイントしたとき、作り直した所を強調するか（見本の右クリックで入り切り）。</summary>
-    public static bool SamplePixels
+    /// <summary>見本に、敷いた背景の広さの点線と、作り直した所を出すか（「範囲」のボタンか、見本の右クリックで入り切り。標準は出さない）。</summary>
+    public static bool SampleRange
     {
-        get => Live.Bool(Read(), "sample_pixels", true);
-        set => Change(p => p["sample_pixels"] = value);
+        get => Live.Bool(Read(), "sample_range", false);
+        set => Change(p => p["sample_range"] = value);
     }
 
     /// <summary>作り直した所の強調の色: "light"（水色。標準）か "blue"（青）。</summary>
@@ -594,17 +651,17 @@ public static class Prefs
     }
 
     /// <summary>
-    /// 行に乗せたときの線の伸び方: "both"（両端から同時に。標準）、"near"（マウスに近い端から遠い端へ）、
+    /// 行に乗せたときの線の伸び方: "near"（マウスに近い端から遠い端へ。標準）、"both"（両端から同時に）、
     /// "text"（項目の字の側から操作へ）、"fade"（引かずに、線全体がうっすら浮かぶ）。
     /// </summary>
     public static string RowLineFrom
     {
-        get => Live.Str(Read(), "row_line_from", "both") switch
+        get => Live.Str(Read(), "row_line_from", "near") switch
         {
-            "near" => "near",
+            "both" => "both",
             "text" => "text",
             "fade" => "fade",
-            _ => "both",
+            _ => "near",
         };
         set
         {
@@ -629,6 +686,13 @@ public static class Prefs
     {
         get => Live.Str(Read(), "dev_part", "kasane") == "panel" ? "panel" : "kasane";
         set => Change(p => p["dev_part"] = value);
+    }
+
+    /// <summary>表示の頁の見本をしまっているか（題の帯だけを残す）。</summary>
+    public static bool SampleFolded
+    {
+        get => Live.Bool(Read(), "sample_folded", false);
+        set => Change(p => p["sample_folded"] = value);
     }
 
     /// <summary>表示の頁で、どのタブを見ているか: "how"（表示のしかた）・"look"（訳文の見た目）・"fit"（収まらないとき）。</summary>
@@ -704,11 +768,25 @@ public static class Prefs
         }
     }
 
+    /// <summary>ボタンやアイコンの弾む動き（標準は入。Windows の「アニメーション効果」が切なら、入でも動かない）。Services/Bounce.cs</summary>
+    public static bool Bounce
+    {
+        get => Live.Bool(Read(), "bounce", true);
+        set => Change(p => p["bounce"] = value);
+    }
+
     /// <summary>左の列を開いているか（閉じるとアイコンだけ）。</summary>
     public static bool PaneOpen
     {
         get => Live.Bool(Read(), "pane_open", true);
         set => Change(p => p["pane_open"] = value);
+    }
+
+    /// <summary>試作の窓の、置いた場所（画面の画素）と、たたんだとき・開いたときの大きさ（DIP）。</summary>
+    public static int[] Neo
+    {
+        get => Read()["neo"] is JsonArray { Count: 6 } a ? [.. a.Select(x => (int)(Live.Num(x) ?? 0))] : [];
+        set => Change(p => p["neo"] = new JsonArray([.. value.Select(v => (JsonNode)v)]));
     }
 
     /// <summary>窓の位置と大きさ（画面の画素）。</summary>

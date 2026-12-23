@@ -31,12 +31,26 @@ public sealed partial class MainWindow : Window
         Look.Applied += ShowDeepWater;
         ShowDeepWater();
         Live.Changed += ShowStatus;
+        Nav.ItemInvoked += (_, e) =>
+        {
+            if (e.InvokedItemContainer == StatusItem) OnStatusInvoked();
+        };
+        HomePage.StartChanged += failed =>
+        {
+            ShowStatus();
+            if (failed) Go("home"); // 理由はホームの帯に出る
+        };
         Prefs.Changed += ShapeDrawer;
 
         // 確かめる用: --style standard|paper|acrylic、--mode system|light|dark（指定すると、選んだものとして残る）
         if (Arg("--style") is { } style && Enum.TryParse<LookStyle>(style, true, out var st)) Look.Set(st);
         if (Arg("--mode") is { } mode && Enum.TryParse<LookMode>(mode, true, out var md)) Look.Set(md);
-        Go(Arg("--page") ?? "home");
+        // 試作中の頁は、開発者向けの頁で入れたときだけ
+        void ShowTrials() => LabItem.Visibility = Prefs.Trials ? Visibility.Visible : Visibility.Collapsed;
+        ShowTrials();
+        Prefs.Changed += ShowTrials;
+        var page = Arg("--page") ?? "home";
+        Go(page == "lab" && !Prefs.Trials ? "home" : page);
         // 左の列は、前に閉じたときのまま（開いているか、アイコンだけか）。NavigationView は最初の配置で列を開くので、
         // 読み込みが済んでから戻し、それまでの開け閉めは残さない
         Nav.Loaded += (_, _) => DispatcherQueue.TryEnqueue(() =>
@@ -51,18 +65,21 @@ public sealed partial class MainWindow : Window
         // 確かめる用: --hover-text 字。その字の行を見える所へ出し、マウスを乗せたときと同じ見せ方をする（画像を撮るため。
         // 本物のカーソルは動かさない）
         if (Arg("--hover-text") is { } hover) HoverLater(hover);
+        if (Arg("--sample-drag") is { } drags) DragLater(drags);
         FitPagePadding();
 
         Live.Start(DispatcherQueue);
         // 見本の窓（表示の頁の「見本の窓」を入れたとき、パネルが前にある間だけ横に出す英文の窓）
         SamplePreview.Attach(this);
         // 配った形のスタートメニュー・インストールの終わりから: 本体が動いていなければ、いっしょに起動する
+        if (_args.Contains("--starting")) HomePage.PreviewStarting(); // 起動を待つ見た目だけ（本体は起動しない）
+        if (Arg("--sweep") is { } every) HomePage.PreviewSweep(int.Parse(every)); // 起動のボタンの切り替わりだけ（同じく）
         if (_args.Contains("--start")) HomePage.StartIfStopped();
         Root.Loaded += (_, _) =>
         {
             if (Nav.SelectedItem is NavigationViewItem item) item.Focus(FocusState.Programmatic);
         };
-        Closed += (_, _) => SaveBounds();
+        Closed += (_, _) => { SaveBounds(); DisplayPage.CloseFloat(); };
 
         if (Arg("--layout-check") is { } output) LayoutCheck.Run(this, output);
         if (Arg("--full-shots") is { } shots) LayoutCheck.FullShots(this, shots);
@@ -127,7 +144,7 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>試しの画面の左上（環境変数 KASANE_TEST_AT の "x,y"、画面の画素）。試しのときだけ入っている。</summary>
-    static PointInt32? TestScreenAt() =>
+    internal static PointInt32? TestScreenAt() =>
         Environment.GetEnvironmentVariable("KASANE_TEST_AT")?.Split(',') is [var x, var y]
         && int.TryParse(x, out var px) && int.TryParse(y, out var py) ? new PointInt32(px, py) : null;
 
@@ -167,21 +184,27 @@ public sealed partial class MainWindow : Window
         DeepWater.Visibility = deep ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    bool? _shownRunning;
+    string? _shownState;
 
     /// <summary>
-    /// 左下の状態。点は動いているとき濃く、止まっているとき薄い。状態が変わったときだけ動かす
-    /// （動き続けると、窓が休まず描き直すため）。動かすのは Storyboard だけ（暗黙のアニメーションは使わない。Fade の注を参照）。
+    /// 左下の状態。どの頁からも、押すと起動できる（印は ▶）。動いているときの印は点で、起動中は薄い。状態が変わったときだけ
+    /// 動かす（動き続けると、窓が休まず描き直すため）。動かすのは Storyboard だけ（暗黙のアニメーションは使わない。Fade の注を参照）。
     /// </summary>
     void ShowStatus()
     {
         var running = Live.Running;
-        StatusText.Text = running ? "実行中" : "停止中";
-        Tip.Set(StatusItem, StatusText.Text);
-        if (_shownRunning == running) return;
-        var first = _shownRunning is null;
-        _shownRunning = running;
-        Fade.To(StatusDot, running ? 1 : 0.3, first ? 0 : 300);
+        var state = HomePage.Starting ? "起動中…" : running ? "実行中" : "停止中";
+        if (_shownState == state) return;
+        var first = _shownState is null;
+        _shownState = state;
+        var stopped = state == "停止中";
+        StatusText.Text = state;
+        StatusAction.Visibility = stopped ? Visibility.Visible : Visibility.Collapsed;
+        var what = stopped ? "停止中（押すと起動）" : state == "実行中" ? "実行中（押すと停止を選べる）" : state;
+        Tip.Set(StatusItem, what);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(StatusItem, what);
+        StatusDot.Data = stopped ? PlayShape() : new EllipseGeometry { Center = new(8, 8), RadiusX = 4, RadiusY = 4 };
+        Fade.To(StatusDot, state == "起動中…" ? 0.4 : 1, first ? 0 : 300);
         if (first) return;
         // 動き出したら一度ふくらみ、止まったら一度すぼむ
         var peak = running ? 1.6 : 0.6;
@@ -196,6 +219,32 @@ public sealed partial class MainWindow : Window
             board.Children.Add(pulse);
         }
         board.Begin();
+    }
+
+    static PathGeometry PlayShape() => new()
+    {
+        Figures =
+        {
+            new PathFigure
+            {
+                StartPoint = new(5, 3), IsClosed = true,
+                Segments = { new LineSegment { Point = new(13, 8) }, new LineSegment { Point = new(5, 13) } },
+            },
+        },
+    };
+
+    /// <summary>左下の状態を押した: 止まっていれば起動。動いていれば、誤って止めないように「停止」をメニューから選ぶ。</summary>
+    void OnStatusInvoked()
+    {
+        if (HomePage.Starting) return;
+        if (!Live.Running)
+        {
+            HomePage.Start();
+            return;
+        }
+        var stop = new MenuFlyoutItem { Text = "kasane を停止" };
+        stop.Click += (_, _) => Live.Send("quit");
+        new MenuFlyout { Items = { stop } }.ShowAt(StatusItem);
     }
 
     bool _paneReady;
@@ -378,7 +427,22 @@ public sealed partial class MainWindow : Window
                 return;
             }
             timer.Stop();
-            if (found is not null) RowLink.Preview(found);
+            if (found is null) return;
+            RowLink.Preview(found);
+            DisplayPage.PreviewNote(found);
+        };
+        timer.Start();
+    }
+
+    /// <summary>確かめる用: 見本の題の帯を「横,縦」だけ引いて放す。「;」で区切ると 2.5 秒おきに続ける。</summary>
+    void DragLater(string drags)
+    {
+        var steps = new Queue<string>(drags.Split(';'));
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2500) };
+        timer.Tick += (_, _) =>
+        {
+            if (!steps.TryDequeue(out var step)) { timer.Stop(); return; }
+            if (step.Split(',') is [var dx, var dy]) DisplayPage.PreviewDrag(int.Parse(dx), int.Parse(dy));
         };
         timer.Start();
     }

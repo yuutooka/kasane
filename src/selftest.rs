@@ -187,6 +187,103 @@ fn a_hung_window_is_still_read_and_translated() {
     assert!(at("inputs_back").is_none());
 }
 
+/// なぞった所だけ訳す（設定 `rub`）: 何も選ばないうちは訳さず、なぞった段落だけに訳が出て、もう一度なぞると消える。
+#[cfg(test)]
+#[test]
+#[ignore = "opens a private Windows test window; build the release executable first"]
+fn rubbing_translates_only_that_paragraph() {
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("kasane.exe");
+    let child = KillOnDrop(std::process::Command::new(exe).arg("selftest-target").spawn().unwrap());
+    let mut t = HWND::default();
+    assert!(pump_until(5000, || {
+        t = window_of(child.id());
+        !t.is_invalid()
+    }));
+    let key = t.0 as isize;
+    let mut readers = Readers::new(Translator::start("mock").unwrap(), Arc::new(Mutex::new(Tm::in_memory())));
+    crate::overlay::register_class().unwrap();
+    let mut ovs = Overlays::new();
+    let attach = |ovs: &mut Overlays, readers: &mut Readers| {
+        ovs.start(t);
+        readers.start_rub(t, ovs.feeder(t).unwrap());
+        let ready = wait_event(ovs, 3000, |e| match e {
+            Event::Ready { .. } => Some(Ok(())),
+            Event::Failed { reason, .. } => Some(Err(reason.clone())),
+            _ => None,
+        });
+        assert_eq!(ready, Some(Ok(())), "重ねられない");
+    };
+    attach(&mut ovs, &mut readers);
+    // 出している訳の、元の字の所（消した字の形を囲む箱。画面の座標）
+    let shown = |r: &Readers| {
+        let ink = |g: &crate::pipeline::GroundShot| {
+            let on = || (0..g.mask.len()).filter(|&i| g.mask[i] != 0).map(|i| ((i % g.w) as i32, (i / g.w) as i32));
+            let (x0, x1) = (on().map(|p| p.0).min().unwrap_or(0), on().map(|p| p.0).max().unwrap_or(0));
+            let (y0, y1) = (on().map(|p| p.1).min().unwrap_or(0), on().map(|p| p.1).max().unwrap_or(0));
+            Rect { x: g.rect.x + x0, y: g.rect.y + y0, w: x1 - x0 + 1, h: y1 - y0 + 1 }
+        };
+        r.dump_ground(key).unwrap_or_default().iter().map(ink).collect::<Vec<_>>()
+    };
+    let wait = |r: &Readers, ovs: &mut Overlays, ms: u64, want: &dyn Fn(usize) -> bool| {
+        let from = Instant::now();
+        // 150 ms おきに聞く（続けて聞くと、読み取りの係が返事だけで手一杯になり、描く番が来ない）
+        let mut asked = Instant::now() - Duration::from_secs(1);
+        let ok = pump_until(ms, || {
+            let _ = ovs.drain();
+            if asked.elapsed() < Duration::from_millis(150) {
+                return false;
+            }
+            asked = Instant::now();
+            want(shown(r).len())
+        });
+        (ok, from.elapsed().as_millis())
+    };
+    // 選ばないうちは出ない（読めるだけの時間を待つ）
+    assert!(!wait(&readers, &mut ovs, 4000, &|n| n > 0).0, "なぞる前に訳が出た");
+    // 窓全体にすれば出る（読めていることの確かめ。どこに段落があるかも、ここで知る）
+    readers.whole(key);
+    assert!(wait(&readers, &mut ovs, 8000, &|n| n >= 2).0, "窓全体でも訳が出ない");
+    pump_until(1500, || false);
+    let all = shown(&readers);
+    println!("whole window: {all:?}");
+    readers.stop(key);
+    ovs.stop(t);
+    pump_until(1500, || {
+        let _ = ovs.drain();
+        !ovs.is_on(t)
+    });
+    let from = Instant::now();
+    attach(&mut ovs, &mut readers);
+    let r = all[0];
+    let stroke = || (0..40).map(|i| (r.x + r.w / 5 + r.w * 3 / 5 * (i % 10) / 9, r.y + r.h / 2 + i % 5 - 2)).collect::<Vec<_>>();
+    readers.rub(key, stroke());
+    let (ok, _) = wait(&readers, &mut ovs, 8000, &|n| n > 0);
+    let first = from.elapsed().as_millis();
+    assert!(ok, "なぞっても訳が出ない");
+    pump_until(2500, || false);
+    let one = shown(&readers);
+    assert_eq!(one.len(), 1, "なぞった段落だけのはず: {one:?}");
+    assert!(crate::rub::mostly_on(one[0], r), "{one:?} / {r:?}");
+    assert_eq!(readers.picked(key), Some(1));
+    readers.rub(key, stroke());
+    let (ok, off) = wait(&readers, &mut ovs, 1500, &|n| n == 0);
+    assert!(ok, "もう一度なぞっても消えない");
+    pump_until(2000, || false);
+    assert_eq!(shown(&readers).len(), 0, "消えた訳が戻った");
+    assert_eq!(readers.picked(key), Some(0));
+    readers.rub(key, stroke());
+    let (ok, again) = wait(&readers, &mut ovs, 3000, &|n| n > 0);
+    println!("first {first} ms (attach + read), off {off} ms, again {again} ms");
+    assert!(ok);
+    readers.stop(key);
+    ovs.stop(t);
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "opens a private Windows test window; build the release executable first"]
@@ -456,7 +553,7 @@ impl Scroll {
 /// - `wheel`: ホイールのように、間合いも段数もばらばらにぐっと動いて、すっと止まる（なめらかスクロールの指数の
 ///   近づき方、τ = 70 ms）。ときどき向きを変え、ときどき 0.4〜1.2 秒止まる
 /// - `jerky`: 速さが 80〜400 ms ごとに急に変わる（−2〜2 倍の速さ、4 回に 1 回は止まる）。端では跳ね返る
-fn scroll_path(profile: &str, speed: f64, seed: u64, secs: f64) -> Option<Vec<f32>> {
+pub(crate) fn scroll_path(profile: &str, speed: f64, seed: u64, secs: f64) -> Option<Vec<f32>> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut rand = move || {
         x ^= x << 13;
@@ -2176,7 +2273,7 @@ pub fn run() -> i32 {
 /// どれだけ遅れて付いていくかを測る。窓が描いた位置（記録）と、オーバーレイが動かした記録から計算した訳の位置を、窓が
 /// 描いた時刻ごとに比べる。2 行目の「見え方」は、目に付く所の数（`follow_score`: 等速の間の訳の速さの揺れと、
 /// 止まった後の行き過ぎの分け方・戻り方）。
-/// `kasane bench motion [--motion smooth|predict|flow|jump] [--profile triangle|steps|wheel|jerky] [--all-out]
+/// `kasane bench motion [--motion smooth|predict|flow|jump|leap] [--profile triangle|steps|wheel|jerky] [--all-out]
 /// [--speed 160] [--cycles 4] [--runs N]（N 回流して中央値） [--json]（数を 1 行の JSON でも出す）`
 pub fn motion_bench(args: &[String]) -> i32 {
     use crate::overlay::MotionEvent;

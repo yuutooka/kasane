@@ -35,6 +35,21 @@ public sealed partial class SettingRow : ContentControl
         set => SetValue(DescriptionProperty, value);
     }
 
+    bool _brief;
+
+    /// <summary>説明を行の中に出さない（出す場所を頁が別に持つとき。読み上げ用の説明は残る）。</summary>
+    public bool Brief
+    {
+        get => _brief;
+        set
+        {
+            if (_brief == value) return;
+            _brief = value;
+            ShowDescription();
+            Fit(ActualWidth);
+        }
+    }
+
     public SettingRow()
     {
         DefaultStyleKey = typeof(SettingRow);
@@ -106,6 +121,7 @@ public sealed partial class SettingRow : ContentControl
 
     /// <summary>見出しと説明に残したい幅（DIP）。これより狭くなるなら、操作を説明の下に回す。</summary>
     const double MinTextWidth = 240;
+    const double MinHeaderWidth = 120; // 説明を出していないとき
     const double Gap = 24;
 
     protected override void OnApplyTemplate()
@@ -127,7 +143,7 @@ public sealed partial class SettingRow : ContentControl
     void Fit(double width)
     {
         if (_grid is null || _content is null || width <= 0) return;
-        var need = Padding.Left + Padding.Right + Gap + MinTextWidth + _content.DesiredSize.Width;
+        var need = Padding.Left + Padding.Right + Gap + (_brief ? MinHeaderWidth : MinTextWidth) + _content.DesiredSize.Width;
         var stack = _stacked ? width < need + 16 : width < need;
         if (stack == _stacked) return;
         _stacked = stack;
@@ -144,7 +160,7 @@ public sealed partial class SettingRow : ContentControl
     void ShowDescription()
     {
         if (_description is not null)
-            _description.Visibility = string.IsNullOrEmpty(Description) ? Visibility.Collapsed : Visibility.Visible;
+            _description.Visibility = _brief || string.IsNullOrEmpty(Description) ? Visibility.Collapsed : Visibility.Visible;
     }
 }
 

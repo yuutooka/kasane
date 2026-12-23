@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Kasane.Panel.Pages.TouchPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    RequestedTheme="Dark">
+    <!-- 試作の窓の「表示」: 設定の一覧の代わりに、見本そのものを触る。触れる所は 3 つ（画面・訳の背景・訳の字）で、下の名札と細い線で結ばれている。
+         白く塗った所は、いま効いている物。触っている所だけが明るい -->
+    <UserControl.Resources>
+        <!-- つまみと線も、この窓の白で（アプリの差し色の青は使わない） -->
+        <SolidColorBrush x:Key="SliderTrackValueFill" Color="#FFF5F5F3" />
+        <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#FFF5F5F3" />
+        <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="#FFF5F5F3" />
+        <SolidColorBrush x:Key="SliderTrackFill" Color="#FF4A4A52" />
+        <SolidColorBrush x:Key="SliderTrackFillPointerOver" Color="#FF5A5A62" />
+        <SolidColorBrush x:Key="SliderTrackFillPressed" Color="#FF5A5A62" />
+        <SolidColorBrush x:Key="SliderThumbBackground" Color="#FFF5F5F3" />
+        <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#FFFFFFFF" />
+        <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#FFFFFFFF" />
+        <Style x:Key="Choice" TargetType="RadioButton">
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="Height" Value="34" />
+            <Setter Property="Padding" Value="12,0,14,0" />
+            <Setter Property="FontSize" Value="13.5" />
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="UseSystemFocusVisuals" Value="True" />
+            <Setter Property="FocusVisualMargin" Value="-2" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Grid Background="#01000000">
+                            <Border x:Name="Line" BorderBrush="#FFF5F5F3" BorderThickness="1" Opacity="0" />
+                            <Border x:Name="Fill" Background="#FFF5F5F3" Opacity="0" />
+                            <ContentPresenter x:Name="Label" Content="{TemplateBinding Content}" Margin="{TemplateBinding Padding}"
+                                              VerticalAlignment="Center" FontSize="{TemplateBinding FontSize}" Foreground="#FFC6C6CC" />
+                            <VisualStateManager.VisualStateGroups>
+                                <VisualStateGroup x:Name="CommonStates">
+                                    <VisualState x:Name="Normal" />
+                                    <VisualState x:Name="PointerOver">
+                                        <VisualState.Setters><Setter Target="Line.Opacity" Value="0.55" /></VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Pressed">
+                                        <VisualState.Setters><Setter Target="Line.Opacity" Value="1" /></VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Disabled" />
+                                </VisualStateGroup>
+                                <VisualStateGroup x:Name="CheckStates">
+                                    <VisualState x:Name="Checked">
+                                        <VisualState.Setters>
+                                            <Setter Target="Fill.Opacity" Value="1" />
+                                            <Setter Target="Label.Foreground" Value="#FF060607" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Unchecked" />
+                                    <VisualState x:Name="Indeterminate" />
+                                </VisualStateGroup>
+                            </VisualStateManager.VisualStateGroups>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+    <Grid x:Name="Scene">
+        <StackPanel x:Name="Head" Orientation="Horizontal" Margin="20,20,0,0" HorizontalAlignment="Left" VerticalAlignment="Top">
+            <Button x:Name="Back" Background="Transparent" BorderThickness="0" Padding="10,9,10,9" VerticalAlignment="Center"
+                    AutomationProperties.Name="ホームへ戻る" ToolTipService.ToolTip="ホームへ戻る（Esc）">
+                <FontIcon Glyph="&#xE72B;" FontSize="15" Foreground="#FFF5F5F3" />
+            </Button>
+            <TextBlock x:Name="Title" Text="表示" FontSize="30" FontWeight="SemiBold" Foreground="#FFF5F5F3" Margin="6,0,0,0" VerticalAlignment="Center" />
+        </StackPanel>
+        <Button x:Name="List" Content="一覧で見る" FontSize="12.5" Foreground="#FFA9A9B0" Background="Transparent" BorderThickness="0" Padding="12,5,12,6"
+                Margin="0,26,16,0" HorizontalAlignment="Right" VerticalAlignment="Top" ToolTipService.ToolTip="表示の設定を、すべて一覧で開きます" />
+
+        <!-- 見本。下から: 元の画面・字を消した背景と訳・敷いた広さの点線 -->
+        <Grid x:Name="Picture" HorizontalAlignment="Left" VerticalAlignment="Top" Background="#FF101014">
+            <Image x:Name="After" Stretch="Fill" />
+            <Image x:Name="Before" Stretch="Fill" Opacity="0" />
+            <Canvas x:Name="Words" IsHitTestVisible="False">
+                <Border x:Name="Slip"><Grid x:Name="Ink" /></Border>
+            </Canvas>
+            <Image x:Name="Range" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
+        </Grid>
+        <!-- 小さな重ね窓のときだけの、名札の下敷きと、左の印（つかんで動かす）・右の 2 つのボタン -->
+        <Grid x:Name="Plate" HorizontalAlignment="Left" VerticalAlignment="Top" Background="#F8060607" Visibility="Collapsed">
+            <Canvas Width="15" Height="15" Margin="13,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center">
+                <Rectangle Width="10" Height="10" Stroke="#FFA9A9B0" StrokeThickness="1" />
+                <Rectangle Canvas.Left="4" Canvas.Top="4" Width="10" Height="10" Fill="#FF060607" Stroke="#FFF5F5F3" StrokeThickness="1" />
+            </Canvas>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,4,0">
+                <Button x:Name="Larger" Background="Transparent" BorderThickness="0" Padding="8" AutomationProperties.Name="大きな窓で開く" ToolTipService.ToolTip="大きな窓で開く">
+                    <FontIcon Glyph="&#xE740;" FontSize="11" Foreground="#FFA9A9B0" />
+                </Button>
+                <Button x:Name="Shut" Background="Transparent" BorderThickness="0" Padding="8" AutomationProperties.Name="閉じる" ToolTipService.ToolTip="閉じる（Esc）">
+                    <FontIcon Glyph="&#xE8BB;" FontSize="10" Foreground="#FFA9A9B0" />
+                </Button>
+            </StackPanel>
+        </Grid>
+        <!-- 触れている所の枠と角の点、名札への線 -->
+        <Canvas x:Name="Marks" IsHitTestVisible="False" />
+        <Canvas x:Name="Tags" />
+
+        <ScrollViewer x:Name="Options" HorizontalAlignment="Left" VerticalAlignment="Top" VerticalScrollBarVisibility="Auto">
+            <Grid>
+                <StackPanel x:Name="ModePart" Visibility="Collapsed" />
+                <StackPanel x:Name="GroundPart" Visibility="Collapsed" />
+                <StackPanel x:Name="TextPart" Visibility="Collapsed" Spacing="12" Margin="8,2,12,8">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Slider x:Name="Scale" Minimum="60" Maximum="150" StepFrequency="1" VerticalAlignment="Center" AutomationProperties.Name="字の大きさ" />
+                        <TextBlock x:Name="ScaleText" Grid.Column="1" Width="50" TextAlignment="Right" VerticalAlignment="Center" Foreground="#FFF5F5F3" />
+                    </Grid>
+                    <ComboBox x:Name="FontChoice" HorizontalAlignment="Stretch" AutomationProperties.Name="書体" />
+                    <Grid x:Name="Outlines" ColumnSpacing="4" />
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
+        <TextBlock x:Name="Note" HorizontalAlignment="Left" VerticalAlignment="Top" FontSize="12.5" LineHeight="20" TextWrapping="Wrap" Foreground="#FFA9A9B0" IsHitTestVisible="False" />
+    </Grid>
+</UserControl>

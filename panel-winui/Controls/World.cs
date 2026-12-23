@@ -1,0 +1,672 @@
+using System.Numerics;
+using Kasane.Panel.Services;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using Windows.Foundation;
+using Color = Windows.UI.Color;
+
+namespace Kasane.Panel.Controls;
+
+/// <summary>
+/// 試作の窓の世界。ふだんは、アプリの画面（見本の絵）が窓いっぱいにあり、真正面から見ている。止まっている間は点の絵で、
+/// 起動すると字のある所から輪郭の線が浮かび、その線の中へ元の色が流れ込んで（Cells）、原文の字が点にほどけて訳文に集まる。
+/// 中を見るときはカメラが斜め上へ回り込み、kasane の段（画面・読んだ字・翻訳・消した背景・訳文）に分かれ、傾いた画面の色は、輪郭の線だけを残して手前へすべり落ちる。字に焦点を当てる場面なので、
+/// 文は後ろ半分だけを大きく見せ、絵は字のまわりだけを残して外側を溶かす（外側を輪郭の線だけで残す見せ方も見比べている）。
+/// </summary>
+public sealed partial class World : UserControl
+{
+    /// <summary>下から順の段（本体が進む順と同じ）。</summary>
+    public enum Lane { Screen, Read, Turn, Ground, Text }
+    const int Count = 5;
+
+    /// <summary>帯が左右に伸びる先（窓より十分に外）と、上の題名・下の起動の言葉のために空けておく高さ。</summary>
+    const float Far = 3200;
+    const double Head = 40, Tail = 76;
+
+    /// <summary>斜めから見る場面で、字のまわりの外をどう見せるか（見比べている。窓では F で替わる。KASANE_STAGE_FLOOR でも選べる）: lines 輪郭の線だけ残す、melt 溶かして無くす、dots 点の絵にする。</summary>
+    public static readonly string[] Floors = ["lines", "melt", "dots"];
+    public static string Floor { get; private set; } = Environment.GetEnvironmentVariable("KASANE_STAGE_FLOOR") is { Length: > 0 } given ? given : Floors[0];
+
+    readonly StageSet _set;
+    readonly Cells _cells;
+    readonly Compositor _compositor = Tilt.Compositor;
+    readonly Camera _camera = new();
+    readonly Canvas _floor = new(), _air = new();
+    readonly Border _lanes = new();
+    readonly Rectangle _dusk;
+    readonly Dust _dust = new();
+    /// <summary>On は訳が出ている割合、T は元の色が広がった段（X・Y は、その中心）、
+    /// S は画面の色がすべり落ちた割合、Keep はそのとき字のまわりの色を残すか、Rest は止まって休んでいる割合、Gap は段の間、Edge と Grain は斜めのときの輪郭の線・点の絵の濃さ、L0〜L4 は段の明るさ（ほかの段に触れている間は暗い）。</summary>
+    readonly CompositionPropertySet _state;
+    /// <summary>動いている間に、字の所から広がる輪（X・Y は中心、T は広がった段）。</summary>
+    readonly CompositionPropertySet _ring;
+    readonly ContainerVisual[] _lane = new ContainerVisual[Count];
+    readonly SpriteVisual?[] _fill = new SpriteVisual?[Count];
+    readonly SpriteVisual[][] _rails = new SpriteVisual[Count][];
+    /// <summary>段を選んだとき、帯から縦にこぼれる色。</summary>
+    readonly SpriteVisual _streak;
+    readonly InsetClip _streakClip;
+    /// <summary>背景の段の、塗る形・塗った地・札。いちばん上の段の、訳文。</summary>
+    readonly SpriteVisual _shape, _ground, _plate, _ja;
+    readonly InsetClip _jaClip;
+    string _shapeName = "";
+    bool _light;
+    float _strength = 0.6f, _gap;
+    bool _on;
+    Lane? _marked;
+    Shot _flat, _split, _upper;
+
+    /// <summary>いま段が離れているか。</summary>
+    public bool Apart { get; private set; }
+
+    public World(StageSet set, Cells cells)
+    {
+        (_set, _cells) = (set, cells);
+        IsTabStop = false;
+        IsHitTestVisible = false;
+        AutomationProperties.SetAccessibilityView(this, AccessibilityView.Raw);
+        _state = _compositor.CreatePropertySet();
+        foreach (var name in new[] { "On", "T", "X", "Y", "S", "Keep", "Rest", "Gap" }) _state.InsertScalar(name, 0);
+        _state.InsertScalar("Rest", 1);
+        for (var i = 0; i < Count; i++) _state.InsertScalar("L" + i, 1);
+        _state.InsertScalar("Edge", Floor == "lines" ? 1 : 0);
+        _state.InsertScalar("Grain", Floor == "dots" ? 1 : 0);
+
+        // ---- 床: 点の格子、画面の光が落ちた所、アプリの画面 ----
+        var ground = Host(_floor);
+        var dots = set.Brush("dots");
+        const float tile = 320;
+        var (cx, cy) = (set.Middle, (set.Frame.Top + set.Frame.Bottom) / 2);
+        for (var i = -5; i < 7; i++)
+            for (var k = -5; k < 6; k++)
+            {
+                var one = Sprite(dots, cx + i * tile - tile / 2, cy + k * tile - tile / 2, tile, tile);
+                Follow(one, "Opacity", "0.34 + 0.4 * cam.Rise");
+                ground.Children.InsertAtTop(one);
+            }
+        if (set.Wall.Width > 0)
+        {
+            var wall = Sprite(set.Brush("wall"), set.Wall);
+            Follow(wall, "Opacity", $"Clamp(state.T / {Cells.Last}, 0, 1) * (1 - state.S) * (1 - {Crop})");
+            ground.Children.InsertAtTop(wall);
+        }
+        // 元の色は、字のある所から、輪郭の線の中へ流れ込む。先に線が浮かび、升 1 つずつの色が続き、元の絵になる
+        var (row, whole) = ((float)(set.En.Y + set.En.Height / 2), new Vector2((float)set.Screen.Width, (float)set.Screen.Height));
+        _state.InsertScalar("X", (float)(set.En.X + set.En.Width / 2 - set.Screen.X));
+        _state.InsertScalar("Y", row - (float)set.Screen.Y);
+        var falls = set.Has("fall");
+        CompositionSurfaceBrush Flood(CompositionPropertySet now, int ahead = 0) => falls ? cells.Fall(set, now, ahead) : cells.Wave(now, whole, default, cells.Size, ahead);
+        CompositionMaskBrush Through(CompositionBrush source, CompositionBrush mask)
+        {
+            var brush = _compositor.CreateMaskBrush();
+            (brush.Source, brush.Mask) = (source, mask);
+            return brush;
+        }
+        CompositionMaskBrush Pixels(CompositionSurfaceBrush mask) => Through(Cells.Fit(set.Brush("pixel"), whole, default, new Vector2(cells.Across, cells.Rows) * cells.Size, cells.Size), mask);
+        const string Slid = "Clamp(state.S * 14, 0, 1)", Lit = $"(state.T < 0.5 ? 0 : 1) * ({Slid} < 1 ? 1 : 0)";
+        // 止まっている間は、眠っている元の色が、字に近い所ほど多く、升の所々でともっては消える
+        var embers = Enumerable.Range(0, Cells.Embers).Select(i => Full(Pixels(cells.Sparks(i, _state, whole, default, cells.Size)), $"0.8 * state.Rest * Clamp(1 - state.T / 6, 0, 1) * (1 - {Crop}) * {Cells.Spark(i)}")).ToArray();
+        // 動いている間は、字の所から升の輪がときどき広がる（画面を見張っている）
+        _ring = _compositor.CreatePropertySet();
+        foreach (var name in new[] { "X", "Y" })
+        {
+            _state.TryGetScalar(name, out var v);
+            _ring.InsertScalar(name, v);
+        }
+        _ring.InsertScalar("T", 0);
+        Follow(_ring, "T", $"Floor(Clamp((Mod(beat.S / 9, 1) * 9 - 0.8) / 2.6, 0, 1) * {Cells.Last} + 0.5)");
+        const string Ring = $"(state.T > 24.5 ? 1 : 0) * (ring.T > 0.5 ? 1 : 0) * (ring.T < 24.5 ? 1 : 0) * (state.S > 0.001 ? 0 : 1) * (1 - {Crop})";
+        // 下から: 無地、止まっている間の点の絵、斜めのときの輪郭の線と、字のまわりだけの絵、動いている間の元の色の絵、原文の字
+        SpriteVisual Full(CompositionBrush brush, string opacity)
+        {
+            var visual = Sprite(brush, 0, 0, (float)set.Screen.Width, (float)set.Screen.Height);
+            Follow(visual, "Opacity", opacity);
+            return visual;
+        }
+        var said = Sprite(set.Ink("en", Neo.InkColor), (float)(set.Part.X - set.Screen.X), (float)(set.Part.Y - set.Screen.Y), (float)set.Part.Width, (float)set.Part.Height);
+        Follow(said, "Opacity", "state.L0");
+        said.Clip = Cut(set.Half?.En, true);
+        ground.Children.InsertAtTop(Window(Full(_compositor.CreateColorBrush(Neo.GroundColor), $"1 - {Crop}"), Full(set.Brush("grain"), $"0.82 * (1 - {Crop}) + 0.5 * state.Grain * {Crop} * (0.4 + 0.6 * state.L0)"),
+            Full(set.Brush("edges"), $"0.85 * state.Edge * Max({Crop}, {Slid} * Clamp((1 - state.S) * 4, 0, 1)) * (0.4 + 0.6 * state.L0)"), embers[0], embers[1], embers[2],
+            Full(Through(set.Brush("edges"), Flood(_state, 6)), $"0.8 * {Lit} * (state.T < 24.5 ? 1 : 0)"), Full(Pixels(Flood(_state, 2)), Lit), Full(Through(set.Brush("bare"), Flood(_state)), Lit),
+            Full(Pixels(Flood(_ring, 3)), Ring), Full(Through(set.Brush("bare"), Flood(_ring)), Ring)));
+        // 傾いた画面から、色がすべり落ちる。字のまわりだけは残り、そこから床へ、少しずつこぼれ続ける
+        if (set.Slide.Frames > 0) ground.Children.InsertAtTop(Reel("slide", set.Slide, $"Floor(state.S * {set.Slide.Frames - 1} + 0.5)", $"{Slid} * Clamp((1 - state.S) * 5, 0, 1) * Clamp(state.T / 20, 0, 1)"));
+        ground.Children.InsertAtTop(Window(Full(Through(set.Brush("bare"), set.Brush("near")), $"Max({Crop}, {Slid} * state.Keep) * state.L0")));
+        if (set.Drip.Frames > 0) ground.Children.InsertAtTop(Reel("drip", set.Drip, $"Floor(Mod(beat.S / 4.4, 1) * {set.Drip.Frames})", $"Clamp(state.S * 4 - 3, 0, 1) * {Crop} * (0.2 + 0.8 * state.L0)"));
+        ground.Children.InsertAtTop(Window(said));
+
+        // 升で描いた短いアニメ: こまを縦に並べた絵を、1 こまずつずらして見せる。frame は、いまのこまの番号の式
+        SpriteVisual Reel(string name, (int Top, int Rows, int Frames) reel, string frame, string opacity)
+        {
+            var (size, cell) = (new Vector2(cells.Across, reel.Rows) * cells.Size, (float)cells.Size);
+            var brush = Cells.Fit(set.Brush(name), size, default, size * new Vector2(1, reel.Frames), cell);
+            Follow(brush, "Offset", FormattableString.Invariant($"Vector2({cell / 2}, {cell / 2} - {frame} * {size.Y})"));
+            var sprite = Sprite(brush, (float)set.Screen.X, (float)set.Screen.Y + reel.Top * cell, size.X, size.Y);
+            Follow(sprite, "Opacity", opacity);
+            return sprite;
+        }
+
+        // ---- 段 ----
+        var air = Host(_lanes);
+        for (var i = 0; i < Count; i++)
+        {
+            var lane = _lane[i] = _compositor.CreateContainerVisual();
+            if (i > 0)
+            {
+                var fill = _fill[i] = _compositor.CreateSpriteVisual();
+                fill.Brush = _compositor.CreateColorBrush(Color.FromArgb(0xC4, 0x20, 0x20, 0x24)); // 下の段が、うっすら透ける面
+                Follow(fill, "Opacity", Seen);
+                lane.Children.InsertAtTop(fill);
+            }
+            _rails[i] = [Line(), Line()];
+            foreach (var rail in _rails[i])
+            {
+                Follow(rail, "Opacity", i == 0 ? "cam.Rise * 0.5" : $"{Seen} * 0.5");
+                lane.Children.InsertAtTop(rail);
+            }
+            Follow(lane, "Opacity", "state.L" + i);
+            air.Children.InsertAtTop(lane);
+            if (i < Count - 1) air.Children.InsertAtTop(Mist(i));
+        }
+        Put(Lane.Read, Sprite(set.Brush("read"), set.Part), Seen).Clip = Cut(set.Half?.En, false);
+        Put(Lane.Turn, Sprite(set.Brush("turn"), set.Part), Seen);
+        // 翻訳の段: ほどけた原文の点が流れて、訳文に集まる
+        var bright = Tilt.Dot(Neo.InkColor);
+        foreach (var (mote, i) in set.Flow.Select((m, i) => (m, i)))
+        {
+            var e = FormattableString.Invariant($"Mod(beat.S / {3.6 + i % 5 * 0.55} + {i * 0.618 % 1}, 1)");
+            var dot = Put(Lane.Turn, Sprite(bright, 0, 0, i % 4 == 0 ? 5.4f : 4.2f, i % 4 == 0 ? 5.4f : 4.2f), $"{Seen} * Clamp({e} * 7, 0, 1) * Clamp((1 - {e}) * 7, 0, 1) * {(i % 3 == 0 ? "1" : "0.75")}");
+            Follow(dot, "Offset", FormattableString.Invariant($"Lerp(Vector3({mote.From.X - 2.4}, {mote.From.Y - 2.4}, 0), Vector3({mote.To.X - 2.4}, {mote.To.Y - 2.4}, 0), {e} * {e} * (3 - 2 * {e})) + Vector3(0, {(i * 0.414 % 1 - 0.5) * 34} * Sin({e} * 3.1416), 0)"));
+        }
+        _ground = Put(Lane.Ground, Sprite(set.Brush("ground-soft"), set.Part), $"Max(state.On, {Seen})");
+        _plate = Put(Lane.Ground, Sprite(set.Ink("plate", Neo.BlackColor), set.Part), null);
+        _ground.Clip = _plate.Clip = Cut(set.Half?.En, true);
+        _shape = Put(Lane.Ground, Sprite(set.Brush("shape-soft"), set.Part), Seen);
+        _shape.Clip = Cut(set.Half?.En, false);
+        _ja = Put(Lane.Text, Sprite(set.Ink("ja", Neo.InkColor), set.Part), $"Max(state.On, {Seen})");
+        _ja.Clip = _jaClip = Cut(set.Half?.Ja, true);
+        if (set.Half is { } half) Follow(_ja, "Offset", FormattableString.Invariant($"Vector3({set.Part.X} + {half.Shift} * cam.Cut, {set.Part.Y}, 0)"));
+
+        _streak = Sprite(set.Brush("streak"), set.Screen);
+        _streak.Clip = _streakClip = _compositor.CreateInsetClip();
+        _streak.Opacity = 0;
+
+        _air.Children.Add(_lanes);
+        _air.Children.Add(_dust);
+
+        // 奥は闇に溶ける（床と段の間に置くので、段は暗くならない）
+        _dusk = new Rectangle
+        {
+            Opacity = 0, IsHitTestVisible = false,
+            Fill = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0), EndPoint = new Point(0, 1),
+                GradientStops =
+                {
+                    new GradientStop { Offset = 0, Color = Neo.GroundColor }, new GradientStop { Offset = 0.08, Color = Color.FromArgb(0xEC, 0x0F, 0x0F, 0x11) },
+                    new GradientStop { Offset = 0.42, Color = Color.FromArgb(0, 0x0F, 0x0F, 0x11) },
+                },
+            },
+        };
+        _camera.Film(_floor);
+        _camera.Film(_air);
+        Content = new Grid { Background = new SolidColorBrush(Neo.GroundColor), Children = { _floor, _dusk, _air } };
+        SizeChanged += (_, _) => Lay();
+
+        ContainerVisual Host(UIElement element)
+        {
+            var host = _compositor.CreateContainerVisual();
+            host.BorderMode = CompositionBorderMode.Soft; // 斜めにした縁を、なめらかに写す
+            ElementCompositionPreview.SetElementChildVisual(element, host);
+            return host;
+        }
+        // 段から 1 つ上の段へ昇る点: 字の所から出て、上の段に吸い込まれる（本体が進む向き）
+        ContainerVisual Mist(int i)
+        {
+            var mist = _compositor.CreateContainerVisual();
+            Follow(mist, "Offset", $"Vector3(0, 0, cam.Rise * state.Gap * {i})");
+            var (dice, soft) = (new Random(31 + i), Tilt.Dot(Color.FromArgb(255, 0xD8, 0xD8, 0xDC)));
+            var from = set.Motes.Select(m => m.From).Where(p => set.Half is not { } half || p.X >= half.En).ToArray();
+            for (var k = 0; k < (from.Length > 0 ? 13 : 0); k++)
+            {
+                var (at, wide) = (from[dice.Next(from.Length)], 3.4f + 1.6f * dice.NextSingle());
+                var e = FormattableString.Invariant($"Mod(beat.S / {5.2 + dice.NextDouble() * 3.4} + {(k + dice.NextDouble()) / 13 - i * 0.2 + 1}, 1)");
+                var dot = Sprite(soft, 0, 0, wide, wide);
+                Follow(dot, "Offset", FormattableString.Invariant($"Vector3({at.X - wide / 2}, {at.Y - wide / 2}, cam.Rise * state.Gap * {e})"));
+                Follow(dot, "Opacity", $"{Seen} * Min(state.L{i}, state.L{i + 1}) * 0.95 * Sin({e} * 3.1416)");
+                mist.Children.InsertAtTop(dot);
+            }
+            return mist;
+        }
+        // アプリの画面
+        ContainerVisual Window(params SpriteVisual[] pictures)
+        {
+            var window = _compositor.CreateContainerVisual();
+            (window.Offset, window.Size) = (new Vector3((float)set.Screen.X, (float)set.Screen.Y, 0), new Vector2((float)set.Screen.Width, (float)set.Screen.Height));
+            var clip = _compositor.CreateInsetClip();
+            (clip.TopInset, clip.BottomInset) = (set.Frame.Top - (float)set.Screen.Y, (float)(set.Screen.Y + set.Screen.Height) - set.Frame.Bottom);
+            window.Clip = clip;
+            foreach (var picture in pictures) window.Children.InsertAtTop(picture);
+            return window;
+        }
+        // 文の後ろ半分だけにする切り方（moving は、カメラの Cut に合わせて切る）
+        InsetClip Cut(float? from, bool moving)
+        {
+            var clip = _compositor.CreateInsetClip();
+            if (from is not { } x) return clip;
+            var left = x - (float)set.Part.X;
+            if (moving) Follow(clip, "LeftInset", FormattableString.Invariant($"{left} * cam.Cut"));
+            else clip.LeftInset = left;
+            return clip;
+        }
+        SpriteVisual Put(Lane lane, SpriteVisual visual, string? opacity)
+        {
+            if (opacity is not null) Follow(visual, "Opacity", opacity);
+            _lane[(int)lane].Children.InsertAtTop(visual);
+            return visual;
+        }
+    }
+
+    /// <summary>段が離れてから見え始める濃さ。</summary>
+    const string Seen = "Clamp(cam.Rise * 1.8 - 0.35, 0, 1)";
+    /// <summary>斜めになるにつれて、字のまわりだけになる割合。</summary>
+    const string Crop = "Clamp(cam.Rise * 1.5, 0, 1)";
+
+    SpriteVisual Sprite(CompositionBrush brush, Rect at) => Sprite(brush, (float)at.X, (float)at.Y, (float)at.Width, (float)at.Height);
+
+    SpriteVisual Sprite(CompositionBrush brush, float x, float y, float w, float h)
+    {
+        var visual = _compositor.CreateSpriteVisual();
+        visual.Brush = brush;
+        visual.Offset = new Vector3(x, y, 0);
+        visual.Size = new Vector2(w, h);
+        return visual;
+    }
+
+    /// <summary>細い線。上下に透ける余りのある面で描く（細い四角のまま傾けると、点線のように欠ける）。</summary>
+    SpriteVisual Line()
+    {
+        var brush = _compositor.CreateLinearGradientBrush();
+        brush.StartPoint = new Vector2(0, 0);
+        brush.EndPoint = new Vector2(0, 1);
+        foreach (var (at, alpha) in new (float, byte)[] { (0, 0), (0.28f, 0), (0.44f, 255), (0.56f, 255), (0.72f, 0), (1, 0) })
+            brush.ColorStops.Add(_compositor.CreateColorGradientStop(at, Neo.White(alpha)));
+        var line = _compositor.CreateSpriteVisual();
+        line.Brush = brush;
+        return line;
+    }
+
+    void Follow(CompositionObject target, string property, string expression)
+    {
+        var run = _compositor.CreateExpressionAnimation(expression);
+        if (expression.Contains("cam.")) run.SetReferenceParameter("cam", _camera.At);
+        if (expression.Contains("state.")) run.SetReferenceParameter("state", _state);
+        if (expression.Contains("ring.")) run.SetReferenceParameter("ring", _ring);
+        if (expression.Contains("beat.")) run.SetReferenceParameter("beat", Pulse.At);
+        if (expression.Contains("strength")) run.SetScalarParameter("strength", _strength);
+        target.StartAnimation(property, run);
+    }
+
+    // ---- 置き場所 ----
+
+    float Z(int lane) => lane * _gap;
+
+    void Lay()
+    {
+        var (w, h) = ((float)ActualWidth, (float)ActualHeight);
+        if (w < 40 || h < 40) return;
+        var narrow = w < 640;
+        var (top, bottom) = _set.Band;
+        var wide = (float)_set.Screen.Width + Far * 2;
+        // 斜め: 5 段が窓に収まる所まで寄り、余った高さは段の間に回す。段どうしは重ねない
+        var (left, right) = _set.Half is { } half ? (half.Left, half.Right) : ((float)_set.En.X, (float)_set.En.Right);
+        var (across, down) = (w * (narrow ? 0.93f : 0.86f), (float)(h - Head - Tail) * 0.96f);
+        var (lean, turn) = narrow ? (40f, -9f) : (52f, -12f); // 回り込む角度（度）。狭い窓では、字がつぶれないように浅く
+        Shot At(float zoom) => new(new Vector3((left + right) / 2, (top + bottom) / 2, Z(2)), zoom, lean, turn, Vector2.Zero, 1, 1);
+        Rect Box(float zoom) => Bounds(At(zoom), left, right);
+        var least = (bottom - top) * (_set.Strip ? 0.8f : 0.98f);
+        _gap = least;
+        var (low, high) = (0.05f, 2.1f);
+        for (var i = 0; i < 20; i++)
+        {
+            var mid = (low + high) / 2;
+            var b = Box(mid);
+            if (b.Width <= across && b.Height <= down) low = mid;
+            else high = mid;
+        }
+        var (tight, loose) = (least, least * 3f);
+        for (var i = 0; i < 16; i++)
+        {
+            _gap = (tight + loose) / 2;
+            if (Box(low).Height <= down) tight = _gap;
+            else loose = _gap;
+        }
+        _gap = tight;
+        _state.InsertScalar("Gap", _gap);
+        for (var i = 0; i < Count; i++)
+        {
+            if (_fill[i] is { } fill) (fill.Offset, fill.Size) = (new Vector3(-Far, top, 0), new Vector2(wide, bottom - top));
+            Follow(_lane[i], "Offset", $"Vector3(0, 0, cam.Rise * {Z(i)})");
+        }
+
+        _flat = _home is { } home ? Front(home.X, home.Y) : Front(w, h);
+        // 選ぶ場面: 上に重なる部品（Zones）と、同じ置き方
+        var plan = Zones.Lay(_set, w, h, XamlRoot?.RasterizationScale ?? 1);
+        var eye = new Vector2(_set.Middle, (float)(_set.En.Y + _set.En.Height / 2));
+        _upper = new Shot(new Vector3(eye, 0), plan.Zoom, 0, 0, plan.Origin + eye * plan.Zoom, 0);
+
+        var box = Box(low);
+        _split = At(low) with { Anchor = new Vector2(w / 2 - (float)(box.X + box.Width / 2), (float)(Head + (h - Head - Tail) * 0.5 - (box.Y + box.Height / 2))) };
+        foreach (var (rail, y) in _rails.SelectMany(r => new[] { (r[0], top), (r[1], bottom) }))
+            (rail.Offset, rail.Size) = (new Vector3(-Far, y - 4 / Math.Min(1, low * 1.3f), 0), new Vector2(wide, 8 / Math.Min(1, low * 1.3f)));
+        if (_home is null) _camera.Go(_opened ? _upper : Apart ? _split : _glow ? Hint : _flat, 0);
+        Placed?.Invoke();
+    }
+
+    /// <summary>
+    /// 正面の構え: 絵を窓いっぱいに。ただし字の幅が窓に入る所まで。小さい窓・狭い窓では、文の後ろ半分だけにして大きく見せる
+    /// （中を見るときと同じ半分なので、窓が広がっても、同じ字がそのまま段に分かれる）。
+    /// </summary>
+    Shot Front(float w, float h)
+    {
+        var half = w < 640 ? _set.Half : null;
+        var (left, right) = half is { } cut ? (cut.Left, cut.Right) : ((float)_set.En.X, (float)_set.En.Right);
+        var (row, high) = ((float)(_set.En.Y + _set.En.Height / 2), _set.Frame.Bottom - _set.Frame.Top);
+        var zoom = w / (right - left + 58);
+        if (half is null) zoom = MathF.Min(MathF.Max(w / (float)_set.Screen.Width, h / high), zoom);
+        // 字を真ん中に。ただし、絵の端が窓の中に入らない所まで
+        var (reach, x0, x1) = (w / 2 / zoom, (float)_set.Screen.X, (float)_set.Screen.Right);
+        var middle = x1 - x0 > reach * 2 ? Math.Clamp(half is null ? _set.Middle : (left + right) / 2, x0 + reach, x1 - reach) : (x0 + x1) / 2;
+        var centre = (_set.Frame.Top + _set.Frame.Bottom) / 2;
+        if (_set.Strip) return new Shot(new Vector3(middle, centre, 0), zoom, 0, 0, new Vector2(w / 2, MathF.Round(h * 0.47f)), 0);
+        // 字の高さは、大きい窓では下のほう（字幕の所）、低い窓では題名と起動の言葉の真ん中
+        var low = ((float)(Head + h - Tail) / 2 + 4) / h;
+        var at = low + (0.7f - low) * Math.Clamp((h - 360) / 260, 0, 1);
+        if (high * zoom > h) centre = Math.Clamp(row - (h * at - h / 2) / zoom, Math.Min(centre, _set.Frame.Top + h / 2 / zoom), _set.Frame.Bottom - h / 2 / zoom);
+        return new Shot(new Vector3(middle, centre, 0), zoom, 0, 0, new Vector2(w / 2, h / 2), 0, half is null ? 0 : 1);
+    }
+
+    /// <summary>
+    /// 窓を広げている・たたんでいる間のたたんだ大きさ。その間は、絵を広いほうの大きさで 1 度だけ並べておき、カメラはこの大きさの正面から動き出す・ここへ戻る。
+    /// null に戻すと、次に大きさが変わったときから、いまの大きさに合わせる。
+    /// </summary>
+    public void Fold(Vector2? home)
+    {
+        _home = home;
+        if (home is not null) Lay();
+    }
+
+    Vector2? _home;
+
+    Rect Bounds(Shot shot, float left, float right)
+    {
+        var points = new List<Vector2>();
+        for (var i = 0; i < Count; i++)
+            foreach (var x in new[] { left, right })
+                foreach (var y in new[] { _set.Band.Top, _set.Band.Bottom }) points.Add(shot.See(new Vector3(x, y, Z(i))));
+        var (x0, y0) = (points.Min(p => p.X), points.Min(p => p.Y));
+        return new Rect(x0, y0, points.Max(p => p.X) - x0, points.Max(p => p.Y) - y0);
+    }
+
+    /// <summary>大きさが決まり、物の場所が変わった。</summary>
+    public event Action? Placed;
+
+    /// <summary>斜めから見ているときの、段の字がある所（画面の位置の四角）。</summary>
+    public Rect PlaceOf(Lane lane)
+    {
+        var (left, right) = _set.Half is { } half ? (half.Left, half.Right) : ((float)_set.En.X, (float)_set.En.Right);
+        var points = new[] { left, right }.SelectMany(x => new[] { _set.Band.Top, _set.Band.Bottom }.Select(y => _split.See(new Vector3(x, y, Z((int)lane))))).ToArray();
+        var (x0, y0) = (points.Min(p => p.X), points.Min(p => p.Y));
+        return new Rect(x0, y0, points.Max(p => p.X) - x0, points.Max(p => p.Y) - y0);
+    }
+
+    /// <summary>斜めから見ているとき、画面の横の位置 x で、その段の帯の上と下の縁が来る高さ。</summary>
+    public (double Top, double Bottom) Span(Lane lane, double x)
+    {
+        return (Along(_set.Band.Top), Along(_set.Band.Bottom));
+
+        double Along(float y)
+        {
+            var (low, high) = (_set.Middle - Far, _set.Middle + Far);
+            for (var i = 0; i < 24; i++)
+            {
+                var mid = (low + high) / 2;
+                if (_split.See(new Vector3(mid, y, Z((int)lane))).X < x) low = mid;
+                else high = mid;
+            }
+            return _split.See(new Vector3(low, y, Z((int)lane))).Y;
+        }
+    }
+
+    /// <summary>画面のその位置に見えている段（手前の段から）。</summary>
+    public Lane? At(Point at)
+    {
+        var p = new Vector2((float)at.X, (float)at.Y);
+        for (var i = Count - 1; i >= 0; i--)
+        {
+            var y = _split.Under(p, Z(i)).Y;
+            if (y >= _set.Band.Top - 6 && y <= _set.Band.Bottom + 6) return (Lane)i;
+        }
+        return null;
+    }
+
+    // ---- 場面 ----
+
+    /// <summary>段を選んで開いた場面か（正面の 1 枚の絵に、選ぶ物が重なる）。</summary>
+    bool _opened;
+
+    /// <summary>中を見る（段に分かれる）・元の 1 枚に戻す。</summary>
+    public void Split(bool apart, bool animate = true)
+    {
+        (Apart, _opened, _glow) = (apart, false, false);
+        Mark(null);
+        _camera.Go(apart ? _split : _flat, animate ? Camera.Ms : 0);
+        Slip(apart, animate);
+        Fade.To(_dusk, apart ? 1 : 0, animate ? 420 : 1);
+    }
+
+    /// <summary>画面の色が、傾いた向きへすべり落ちる（字のまわりだけは残る）・元に戻る。</summary>
+    void Slip(bool off, bool animate)
+    {
+        if (off) Set("Keep", 1);
+        Motion.Slide(_state, "S", off ? 1 : 0, animate ? off ? Slide : 380 : 1, even: true);
+    }
+
+    /// <summary>色がすべり落ちきるまでの長さ（ms）。</summary>
+    const double Slide = 900;
+
+    void Set(string name, float to)
+    {
+        _state.StopAnimation(name);
+        _state.InsertScalar(name, to);
+    }
+
+    /// <summary>段を選んだ: 画面の色がその帯に走り、段が 1 枚に重なりながらカメラが正面へ戻ると、色が縦にこぼれて窓を埋める。その中から、上に重なる部品（Zones）の絵が出る。</summary>
+    public void Enter(Lane lane, bool animate = true)
+    {
+        (Apart, _opened) = (true, true);
+        Mark(lane);
+        if (animate && Motion.On) Spill(lane);
+        _camera.Go(_upper, animate ? 420 : 0, animate ? 60 : 0);
+        Slip(false, animate);
+        Fade.To(_dusk, 0, animate ? 200 : 1);
+        Motion.Slide(_state, "On", 1, animate ? 120 : 1);
+        Motion.Slide(_state, "T", Cells.Last, animate ? 300 : 1);
+        _jaClip.StopAnimation("RightInset");
+        _jaClip.RightInset = 0;
+    }
+
+    void Spill(Lane lane)
+    {
+        var ((top, bottom), (first, last)) = (_set.Band, _set.Frame);
+        _streak.Parent?.Children.Remove(_streak);
+        _lane[(int)lane].Children.InsertAtTop(_streak);
+        foreach (var name in new[] { "Opacity", "Offset.Y", "Size.Y" }) _streak.StopAnimation(name);
+        foreach (var name in new[] { "LeftInset", "RightInset" }) _streakClip.StopAnimation(name);
+        (_streak.Opacity, _streak.Offset, _streak.Size) = (1, new Vector3((float)_set.Screen.X, top, 0), new Vector2((float)_set.Screen.Width, bottom - top));
+        var middle = (_set.Half is { } half ? (half.Left + half.Right) / 2 : _set.Middle) - (float)_set.Screen.X;
+        (_streakClip.LeftInset, _streakClip.RightInset) = (middle, (float)_set.Screen.Width - middle);
+        Motion.Slide(_streakClip, "LeftInset", 0, 260);
+        Motion.Slide(_streakClip, "RightInset", 0, 260);
+        Motion.Slide(_streak, "Offset.Y", first, 250, 230);
+        Motion.Slide(_streak, "Size.Y", last - first, 250, 230);
+        Motion.Slide(_streak, "Opacity", 0, 200, 470);
+    }
+
+    /// <summary>選んだ段から、斜めの全体へ戻る（delay は、区切った絵が 1 枚に戻るのを待つ間）。</summary>
+    public void Leave(Lane lane, bool animate = true, double delay = 0)
+    {
+        _opened = false;
+        _camera.Go(_split, animate ? Camera.Ms : 0, delay);
+        Mark(null);
+        if (delay > 0) Motion.After(delay, Dusk);
+        else Dusk();
+
+        void Dusk()
+        {
+            if (_opened) return;
+            Fade.To(_dusk, 1, animate ? 420 : 1);
+            Slip(true, animate);
+            Motion.Slide(_state, "On", _on ? 1 : 0, animate ? 200 : 1);
+            if (!_on) Motion.Slide(_state, "T", 0, 1, animate ? Slide : 0);
+        }
+    }
+
+    /// <summary>触れている段だけを残して、ほかの段を暗くする。</summary>
+    public void Mark(Lane? lane)
+    {
+        if (_marked == lane) return;
+        _marked = lane;
+        for (var i = 0; i < Count; i++) Motion.Slide(_state, "L" + i, lane is null || lane == (Lane)i ? 1 : 0.34f, lane is null ? 220 : 120);
+    }
+
+    /// <summary>正面から見ているとき、画面を指している間だけ、カメラが少し回り込み、字が絵から浮く（押すと段に分かれることの、さわりだけ）。</summary>
+    public void Glow(bool on)
+    {
+        if (Apart || _glow == on) return;
+        (_glow, _tilts) = (on, _tilts + 1);
+        _camera.Go(on ? Hint : _flat, on ? 520 : 620);
+    }
+
+    bool _glow;
+    Shot Hint => _flat with { Zoom = _flat.Zoom * 1.05f, Lean = 8, Turn = -1.8f, Rise = 0.09f };
+
+    /// <summary>斜めのときの、字のまわりの外の見せ方を替える（見比べる用）。</summary>
+    public void Ground(string floor)
+    {
+        Floor = floor;
+        Motion.Slide(_state, "Edge", floor == "lines" ? 1 : 0, 240);
+        Motion.Slide(_state, "Grain", floor == "dots" ? 1 : 0, 240);
+    }
+
+    // ---- 起動と停止 ----
+
+    int _tilts;
+    long _began;
+
+    void Settle(bool on, double ms)
+    {
+        Motion.Slide(_state, "On", on ? 1 : 0, ms);
+        Motion.Slide(_state, "T", on ? Cells.Last : 0, 1, on ? 0 : ms);
+        Motion.Slide(_state, "Rest", on ? 0 : 1, ms);
+        if (!Apart) Set("S", 0);
+    }
+
+    /// <summary>起動・停止の印を指している間、押すとどうなるかを少しだけ見せる: 止まっていれば字のまわりの点が元の色に変わり、動いていれば色が升にほどけかける。</summary>
+    public void Peek(bool on)
+    {
+        if (Apart) return;
+        Set("Keep", 0);
+        if (_on) Motion.Slide(_state, "S", on ? 0.085f : 0, on ? 420 : 240, even: true);
+        else Motion.Slide(_state, "T", !on ? 0 : _flat.Cut > 0 ? 2 : 5, on ? 420 : 340); // 小さい窓は字のまわりしか見えないので、狭く
+    }
+
+    /// <summary>
+    /// 動いているときの見え方にする。起動すると画面が少し傾き、字のある所から、輪郭の線の中へ元の色が流れ込んで、原文の字の点が訳文に集まる。
+    /// 止めると、また傾いて、色だけが手前へこぼれ落ち、点の絵が残る。
+    /// </summary>
+    public void Power(bool on, bool animate = true)
+    {
+        if (_on == on) return;
+        _on = on;
+        if (_opened) return; // 選ぶ場面では、いつも動いているときの見え方
+        if (!animate || Apart || !Motion.On)
+        {
+            if (on) _jaClip.RightInset = 0;
+            Settle(on, animate ? 200 : 1);
+            return;
+        }
+        var (tilt, since) = (++_tilts, Environment.TickCount64 - _began);
+        _began = Environment.TickCount64;
+        _camera.Go(_flat with { Zoom = _flat.Zoom * 1.09f, Lean = 15, Turn = -3.4f }, 340);
+        Motion.After(330, () => { if (tilt == _tilts && !Apart && !_opened) _camera.Go(_glow ? Hint : _flat, 700); });
+        if (!on)
+        {
+            Motion.Slide(_state, "On", 0, 160);
+            if (since < Pour)
+            {
+                // まだ流れ込んでいる途中なら、来た道を引く
+                Motion.Slide(_state, "T", 0, 420);
+                Motion.Slide(_state, "Rest", 1, 900, 300);
+                return;
+            }
+            Set("Keep", 0);
+            Motion.Slide(_state, "S", 1, Slide * 0.9, 60, even: true);
+            var began = _began;
+            Motion.After(Slide * 0.9 + 90, () =>
+            {
+                if (_on || _opened || began != _began) return;
+                Set("T", 0);
+                if (!Apart) Set("S", 0);
+                Motion.Slide(_state, "Rest", 1, 1400);
+            });
+            return;
+        }
+        _jaClip.StopAnimation("RightInset");
+        _jaClip.RightInset = (float)_set.Part.Width;
+        Motion.Slide(_jaClip, "RightInset", 0, 380, 330);
+        Motion.Slide(_state, "On", 1, 170, 150);
+        Motion.Slide(_state, "Rest", 0, 240);
+        if (since < 260) Motion.Slide(_state, "S", 0, 220, even: true); // こぼれ始めたばかりなら、そのまま戻す
+        else
+        {
+            if (since < Slide) Set("T", 0);
+            Set("S", 0);
+            Motion.Slide(_state, "T", Cells.Last, Pour, 40, even: true);
+        }
+        var (first, wide) = ((float)_set.En.X, (float)_set.En.Width);
+        // 文の後ろ半分だけを見せているときは、点もその分だけ
+        var (from, to, shift) = _set.Half is { } half && _flat.Cut > 0 ? (half.En, half.Ja, half.Shift) : (float.MinValue, float.MinValue, 0);
+        _dust.Fly([.. _set.Motes.Where(m => m.From.X >= from && m.To.X >= to).Select((m, i) => new Mote(m.From, m.To + new Vector2(shift, 0), 0.55f + 0.45f * (i % 7) / 6, 60 + (m.From.X - first) / wide * 150))], 430);
+    }
+
+    /// <summary>色が流れ込んで、画面を満たすまでの長さ（ms）。</summary>
+    const double Pour = 1000;
+
+    // ---- 背景の形 ----
+
+    /// <summary>札の色と、明るい札に載る字の色。</summary>
+    internal static Color PlateColor(bool light) => light ? Color.FromArgb(255, 0xEC, 0xEC, 0xEA) : Color.FromArgb(255, 0x1C, 0x1C, 0x20);
+    internal static readonly Color DarkInk = Color.FromArgb(255, 0x16, 0x16, 0x19);
+
+    /// <summary>いまの背景の形と、札の色・濃さ。</summary>
+    public void Shape(string shape, bool light, float strength)
+    {
+        if (_shapeName == shape && _light == light && _strength == strength) return;
+        (_shapeName, _light, _strength) = (shape, light, strength);
+        var slip = shape == "slip";
+        Follow(_plate, "Opacity", $"Max(state.On, {Seen}) * strength");
+        _plate.IsVisible = slip;
+        ((CompositionColorBrush)((CompositionMaskBrush)_plate.Brush).Source).Color = PlateColor(light);
+        _ground.Brush = _set.Brush("ground-" + shape);
+        _shape.Brush = _set.Brush("shape-" + shape);
+        _ja.Brush = _set.Ink(_set.Of("ja", shape), slip && light ? DarkInk : Neo.InkColor);
+    }
+}

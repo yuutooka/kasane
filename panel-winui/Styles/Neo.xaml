@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- 試作の窓で使う部品の色と形: つまみと線はこの窓の白で（アプリの差し色の青は使わない）。角は丸めない -->
+    <SolidColorBrush x:Key="SliderTrackValueFill" Color="#FFF5F5F3" />
+    <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#FFF5F5F3" />
+    <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="#FFF5F5F3" />
+    <SolidColorBrush x:Key="SliderTrackFill" Color="#FF4A4A52" />
+    <SolidColorBrush x:Key="SliderTrackFillPointerOver" Color="#FF5A5A62" />
+    <SolidColorBrush x:Key="SliderTrackFillPressed" Color="#FF5A5A62" />
+    <SolidColorBrush x:Key="SliderThumbBackground" Color="#FFF5F5F3" />
+    <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#FFFFFFFF" />
+    <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#FFFFFFFF" />
+    <!-- 絵の付いた候補: 上に本物の絵（Tag）、下に名前。選んでいる物は、名前の所を白く塗る -->
+    <Style x:Key="NeoChoice" TargetType="RadioButton">
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+        <Setter Property="FocusVisualMargin" Value="-3" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Grid Background="#01000000">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <ContentPresenter Content="{TemplateBinding Tag}" />
+                        <Border Grid.RowSpan="2" BorderBrush="#38FFFFFF" BorderThickness="1" />
+                        <Border x:Name="Touched" Grid.RowSpan="2" BorderBrush="#FFF5F5F3" BorderThickness="1" Opacity="0" />
+                        <Border x:Name="Used" Grid.RowSpan="2" BorderBrush="#FFF5F5F3" BorderThickness="1" Opacity="0" />
+                        <Border x:Name="Fill" Grid.Row="1" Background="#FFF5F5F3" Opacity="0" />
+                        <ContentPresenter x:Name="Label" Grid.Row="1" Content="{TemplateBinding Content}" Margin="9,3,9,5" FontSize="{TemplateBinding FontSize}" Foreground="#FFC6C6CC" />
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver"><VisualState.Setters><Setter Target="Touched.Opacity" Value="0.7" /></VisualState.Setters></VisualState>
+                                <VisualState x:Name="Pressed"><VisualState.Setters><Setter Target="Touched.Opacity" Value="1" /></VisualState.Setters></VisualState>
+                                <VisualState x:Name="Disabled" />
+                            </VisualStateGroup>
+                            <VisualStateGroup x:Name="CheckStates">
+                                <VisualState x:Name="Checked">
+                                    <VisualState.Setters>
+                                        <Setter Target="Fill.Opacity" Value="1" />
+                                        <Setter Target="Used.Opacity" Value="1" />
+                                        <Setter Target="Label.Foreground" Value="#FF0B0E10" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Unchecked" />
+                                <VisualState x:Name="Indeterminate" />
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+</ResourceDictionary>

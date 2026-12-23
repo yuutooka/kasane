@@ -40,6 +40,17 @@ public sealed partial class DeveloperPage : UserControl
         Bind.Toggle(SaveSnapshot, "snapshot", true);
         Bind.Toggle(StakeShadow, "stake_shadow", true);
         Bind.Toggle(SrFrontOnly, "screen_reader_front_only", true);
+        TrialsGroup.Visibility = KasaneFiles.AppRoot is null ? Visibility.Visible : Visibility.Collapsed;
+        string[] stages = ["thin", "none", "clear"];
+        StageChoice.SelectedIndex = Math.Max(0, Array.IndexOf(stages, Prefs.Stage));
+        StageChoice.SelectionChanged += (_, _) =>
+        {
+            if (StageChoice.SelectedIndex >= 0) Prefs.Stage = stages[StageChoice.SelectedIndex];
+        };
+        NotesAlways.IsOn = Prefs.NotesAlways;
+        NotesAlways.Toggled += (_, _) => Prefs.NotesAlways = NotesAlways.IsOn;
+        Trials.IsOn = Prefs.Trials;
+        Trials.Toggled += (_, _) => Prefs.Trials = Trials.IsOn;
         SampleHover.SelectedIndex = Prefs.SampleHover == "zebra" ? 1 : 0;
         SampleHover.SelectionChanged += (_, _) =>
         {
@@ -636,6 +647,9 @@ public sealed partial class DeveloperPage : UserControl
     }
 
     void OnOpenFolder(object sender, RoutedEventArgs e) => Launcher.Open(KasaneFiles.Dir);
+
+    /// <summary>タブを開く（"kasane" kasane の動き・"panel" このパネルの見た目・配置）。--full-shots から使う。</summary>
+    public void ShowPart(string part) => Part.SelectedItem = part == "panel" ? PanelPartItem : KasanePartItem;
 
     /// <summary>「kasane の動き」と「このパネルの見た目・配置」を切り替える（選んだ方は次に開いたときも同じ）。</summary>
     void OnPart(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)

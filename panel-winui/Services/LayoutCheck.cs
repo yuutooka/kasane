@@ -84,15 +84,28 @@ public static class LayoutCheck
         {
             await Task.Delay(1500);
             Running = RunningStatus("local", ["main.rs — kasane — Visual Studio Code", "Steam — Library", "Settings — Display"]);
-            foreach (var page in new[] { "home", "engine", "display", "reader", "recognition", "learning", "developer" })
+            // タブのある頁は、タブごとに 1 枚（名前は display-look.png のように「頁-タブ」）
+            (string Page, string[] Parts)[] pages =
+            [
+                ("home", [""]), ("engine", [""]), ("display", ["how", "look", "fit"]), ("reader", [""]), ("recognition", [""]),
+                ("learning", [""]), ("developer", ["kasane", "panel"]), ("lab", Prefs.Trials ? [""] : []),
+            ];
+            foreach (var (page, parts) in pages)
             {
+                if (parts.Length == 0) continue; // 試作中の頁を出していない
                 window.Go(page);
-                await Settle();
-                await Task.Delay(400);
                 var pageRoot = window.PageElements.First(p => (string)p.Tag == page);
-                File.AppendAllText(Path.Combine(outDir, "sizes.txt"),
-                    $"{page}: window {window.Content.XamlRoot.Size.Width:0} page {pageRoot.ActualWidth:0} {window.PaneState}\n");
-                await Shot(pageRoot, Path.Combine(outDir, $"{page}.png"), Look.ContentColor());
+                foreach (var part in parts)
+                {
+                    if (pageRoot is Kasane.Panel.Pages.DisplayPage display) display.ShowPart(part);
+                    if (pageRoot is Kasane.Panel.Pages.DeveloperPage developer) developer.ShowPart(part);
+                    await Settle();
+                    await Task.Delay(400);
+                    var name = part == "" ? page : $"{page}-{part}";
+                    File.AppendAllText(Path.Combine(outDir, "sizes.txt"),
+                        $"{name}: window {window.Content.XamlRoot.Size.Width:0} page {pageRoot.ActualWidth:0} {window.PaneState}\n");
+                    await FullShot(pageRoot, Path.Combine(outDir, $"{name}.png"), Look.ContentColor());
+                }
             }
         }
         catch (Exception e)
@@ -296,13 +309,44 @@ public static class LayoutCheck
     static async Task Shot(FrameworkElement root, string path, Windows.UI.Color? background = null)
     {
         var target = root is UserControl { Content: ScrollViewer { Content: FrameworkElement content } } ? content : root;
+        var (data, width, height) = await Render(target, background);
+        await Save(path, data, width, height);
+    }
+
+    /// <summary>
+    /// 頁ぜんぶの絵。見出しとタブがスクロールの外にある頁（表示の頁）は、外の部分（Head）と中身を縦につなぐ
+    /// （頁をそのまま描くと、窓の高さで切れる）。
+    /// </summary>
+    static async Task FullShot(FrameworkElement root, string path, Windows.UI.Color background)
+    {
+        if (root is UserControl { Content: not ScrollViewer } page
+            && page.FindName("Head") is StackPanel head
+            && page.FindName("PageScroller") is ScrollViewer { Content: StackPanel body })
+        {
+            // 描く物の無い余白は絵に入らず、2 枚の幅と左端がずれるので、撮る間だけ地を塗る
+            var (headFill, bodyFill) = (head.Background, body.Background);
+            head.Background = body.Background = new SolidColorBrush(background);
+            await Task.Delay(50);
+            var top = await Render(head, background);
+            var rest = await Render(body, background);
+            (head.Background, body.Background) = (headFill, bodyFill);
+            if (top.Width == rest.Width)
+            {
+                await Save(path, [.. top.Data, .. rest.Data], top.Width, top.Height + rest.Height);
+                return;
+            }
+        }
+        await Shot(root, path, background);
+    }
+
+    static async Task<(byte[] Data, int Width, int Height)> Render(FrameworkElement target, Windows.UI.Color? background)
+    {
         var bitmap = new RenderTargetBitmap();
         await bitmap.RenderAsync(target);
-        var pixels = await bitmap.GetPixelsAsync();
+        var data = (await bitmap.GetPixelsAsync()).ToArray();
         if (background is { } bg)
         {
             // 透けている所を、中身の地の色で埋める（画素は前乗算の BGRA）
-            var data = pixels.ToArray();
             for (var i = 0; i < data.Length; i += 4)
             {
                 var a = data[i + 3] / 255.0;
@@ -311,12 +355,15 @@ public static class LayoutCheck
                 data[i + 2] = (byte)(data[i + 2] + bg.R * (1 - a));
                 data[i + 3] = 255;
             }
-            pixels = data.AsBuffer();
         }
+        return (data, bitmap.PixelWidth, bitmap.PixelHeight);
+    }
+
+    static async Task Save(string path, byte[] data, int width, int height)
+    {
         using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
         var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
-        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
-            (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, pixels.ToArray());
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)width, (uint)height, 96, 96, data);
         await encoder.FlushAsync();
         stream.Seek(0);
         var bytes = new byte[stream.Size];

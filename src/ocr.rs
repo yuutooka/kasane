@@ -613,7 +613,9 @@ fn key_value_line(text: &str) -> bool {
 /// 「with:」が訳された。1 行ずつ見ると文にも見える）。上下に続く行（間が行の高さの 2.5 倍まで、左右が重なる）の
 /// まとまりが 3 行以上で、その 6 割以上がコード（`looks_like_code`）か「キー: 値」の行で、6 字以上の行の 7 割以上の
 /// 字の送りが中央値から 5% 以内（等幅の字）なら、まとまりの行はみなコード。コードの行が 8 割以上なら、等幅でなくても
-pub fn code_blocks(lines: &[Line]) -> Vec<bool> {
+/// 外す。`words` は行ごとの語（`lines` と同じ順。無ければ空）: 語の位置が 1 字ずつの升にそろうまとまりは、OCR が記号を
+/// 落としても分かる形（`code_cue`）まで数え、升にそろわない行（上の普通の文）を外して見る
+pub fn code_blocks(lines: &[Line], words: &[Vec<Word>]) -> Vec<bool> {
     let n = lines.len();
     let mut group: Vec<usize> = (0..n).collect();
     fn root(g: &mut [usize], i: usize) -> usize {
@@ -650,6 +652,42 @@ pub fn code_blocks(lines: &[Line]) -> Vec<bool> {
         if members.len() < 3 {
             continue;
         }
+        if words.len() == n {
+            if let Some(on) = on_one_grid(&members, words) {
+                // 同じ高さの切れ端（「const total」と「items.length;」、「def」と「read(path):」）は、左からつないで 1 行と見る
+                let mut order = on.clone();
+                order.sort_by_key(|&i| lines[i].rect.x);
+                let mut rows: Vec<(Rect, Vec<usize>)> = Vec::new();
+                for i in order {
+                    match rows.iter_mut().find(|(r, _)| same_row(r, &lines[i].rect)) {
+                        Some(row) => row.1.push(i),
+                        None => rows.push((lines[i].rect, vec![i])),
+                    }
+                }
+                let is_code = |row: &[usize]| {
+                    let whole = row.iter().map(|&i| lines[i].text.as_str()).collect::<Vec<_>>().join(" ");
+                    code_cue(&whole)
+                        || row.iter().any(|&i| looks_like_code(&lines[i].text) || key_value_line(&lines[i].text))
+                };
+                if rows.len() >= 3 && rows.iter().filter(|r| is_code(&r.1)).count() * 10 >= rows.len() * 6 {
+                    // コードの行のすぐ隣（行の高さの 1.5 倍まで）の切れ端も、升から外れて読まれただけの続き
+                    let mut found = on;
+                    let mut k = 0;
+                    while k < found.len() {
+                        let a = lines[found[k]].rect;
+                        out[found[k]] = true;
+                        for (i, l) in lines.iter().enumerate() {
+                            let gap = (l.rect.x - (a.x + a.w)).max(a.x - (l.rect.x + l.rect.w));
+                            if !found.contains(&i) && same_row(&a, &l.rect) && gap * 2 <= a.h * 3 {
+                                found.push(i);
+                            }
+                        }
+                        k += 1;
+                    }
+                    continue;
+                }
+            }
+        }
         let code = members.iter().filter(|&&i| looks_like_code(&lines[i].text) || key_value_line(&lines[i].text)).count();
         let mut adv: Vec<f32> = members
             .iter()
@@ -674,6 +712,77 @@ pub fn code_blocks(lines: &[Line]) -> Vec<bool> {
         }
     }
     out
+}
+
+/// 真ん中の高さがそろう（1 つの行の切れ端）
+fn same_row(a: &Rect, b: &Rect) -> bool {
+    ((a.y * 2 + a.h) - (b.y * 2 + b.h)).abs() <= a.h.min(b.h)
+}
+
+/// 等幅のまとまりの中だけで使う、コードらしい形: OCR が「=」「{」を落としても残る所を見る。1 行だけでは文と区別が
+/// つかないので、`looks_like_code` には入れない。
+fn code_cue(text: &str) -> bool {
+    let t = text.trim();
+    let name = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+    let mut toks = t.split_whitespace();
+    let (first, second, third) = (toks.next().unwrap_or(""), toks.next().unwrap_or(""), toks.next());
+    // 注釈・「const total」・「if (total」・「lines = file」・「for line in lines:」（文の「…:」は、頭が大文字）
+    if ["//", "/*", "*/", "<!--", "#include", "#!", "# "].iter().any(|p| t.starts_with(p))
+        || (name(first) && second == "=")
+        || (matches!(first, "def" | "class" | "if" | "elif" | "else:" | "for" | "while" | "with" | "try:" | "except")
+            && t.ends_with(':'))
+        || (matches!(first, "const" | "let" | "var") && name(second) && third.is_none())
+        || (matches!(first, "if" | "for" | "while" | "switch" | "catch") && second.starts_with('('))
+    {
+        return true;
+    }
+    // 呼び出し「showMessage("There」「list.push(」。「item(s)」「text(old」は文にもある
+    t.split_once('(').is_some_and(|(head, rest)| {
+        let f = head.rsplit(char::is_whitespace).next().unwrap_or("");
+        let inner_capital = f.chars().skip(1).any(|c| c.is_ascii_uppercase()) && f.chars().any(|c| c.is_ascii_lowercase());
+        name(f) && (rest.starts_with(['"', '\'', ')']) || inner_capital || f.contains(['_', '.']))
+    })
+}
+
+/// 等幅の字の升: 1 字の幅と、その行でいちばん外れた語のずれ（1 字の幅の倍）。語の真ん中は、等幅なら「行の頭からの
+/// 字数」に比例する（2026-12-22 の実測: 等幅 0.05 まで、比例の書体は 5 語で 0.14 から）。
+fn char_grid(words: &[Word]) -> Option<(f32, f32)> {
+    let mut at = 0.0f32;
+    let points: Vec<(f32, f32)> = words
+        .iter()
+        .map(|w| {
+            let n = w.text.chars().count() as f32;
+            let p = (at + n / 2.0, w.rect.x as f32 + w.rect.w as f32 / 2.0);
+            at += n + 1.0;
+            p
+        })
+        .collect();
+    let n = points.len() as f32;
+    let (mx, my) = (points.iter().map(|p| p.0).sum::<f32>() / n, points.iter().map(|p| p.1).sum::<f32>() / n);
+    let spread: f32 = points.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let pitch = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f32>() / spread;
+    if points.len() < 2 || !(pitch > 2.0) {
+        return None;
+    }
+    let worst = points.iter().map(|p| (p.1 - my - pitch * (p.0 - mx)).abs()).fold(0.0, f32::max) / pitch;
+    Some((pitch, worst))
+}
+
+/// `members` のうち、同じ 1 つの升（等幅の字の桁）に語がそろう行。語が 8 つに満たなければ None（たまたまそろう）。
+fn on_one_grid(members: &[usize], words: &[Vec<Word>]) -> Option<Vec<usize>> {
+    // 升は、語がいちばん多い等幅の行から決める
+    let (base, pitch) = members
+        .iter()
+        .filter_map(|&i| char_grid(&words[i]).filter(|g| g.1 <= 0.1 && words[i].len() >= 4).map(|g| (i, g.0)))
+        .max_by_key(|&(i, _)| words[i].len())?;
+    let left = |w: &Word| w.rect.x as f32 + w.rect.w as f32 / 2.0 - w.text.chars().count() as f32 / 2.0 * pitch;
+    let origin = left(&words[base][0]);
+    let fits = |w: &Word| {
+        let col = (left(w) - origin) / pitch;
+        (col - col.round()).abs() <= 0.2
+    };
+    let on: Vec<usize> = members.iter().copied().filter(|&i| !words[i].is_empty() && words[i].iter().all(fits)).collect();
+    (on.iter().map(|&i| words[i].len()).sum::<usize>() >= 8).then_some(on)
 }
 
 /// Windows の OCR が 1 行を 2 つに分けた所をつなぐ（引用符・省略記号のあとの広めの空白で分けることがある:
@@ -1338,7 +1447,7 @@ pub(crate) mod tests {
             mono("acrName: myregistry", 81, 232),
             mono("resourceGroup: my-rg", 81, 264),
         ];
-        let code = code_blocks(&lines);
+        let code = code_blocks(&lines, &[]);
         assert_eq!(code, [false, true, true, true, true, true, true]);
         // 比例の字の、「キー: 値」の形の行が 2 行あるだけの札（「Note: …」「Status: Running」）はコードにしない
         let ui = [
@@ -1346,7 +1455,109 @@ pub(crate) mod tests {
             Line { text: "Status: Running".into(), rect: Rect { x: 20, y: 45, w: 110, h: 17 } },
             Line { text: "Your game was saved a minute ago".into(), rect: Rect { x: 20, y: 70, w: 230, h: 17 } },
         ];
-        assert!(code_blocks(&ui).iter().all(|c| !c));
+        assert!(code_blocks(&ui, &[]).iter().all(|c| !c));
+    }
+
+    /// 1 行を「語[左,右)」の並びから作る（`kasane render` の記録 `[ocr]` の形）
+    fn read_line(y: i32, words: &[(&str, i32, i32)]) -> (Line, Vec<Word>) {
+        let words: Vec<Word> = words
+            .iter()
+            .map(|&(t, l, r)| Word { text: t.into(), rect: Rect { x: l, y, w: r - l, h: 17 }, sure: false })
+            .collect();
+        let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        let (first, last) = (words[0].rect, words[words.len() - 1].rect);
+        (Line { text, rect: Rect { x: first.x, y, w: last.x + last.w - first.x, h: 17 } }, words)
+    }
+
+    /// 2026-12-22 の試しの頁: OCR が「=」「===」「{」を落とし、コードの枠が上の文とつながって、枠の一部だけが訳された
+    #[test]
+    fn a_code_block_is_found_when_ocr_loses_its_symbols() {
+        let (lines, words): (Vec<_>, Vec<_>) = [
+            read_line(292, &[
+                ("Run", 26, 58), ("npm", 71, 100), ("install", 111, 178), ("before", 192, 247), ("you", 254, 285),
+                ("start", 293, 331), ("the", 337, 364), ("server", 371, 424),
+            ]),
+            read_line(333, &[("Set", 25, 52), ("RUST", 64, 103), ("LOG", 115, 142), ("to", 154, 172), ("debug", 185, 233), ("if", 246, 257), ("you", 262, 293)]),
+            read_line(387, &[("const", 37, 84), ("total", 96, 144)]),
+            read_line(387, &[("items", 176, 223), (".", 227, 231)]),
+            read_line(409, &[
+                ("//", 37, 55), ("Show", 67, 105), ("a", 116, 124), ("message", 136, 203), ("when", 214, 253), ("the", 264, 293),
+                ("list", 305, 342), ("is", 354, 371), ("empty", 383, 431),
+            ]),
+            read_line(431, &[("if", 37, 55), ("(total", 68, 124)]),
+            read_line(453, &[
+                ("showMessage(\"There", 57, 233), ("are", 245, 273), ("no", 285, 303), ("items", 314, 362), ("in", 374, 391), ("your", 403, 441),
+            ]),
+        ]
+        .into_iter()
+        .unzip();
+        assert_eq!(code_blocks(&lines, &words), [false, false, true, true, true, true, true]);
+    }
+
+    /// 等幅の字の行の切れ端（1 字 9.9 px）: `col` 桁めから `text`
+    fn mono(y: i32, col: i32, text: &str) -> (Line, Vec<Word>) {
+        let mut at = col as f32;
+        let words: Vec<(&str, i32, i32)> = text
+            .split(' ')
+            .map(|w| {
+                let (l, n) = (at, w.chars().count() as f32);
+                at += n + 1.0;
+                (w, (40.0 + l * 9.9) as i32, (39.0 + (l + n) * 9.9) as i32)
+            })
+            .collect();
+        read_line(y, &words)
+    }
+
+    /// 2026-12-22 の試しの頁: Python は行の終わりに「;」「{」が無く、注釈は「#」。1 行は切れ端に分かれて読まれる
+    #[test]
+    fn a_python_block_is_code_even_when_its_lines_are_split() {
+        let (lines, words): (Vec<_>, Vec<_>) = [
+            mono(100, 0, "def"),
+            mono(100, 4, "read_config(path):"),
+            mono(123, 4, "# Open the file and read every line"),
+            mono(146, 4, "with open(path) as file:"),
+            mono(169, 8, "lines = file"),
+            mono(192, 4, "for line in lines:"),
+            mono(215, 8, "print(\"The line is\","),
+            mono(215, 28, "line)"),
+            mono(238, 4, "return lines"),
+        ]
+        .into_iter()
+        .unzip();
+        assert_eq!(code_blocks(&lines, &words), [true; 9]);
+    }
+
+    /// コードの行の切れ端は、升から少し外れて読まれても、すぐ隣ならコード。離れた所（隣の欄）の文は訳す
+    #[test]
+    fn a_fragment_right_beside_a_code_line_is_code_too() {
+        let (mut lines, mut words): (Vec<_>, Vec<_>) = [
+            mono(100, 0, "const load = async (id) => {"),
+            mono(123, 2, "const user = await"),
+            mono(146, 2, "// Return early when the user is missing"),
+            mono(169, 2, "return showMessage(\"The user was not found\");"),
+        ]
+        .into_iter()
+        .unzip();
+        // 「fetchUser(id),」: 21 桁めから 9 px 右（升の半分ほど外れる）。隣の欄の文: 60 桁め
+        for (x, text) in [(40 + 208 + 9, "fetchUser(id),"), (40 + 594, "Settings are saved")] {
+            let r = Rect { x, y: 123, w: text.len() as i32 * 9, h: 17 };
+            lines.push(Line { text: text.into(), rect: r });
+            words.push(vec![Word { text: text.into(), rect: r, sure: false }]);
+        }
+        assert_eq!(code_blocks(&lines, &words), [true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn dialogue_in_a_monospaced_font_is_not_code() {
+        let (lines, words): (Vec<_>, Vec<_>) = [
+            mono(100, 0, "I return to the station every night"),
+            mono(125, 0, "If you see the light, let me know:"),
+            mono(150, 0, "The guard (an old man) never answers"),
+            mono(175, 0, "and I import nothing but silence"),
+        ]
+        .into_iter()
+        .unzip();
+        assert_eq!(code_blocks(&lines, &words), [false; 4]);
     }
 
     #[test]

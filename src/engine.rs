@@ -475,7 +475,7 @@ fn strip_stray_tail<'a>(src: &str, ja: &'a str) -> &'a str {
 /// SB Intuitions の翻訳 API（`/v1/translate`、sarashina3-translate）。
 /// - 1 回に 1 つの文しか送れないので、画面のブロックを空行でつないで 1 回で送り、訳を空行で分けて戻す
 ///   （札 18 個で崩れなかった。1.2〜1.4 秒）。数が合わなければ半分ずつ送り直す。
-/// - 文脈・指示・丁寧さは渡せない。ストリームも無い。
+/// - 指示・丁寧さは渡せない。文脈は、訳し済みのまわりの文を前に並べて送ることで渡す（その訳は捨てる）。ストリームも無い。
 /// - 無料版は 1 分に 30 回まで（60 秒ごとの累計）。超えると 429。
 pub struct Sarashina {
     auth: String,
@@ -488,6 +488,11 @@ const SARASHINA_HOST: &str = "api.sarashina.ai";
 const SARASHINA_PER_MINUTE: usize = 28;
 /// 1 回に送る文字数（上限 5,000 字）。
 const SARASHINA_MAX_CHARS: usize = 4500;
+/// まわりの文を足すのは、1 回に送る文字数がここに収まるまで（調査 B の 2026-12-22 の測定: 150 字で、画面を全部送るのと
+/// 同じ質。100 字ごとに約 0.3 秒遅くなる）。新しい文が多い画面は、並んだ文どうしが文脈になる。
+const SARASHINA_CONTEXT_CHARS: usize = 150;
+/// まわりの文を足すのは、この字数までの短い文があるときだけ（長い文の質は、足しても平均では変わらなかった）。
+const SARASHINA_SHORT_CHARS: usize = 30;
 
 impl Sarashina {
     pub fn new() -> Result<Self, String> {
@@ -536,31 +541,99 @@ impl Sarashina {
         }
         Err("Sarashina の 1 分の回数の上限に届いています".into())
     }
+}
 
-    /// `items`（番号と英文）を 1 回で訳す。訳を空行で分けた数が合わなければ、半分ずつ訳し直す。
-    fn translate_items(
-        &mut self,
-        items: &[(u32, String)],
-        source: crate::lang::Source,
-        on: &mut dyn FnMut(&[u32], &str, bool),
-    ) -> Result<(), String> {
-        let joined = items.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
-        let ja = self.post(&joined, source)?;
-        if let [(id, _)] = items {
-            on(&[*id], ja.trim(), false);
-            return Ok(());
-        }
-        let parts: Vec<&str> = ja.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
-        if parts.len() == items.len() {
-            for ((id, _), p) in items.iter().zip(parts) {
-                on(&[*id], p, false);
-            }
-            return Ok(());
-        }
-        let (a, b) = items.split_at(items.len() / 2);
-        self.translate_items(a, source, on)?;
-        self.translate_items(b, source, on)
+/// `items`（番号と原文）を 1 回で訳す。訳を空行で分けた数が合わなければ、半分ずつ訳し直す。
+fn sarashina_items(
+    items: &[(u32, String)],
+    source: crate::lang::Source,
+    post: &mut dyn FnMut(&str, crate::lang::Source) -> Result<String, String>,
+    on: &mut dyn FnMut(&[u32], &str, bool),
+) -> Result<(), String> {
+    let joined = items.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
+    let ja = post(&joined, source)?;
+    if let [(id, _)] = items {
+        on(&[*id], ja.trim(), false);
+        return Ok(());
     }
+    let parts: Vec<&str> = ja.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.len() == items.len() {
+        for ((id, _), p) in items.iter().zip(parts) {
+            on(&[*id], p, false);
+        }
+        return Ok(());
+    }
+    let (a, b) = items.split_at(items.len() / 2);
+    sarashina_items(a, source, post, on)?;
+    sarashina_items(b, source, post, on)
+}
+
+/// 訳し済みのまわりの文（`ctx`、近い順）のうち、`source` の言語の物を、`room` 字に収まるまで取る。いちばん近い文が最後
+/// （新しい文のすぐ前）に来る。
+fn surroundings(req: &Request, source: crate::lang::Source, mut room: usize) -> Vec<String> {
+    let mut out: Vec<String> = req
+        .blocks
+        .iter()
+        .filter(|b| b.ctx && req.source_of(&b.text) == source)
+        .map(|b| one_line(&b.text))
+        // 読み違いの記号だけの行は、訳の空行の数を狂わせる
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .take_while(|t| {
+            let left = room.checked_sub(t.chars().count() + 2);
+            room = left.unwrap_or(0);
+            left.is_some()
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+/// `items` を、まわりの文 `around` のうしろに並べて訳し、`items` の訳だけを取り出す。訳の数が合わなければ `None`。
+fn sarashina_among(
+    around: &[String],
+    items: &[(u32, String)],
+    source: crate::lang::Source,
+    post: &mut dyn FnMut(&str, crate::lang::Source) -> Result<String, String>,
+) -> Result<Option<Vec<String>>, String> {
+    let all: Vec<&str> = around.iter().chain(items.iter().map(|(_, t)| t)).map(String::as_str).collect();
+    let ja = post(&all.join("\n\n"), source)?;
+    let parts: Vec<&str> = ja.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
+    Ok((parts.len() == all.len()).then(|| parts[around.len()..].iter().map(|p| p.to_string()).collect()))
+}
+
+/// 画面の依頼を Sarashina に送る形にして訳す。`post` は 1 回の送信（原文 → 訳文）。
+/// 訳し済みのまわりの文があれば先に並べて送り、文脈にする（1 文だけだと「Close」が「閉じる」か「終値」か決まらない）。
+fn sarashina_translate(
+    req: &Request,
+    post: &mut dyn FnMut(&str, crate::lang::Source) -> Result<String, String>,
+    on: &mut dyn FnMut(&[u32], &str, bool),
+) -> Result<(), String> {
+    for (source, todo) in req.by_source() {
+        let items: Vec<(u32, String)> = todo
+            .iter()
+            .map(|b| (b.id, one_line(&b.text).chars().take(SARASHINA_MAX_CHARS).collect::<String>()))
+            .filter(|(_, t)| !t.is_empty())
+            .collect();
+        // 文字数の上限に収まるように分けて送る（届いた分から出す）
+        let lens: Vec<usize> = items.iter().map(|(_, t)| t.chars().count()).collect();
+        let around = if lens.iter().any(|&n| n <= SARASHINA_SHORT_CHARS) {
+            surroundings(req, source, SARASHINA_CONTEXT_CHARS.saturating_sub(lens.iter().sum()))
+        } else {
+            Vec::new()
+        };
+        if !around.is_empty() {
+            if let Some(ja) = sarashina_among(&around, &items, source, post)? {
+                for ((id, _), p) in items.iter().zip(&ja) {
+                    on(&[*id], p, false);
+                }
+                continue;
+            }
+        }
+        for range in batches(&lens, SARASHINA_MAX_CHARS) {
+            sarashina_items(&items[range], source, post, on)?;
+        }
+    }
+    Ok(())
 }
 
 impl Engine for Sarashina {
@@ -569,19 +642,7 @@ impl Engine for Sarashina {
     }
 
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
-        for (source, todo) in req.by_source() {
-            let items: Vec<(u32, String)> = todo
-                .iter()
-                .map(|b| (b.id, one_line(&b.text).chars().take(SARASHINA_MAX_CHARS).collect::<String>()))
-                .filter(|(_, t)| !t.is_empty())
-                .collect();
-            // 文字数の上限に収まるように分けて送る（届いた分から出す）
-            let lens: Vec<usize> = items.iter().map(|(_, t)| t.chars().count()).collect();
-            for range in batches(&lens, SARASHINA_MAX_CHARS) {
-                self.translate_items(&items[range], source, on)?;
-            }
-        }
-        Ok(())
+        sarashina_translate(req, &mut |text, source| self.post(text, source), on)
     }
 }
 
@@ -981,6 +1042,96 @@ mod tests {
     fn sarashina_sends_each_block_on_one_line() {
         assert_eq!(one_line("Changes you made\r\n  will be lost.\n"), "Changes you made will be lost.");
         assert_eq!(one_line("\n\n"), "");
+    }
+
+    fn sarashina_request(blocks: &[(u32, &str, bool)], source: crate::lang::Source) -> Request {
+        let blocks = blocks
+            .iter()
+            .map(|&(id, text, ctx)| ReqBlock { id, role: "text", text: text.into(), max: None, ctx, ja: ctx.then(|| "訳".into()) })
+            .collect();
+        Request { process: "a.exe".into(), title: String::new(), kind: "desktop", blocks, context: true, source, terms: Vec::new() }
+    }
+
+    /// Sarashina のまね: 空行で分けた 1 つずつに「訳」を付けて返す（`merge` なら 1 つにまとめて返す）。送られた文を覚える
+    fn ask_sarashina(req: &Request, merge: impl Fn(&str) -> bool) -> (Vec<String>, Vec<(u32, String)>) {
+        let (mut sent, mut got) = (Vec::new(), Vec::new());
+        sarashina_translate(
+            req,
+            &mut |text, _| {
+                sent.push(text.to_string());
+                let ja: Vec<String> = text.split("\n\n").map(|t| format!("訳 {t}")).collect();
+                Ok(ja.join(if merge(text) { " " } else { "\n\n" }))
+            },
+            &mut |ids, ja, _| got.push((ids[0], ja.to_string())),
+        )
+        .unwrap();
+        (sent, got)
+    }
+
+    #[test]
+    fn sarashina_sends_the_screen_before_a_new_line_and_keeps_only_the_new_translation() {
+        let req = sarashina_request(&[(1, "Close", false), (2, "High", true), (3, "Low", true)], crate::lang::Source::En);
+        let (sent, got) = ask_sarashina(&req, |_| false);
+        assert_eq!(sent, ["Low\n\nHigh\n\nClose"]);
+        assert_eq!(got, [(1, "訳 Close".to_string())]);
+    }
+
+    #[test]
+    fn sarashina_asks_again_without_the_screen_when_the_answer_cannot_be_split() {
+        let req = sarashina_request(&[(1, "Close", false), (2, "High", true)], crate::lang::Source::En);
+        let (sent, got) = ask_sarashina(&req, |t| t.contains("High"));
+        assert_eq!(sent, ["High\n\nClose", "Close"]);
+        assert_eq!(got, [(1, "訳 Close".to_string())]);
+    }
+
+    #[test]
+    fn sarashina_context_is_the_nearest_text_that_fits() {
+        // まわりの文は近い順に来る。収まる分だけ取り、いちばん近い文を新しい文のすぐ前に置く
+        let (near, next, far) = ("n".repeat(20), "m".repeat(20), "f".repeat(SARASHINA_CONTEXT_CHARS - 20));
+        let req = sarashina_request(
+            &[(1, "Close", false), (2, &near, true), (3, &next, true), (4, &far, true)],
+            crate::lang::Source::En,
+        );
+        assert_eq!(ask_sarashina(&req, |_| false).0, [format!("{next}\n\n{near}\n\nClose")]);
+        // 新しい文が多い画面は、並んだ文どうしが文脈になる
+        let long = "x".repeat(SARASHINA_CONTEXT_CHARS);
+        let req = sarashina_request(&[(1, &long, false), (2, "High", true)], crate::lang::Source::En);
+        assert_eq!(ask_sarashina(&req, |_| false).0, [long]);
+    }
+
+    #[test]
+    fn sarashina_sends_long_text_alone() {
+        // 長い文は、文そのものが文脈になる。まわりの文を足しても遅くなるだけ
+        let long = "Your storage is almost full. Free up space.";
+        let req = sarashina_request(&[(1, long, false), (2, "High", true)], crate::lang::Source::En);
+        assert_eq!(ask_sarashina(&req, |_| false).0, [long]);
+    }
+
+    #[test]
+    fn sarashina_context_leaves_out_lines_without_words() {
+        // 読み違いの記号だけの行は、訳の空行の数を狂わせる
+        let req = sarashina_request(&[(1, "Close", false), (2, "~~ ||| ;:: ._", true), (3, "High", true)], crate::lang::Source::En);
+        assert_eq!(ask_sarashina(&req, |_| false).0, ["High\n\nClose"]);
+    }
+
+    #[test]
+    fn sarashina_context_is_in_the_language_of_the_new_text() {
+        let req = sarashina_request(&[(1, "设置选项", false), (2, "Settings", true), (3, "关闭窗口", true)], crate::lang::Source::ZhHans);
+        assert_eq!(ask_sarashina(&req, |_| false).0, ["关闭窗口\n\n设置选项"]);
+    }
+
+    /// 本物の API で、まわりの文が効くか（ネットに送るので、ふだんは走らない）
+    #[test]
+    #[ignore]
+    fn sarashina_live_context() {
+        let mut engine = Sarashina::new().unwrap();
+        for around in [&[][..], &["Open", "High", "Low", "Volume"][..]] {
+            let mut blocks = vec![(1, "Close", false)];
+            blocks.extend(around.iter().enumerate().map(|(i, t)| (i as u32 + 2, *t, true)));
+            let started = Instant::now();
+            let req = sarashina_request(&blocks, crate::lang::Source::En);
+            engine.translate(&req, &mut |ids, ja, _| println!("{around:?} → {ids:?} {ja} {:?}", started.elapsed())).unwrap();
+        }
     }
 
     #[test]

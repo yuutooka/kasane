@@ -175,6 +175,39 @@ impl RightDoubleClick {
     }
 }
 
+/// なぞった所だけ訳す（設定 `rub`。rub.rs）: `WM_INPUT` のたびに、ポインターの位置を見る。
+#[derive(Default)]
+pub struct Rubbing {
+    strokes: crate::rub::Strokes,
+    last: u32,
+}
+
+impl Rubbing {
+    /// なぞったと分かったら、なぞった点（画面の物理 px）を返す。ボタンを押している間（字の選択・ドラッグ）と、
+    /// ポインターが見えない間（ゲームが視点を動かしている）は数えない。
+    pub fn on_input(&mut self, time: u32) -> Option<Vec<(i32, i32)>> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+        // 1 秒に 1000 回知らせるマウスでも、見るのは 4 ms おき
+        if time.wrapping_sub(self.last) < 4 || !crate::panel::rub() {
+            return None;
+        }
+        self.last = time;
+        unsafe {
+            let mut c = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+            GetCursorInfo(&mut c).ok()?;
+            if c.flags != CURSOR_SHOWING
+                || [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0.into()) < 0)
+            {
+                self.strokes.reset();
+                return None;
+            }
+            let scale = windows::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0;
+            self.strokes.moved(c.ptScreenPos.x, c.ptScreenPos.y, time, scale)
+        }
+    }
+}
+
 unsafe extern "system" fn sink_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     DefWindowProcW(h, m, w, l)
 }

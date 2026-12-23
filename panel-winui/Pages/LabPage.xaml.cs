@@ -8,5 +8,6 @@ public sealed partial class LabPage : UserControl
     public LabPage()
     {
         InitializeComponent();
+        OpenNeo.Click += (_, _) => ((App)Microsoft.UI.Xaml.Application.Current).OpenNeo();
     }
 }

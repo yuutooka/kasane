@@ -788,6 +788,7 @@ impl Curve {
 ///   何も届かなければ、少し待って実際の位置へ戻る
 /// - なめらか（Smooth）: 前の位置から行き先へ、前にずらしてからの時間でつなぐ
 /// - すぐ跳ぶ（Jump）: 行き先へ跳ぶ
+/// - 先読みへ跳ぶ（Leap）: 先読みの位置へ跳び、行き過ぎた分と小さなずれだけを溶かす
 #[derive(Clone, Copy, Default)]
 struct Glide {
     t0: Option<Instant>,
@@ -966,6 +967,55 @@ fn flow_curve(from: f32, u: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32) 
     c
 }
 
+/// 先読みへ跳ぶ（`leap`）: 小さなずれ（px）。どちら向きでも跳ばさずに溶かす（跳ばすと細かく震える）
+const LEAP_SMALL_PX: f32 = 2.0;
+/// 先読みへ跳ぶ: 止まったと分かったときに戻る長さと、次の位置が届かないまま進み終えたときに戻る長さ
+const LEAP_SETTLE_S: f64 = 0.06;
+const LEAP_BACK_S: f64 = 0.09;
+
+/// 先読みへ跳ぶ（`leap`）の 1 つの向きの曲線。見える位置 = 先読みの道（撮った時刻に `to`、速さ `v`、画面に出るまで `h` 秒）
+/// + 残りのずれ。`led` は、前に見た位置より先へ出ていた量（向きつき）。
+/// - 遅れている分は残さず、その場で道へ跳ぶ。
+/// - 行き過ぎていた分（`led` まで）と 1〜2 px のずれは「残りのずれ」にし、次の位置が届くはずの頃までに 0 にする。字が同じ
+///   向きに進んでいれば、戻らずに速さを落として待つ形になり、足が落ちていれば 1 回だけ向きを変える。字が逆へ動いたときに
+///   跳ぶのは、字が動いた分だけ（行き過ぎた分まで跳んで戻すと、ちらついて見える）。
+/// - 次の位置が届かなければ、速さ 0 から滑らかに実際の位置へ戻る。
+fn leap_curve(from: f32, led: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32) -> Curve {
+    let lead = |t: f64| (v * (h + t) as f32).clamp(-cap, cap);
+    let capped = if v.abs() > 1e-3 { (cap / v.abs()) as f64 - h } else { f64::INFINITY };
+    let start = to + lead(0.0);
+    let off = from - start;
+    let off = if off.abs() <= LEAP_SMALL_PX {
+        off
+    } else if off * led > 0.0 {
+        off.signum() * off.abs().min(led.abs())
+    } else {
+        0.0
+    };
+    // 道を進む長さ。残りのずれがあれば、上限に届いていても溶かす時間を取る
+    let whole = (1.5 * coast).clamp(FLOW_CONVERGE_S, 0.075);
+    let t1 = if off == 0.0 { whole.min(capped).max(0.0) } else { whole };
+    let last = to + lead(t1);
+    let mut c = Curve::default();
+    if t1 > 0.0 {
+        c.push(0.0, start + off, (last - start - off) / t1 as f32, 0.0);
+    }
+    c.hermite(t1, last, 0.0, to, 0.0, LEAP_BACK_S);
+    c.end = t1 + LEAP_BACK_S;
+    c.last = to;
+    c
+}
+
+/// 先読みへ跳ぶ: 止まったと分かったとき、速さ 0 から滑らかに加速して戻り、滑らかに止まる（逆へは越えない）。
+fn leap_back(from: f32, to: f32) -> Curve {
+    let dur = if (from - to).abs() <= LEAP_SMALL_PX { 1.5 * LEAP_SETTLE_S } else { LEAP_SETTLE_S };
+    let mut c = Curve::default();
+    c.hermite(0.0, from, 0.0, to, 0.0, dur);
+    c.end = dur;
+    c.last = to;
+    c
+}
+
 /// 曲線を `vs` に当てる。
 fn apply_glide(dcomp: &IDCompositionDesktopDevice, vs: &[&IDCompositionVisual2], g: &Glide) -> Result<()> {
     for v in vs {
@@ -999,11 +1049,26 @@ fn glide(
     at: i64,
     until_next: f64,
 ) -> Result<()> {
-    let now = Instant::now();
-    let motion = crate::panel::options().motion;
+    let age = if at > 0 { ((crate::lag::now_100ns() - at) as f64 / 1e7).max(0.0) } else { 0.0 };
+    *g = toward(g, crate::panel::options().motion, Instant::now(), to, step, scale, (at, age), until_next);
+    apply_glide(dcomp, vs, g)
+}
+
+/// `glide` の計算だけ（画面に触らない）。`seen` は、その位置を見た絵を撮った時刻（100 ns。分からなければ 0）と、
+/// 撮ってから `now` までの秒。
+#[allow(clippy::too_many_arguments)]
+fn toward(
+    g: &Glide,
+    motion: Motion,
+    now: Instant,
+    to: (f32, f32),
+    step: (f32, f32),
+    scale: f32,
+    (at, age): (i64, f64),
+    until_next: f64,
+) -> Glide {
     if motion == Motion::Jump {
-        *g = Glide { last: Some(now), ..Glide::rest(to) };
-        return apply_glide(dcomp, vs, g);
+        return Glide { last: Some(now), ..Glide::rest(to) };
     }
     let from = g.at(now);
     let speed = g.vel(now);
@@ -1018,15 +1083,19 @@ fn glide(
         if let Some((mut v, gap)) = next.velocity() {
             v.0 *= next.lead_gain(v.0, |p| p.1);
             v.1 *= next.lead_gain(v.1, |p| p.2);
-            let age = ((crate::lag::now_100ns() - at) as f64 / 1e7).max(0.0);
             let h = (age + until_next).min(PREDICT_MAX_S);
             let s = scale.max(1.0);
             if motion == Motion::Flow {
                 let (coast, cap) = (gap.clamp(0.008, 0.05), GLIDE_LEAD_PX * s);
                 next.x = flow_curve(from.0, speed.0, to.0, v.0, h, coast, cap);
                 next.y = flow_curve(from.1, speed.1, to.1, v.1, h, coast, cap);
-                *g = next;
-                return apply_glide(dcomp, vs, g);
+                return next;
+            }
+            if motion == Motion::Leap {
+                let (coast, cap) = (gap.clamp(0.008, 0.05), GLIDE_LEAD_PX * s);
+                next.x = leap_curve(from.0, from.0 - g.to.0, to.0, v.0, h, coast, cap);
+                next.y = leap_curve(from.1, from.1 - g.to.1, to.1, v.1, h, coast, cap);
+                return next;
             }
             // 先読み: 次の絵が届くはずの頃まで進む（届かなければ、そこで待つ）。やわらか: 画面に出るまでの分だけ先に
             // 置き、それ以上は進まない（先読みは半分まで・2 回の合成でつなぐ）
@@ -1037,9 +1106,13 @@ fn glide(
             };
             next.x = predict_curve_with(from.0, to.0, v.0, h, coast, cap, conv);
             next.y = predict_curve_with(from.1, to.1, v.1, h, coast, cap, conv);
-            *g = next;
-            return apply_glide(dcomp, vs, g);
+            return next;
         }
+    }
+    if motion == Motion::Leap {
+        // 速さがまだ分からない（動き出し）: 見えた位置へ跳ぶ
+        (next.x, next.y) = (Curve::rest(to.0), Curve::rest(to.1));
+        return next;
     }
     if motion == Motion::Flow {
         // 速さがまだ分からない（動き出し）: 行き先へ、速さをつないで寄る
@@ -1048,8 +1121,7 @@ fn glide(
             c.end = FLOW_FIRST_S;
             c.last = b;
         }
-        *g = next;
-        return apply_glide(dcomp, vs, g);
+        return next;
     }
     let dur = if going { gap.unwrap_or(0.0).clamp(GLIDE_MIN_S, GLIDE_MAX_S) } else { 0.06 };
     if motion == Motion::PredictOld && going {
@@ -1068,8 +1140,7 @@ fn glide(
             }
             c.last = b;
         }
-        *g = next;
-        return apply_glide(dcomp, vs, g);
+        return next;
     }
     // なめらか（先読みの速さがまだ分からないときも）: 前の位置から行き先へ、前にずらしてからの時間でつなぐ
     for (c, a, b) in [(&mut next.x, from.0, to.0), (&mut next.y, from.1, to.1)] {
@@ -1077,24 +1148,35 @@ fn glide(
         c.end = dur;
         c.last = b;
     }
-    *g = next;
-    apply_glide(dcomp, vs, g)
+    next
 }
 
 /// 止まったと分かった（新しい絵で、動いていた字が動いていなかった）: 先読みをやめて、いま見えている位置から実際の
 /// 位置へすぐ戻す。
 fn settle(dcomp: &IDCompositionDesktopDevice, vs: &[&IDCompositionVisual2], g: &mut Glide) -> Result<bool> {
-    let now = Instant::now();
+    *g = settled(g, crate::panel::options().motion, Instant::now());
+    apply_glide(dcomp, vs, g)?;
+    Ok(true)
+}
+
+/// `settle` の計算だけ（画面に触らない）。
+fn settled(g: &Glide, motion: Motion, now: Instant) -> Glide {
+    // 先読みへ跳ぶ: もう戻っている途中なら、そのまま続ける（やり直すと、いつまでも落ち着かない）
+    if motion == Motion::Leap && g.t0.is_some() && g.last.is_none() {
+        return *g;
+    }
     let from = g.at(now);
     let to = g.to;
     if (from.0 - to.0).abs() < 0.5 && (from.1 - to.1).abs() < 0.5 {
         // 目標を通過する瞬間かもしれない。DComp に残っている将来の移動も取り消す。
-        *g = Glide::rest(to);
-        apply_glide(dcomp, vs, g)?;
-        return Ok(true);
+        return Glide::rest(to);
     }
     let mut next = Glide { t0: Some(now), to, ..Default::default() };
-    if crate::panel::options().motion == Motion::Flow {
+    if motion == Motion::Leap {
+        (next.x, next.y) = (leap_back(from.0, to.0), leap_back(from.1, to.1));
+        return next;
+    }
+    if motion == Motion::Flow {
         // 流れるような先読み: いまの速さをつないだまま、実際の位置へ寄る（30 ms で戻すと、戻りが跳ねて見える）
         let speed = g.vel(now);
         for (c, a, u, b) in [(&mut next.x, from.0, speed.0, to.0), (&mut next.y, from.1, speed.1, to.1)] {
@@ -1105,18 +1187,14 @@ fn settle(dcomp: &IDCompositionDesktopDevice, vs: &[&IDCompositionVisual2], g: &
             c.end = FLOW_SETTLE_S;
             c.last = b;
         }
-        *g = next;
-        apply_glide(dcomp, vs, g)?;
-        return Ok(true);
+        return next;
     }
     for (c, a, b) in [(&mut next.x, from.0, to.0), (&mut next.y, from.1, to.1)] {
         c.ease(0.0, a, b, SETTLE_S);
         c.end = SETTLE_S;
         c.last = b;
     }
-    *g = next;
-    apply_glide(dcomp, vs, g)?;
-    Ok(true)
+    next
 }
 
 /// 訳を載せる親 1 組: 地の visual と、その手前の和文の visual。どの訳の地も、どの訳の和文より奥に来る
@@ -2448,6 +2526,189 @@ mod tests {
             assert!(0.0 < next_frame && next_frame < ahead);
             assert_eq!(curve.at(turnaround + FLOW_BACK_S), 0.0);
         }
+    }
+
+    /// 画面を使わない動きの試し: 字の動き `src`（秒 → px）を、間合い `gap`（秒の範囲）で撮って読み、`lag` 秒遅れて訳を動かす。
+    /// 1/240 秒ごとの字と訳の位置を返す
+    fn simulate(motion: Motion, src: &dyn Fn(f64) -> f32, secs: f64, gap: (f64, f64), lag: f64, seed: u64) -> crate::follow_score::Track {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (t0, frame) = (Instant::now(), 1.0 / 60.0);
+        let at = |t: f64| t0 + std::time::Duration::from_secs_f64(t);
+        let mut g = Glide::rest((0.0, src(0.0).round()));
+        let (mut next, mut seen) = (lag + 0.05, src(0.0).round());
+        let mut tr = crate::follow_score::Track { step_s: 1.0 / 240.0, per_frame: 4, src: vec![], ovl: vec![], aim: vec![] };
+        for k in 0..(secs * 240.0) as usize {
+            let t = k as f64 / 240.0;
+            if t >= next {
+                // 撮ったのは、`lag` 秒前までに画面に出た絵
+                let shot = ((next - lag) / frame).floor() * frame;
+                let y = src(shot).round();
+                let until = frame - (next % frame);
+                g = if y != seen {
+                    let step = (0.0, y - seen);
+                    toward(&g, motion, at(next), (0.0, y), step, 1.0, (10_000_000 + (shot * 1e7) as i64, next - shot), until)
+                } else {
+                    settled(&g, motion, at(next))
+                };
+                seen = y;
+                next += gap.0 + (gap.1 - gap.0) * rand();
+            }
+            // 画面に出ているのは、いまのコマの始めの位置
+            let shown = (t / frame).floor() * frame;
+            tr.src.push((0.0, src(shown).round()));
+            tr.ovl.push(Some(g.at(at(shown.max(0.0)))));
+            tr.aim.push(Some(g.to));
+        }
+        tr
+    }
+
+    /// `cargo test --release motion_table -- --ignored --nocapture`: 付いていき方ごとの数（回の平均）
+    #[test]
+    #[ignore = "数を見る物"]
+    fn motion_table() {
+        let motions = [Motion::Jump, Motion::Leap, Motion::Flow, Motion::Predict];
+        for profile in ["triangle", "wheel", "jerky"] {
+            for (name, gap) in [("35-80", (0.035, 0.080)), ("16-20", (0.016, 0.020))] {
+                for m in motions {
+                    let (mut diff, mut jud, mut stops, mut back) = (vec![], vec![], vec![], vec![]);
+                    for seed in 1..=20u64 {
+                        let path = crate::selftest::scroll_path(profile, 160.0, seed, 13.0);
+                        let src = |t: f64| match &path {
+                            Some(p) => p[((t * 1000.0) as usize).min(p.len() - 1)],
+                            None => crate::selftest::scroll_y(t, 160.0) as f32,
+                        };
+                        let tr = simulate(m, &src, 12.0, gap, 0.035, seed);
+                        let y: Vec<(f32, f32)> = tr.src.iter().zip(&tr.ovl).map(|(s, o)| (s.1, o.unwrap().1)).collect();
+                        for w in y.windows(5).step_by(4) {
+                            let (ds, d) = (w[4].0 - w[0].0, w[4].1 - w[0].1);
+                            diff.push((w[4].1 - w[4].0).abs());
+                            // 字と逆へ、1 コマに動いた量
+                            back.push(if ds * d < 0.0 { d.abs() } else { 0.0 });
+                        }
+                        jud.extend(crate::follow_score::judder(&tr).changes);
+                        stops.extend(crate::follow_score::stops(&tr));
+                    }
+                    let q = |v: &mut Vec<f32>, p: f32| {
+                        v.sort_by(f32::total_cmp);
+                        v.get(((v.len().max(1) - 1) as f32 * p) as usize).copied().unwrap_or(f32::NAN)
+                    };
+                    let n = stops.len().max(1) as f32;
+                    println!(
+                        "{profile:8} {name} {:8} 差 p50 {:4.1} p90 {:5.1} | 揺れ p50 {:3.0}% p90 {:3.0}% | 逆戻り p99 {:4.1} 最大 {:4.1} | 止まり: 行き過ぎ {:4.1} 行き来 {:.1} 戻る速さ {:4.0} 落ち着く {:3.0} ms",
+                        m.name(), q(&mut diff, 0.5), q(&mut diff, 0.9), q(&mut jud, 0.5) * 100.0, q(&mut jud, 0.9) * 100.0,
+                        q(&mut back, 0.99), q(&mut back, 1.0),
+                        stops.iter().map(|s| s.overshoot).sum::<f32>() / n,
+                        stops.iter().map(|s| s.reversals as f32).sum::<f32>() / n,
+                        stops.iter().map(|s| s.return_speed).fold(0.0, f32::max),
+                        stops.iter().filter_map(|s| s.settle_s).sum::<f32>() / n * 1000.0,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_leap_jumps_ahead_at_once_when_the_translation_is_behind() {
+        for d in [-1.0f32, 1.0] {
+            // 字は 100 にあり 600 px/秒。撮ってから 20 ms なので、いまは 112 のはず。訳は 90 に見えている
+            let c = leap_curve(90.0 * d, 0.0, 100.0 * d, 600.0 * d, 0.02, 0.03, 24.0);
+            assert!((c.at(0.0) - 112.0 * d).abs() < 0.01, "その場で追いつく: {}", c.at(0.0));
+            assert!((c.at(0.015) - 121.0 * d).abs() < 0.01, "字と同じ速さで進む: {}", c.at(0.015));
+        }
+    }
+
+    /// 行き過ぎていても、字がまだ同じ向きに動いているなら、戻らずに速さを落として字を待つ（戻ってまた進むと、行き来に見える）
+    #[test]
+    fn a_leap_waits_for_the_text_instead_of_going_back_and_forth() {
+        for d in [-1.0f32, 1.0] {
+            // 字は 102 のはずで 200 px/秒。訳は 110 に見えている
+            let c = leap_curve(110.0 * d, 12.0 * d, 98.0 * d, 200.0 * d, 0.02, 0.05, 24.0);
+            assert!((c.at(0.0) - 110.0 * d).abs() < 0.01, "跳ばない");
+            let seen: Vec<f32> = (0..=70).map(|k| c.at(k as f64 * 0.001) * d).collect();
+            assert!(seen.windows(2).all(|w| w[1] >= w[0] - 1e-3), "戻らない: {seen:?}");
+            assert!((c.at(0.0749) - (102.0 + 200.0 * 0.0749) * d).abs() < 0.1, "追いついて、同じ所を進む: {}", c.at(0.0749));
+        }
+    }
+
+    /// 字の足が落ちて追いつかないなら、向きを変えるのは 1 回だけ
+    #[test]
+    fn a_leap_turns_back_only_once_when_the_text_slows_down() {
+        for d in [-1.0f32, 1.0] {
+            let c = leap_curve(114.0 * d, 14.0 * d, 101.0 * d, 40.0 * d, 0.02, 0.05, 24.0);
+            let seen: Vec<f32> = (0..300).map(|k| c.at(k as f64 * 0.001) * d).collect();
+            assert!((seen[0] - 114.0).abs() < 0.01, "跳ばない");
+            assert!(seen.windows(2).all(|w| w[1] <= w[0] + 1e-3), "進み直さない: {seen:?}");
+            assert_eq!(seen[299], 101.0);
+        }
+    }
+
+    /// 字が逆へ動いたら、字が動いた分は跳び、行き過ぎていた分は溶かす（いっしょに跳ぶと、ちらついて見える）
+    #[test]
+    fn a_leap_jumps_only_as_far_as_the_text_moved_when_it_turns() {
+        for d in [-1.0f32, 1.0] {
+            // 前の観測は 100、訳は 12 px 先の 112。次の観測は 80 で、−400 px/秒（いまは 72 のはず）
+            let c = leap_curve(112.0 * d, 12.0 * d, 80.0 * d, -400.0 * d, 0.02, 0.03, 24.0);
+            assert!((c.at(0.0) - 84.0 * d).abs() < 0.01, "72 + 行き過ぎの 12: {}", c.at(0.0));
+        }
+    }
+
+    /// 1〜2 px のずれは、どちら向きでも跳ばさない。観測が続けて届いて曲線を作り直しても、溶けるのが止まらない
+    #[test]
+    fn a_leap_melts_a_tiny_error_even_when_restarted_every_frame() {
+        for start in [-1.5f32, 1.5] {
+            let mut x = start;
+            for frame in 0..6 {
+                // 字は 200 px/秒。ずれは、いまの字の位置からの差
+                let c = leap_curve(x, 2.0, -4.0, 200.0, 0.02, 0.016, 24.0);
+                assert!((c.at(0.0) - x).abs() < 0.01, "跳ばない（{frame}）");
+                x = c.at(1.0 / 60.0) - 200.0 / 60.0;
+            }
+            assert!(x.abs() < 0.3, "6 コマで見えなくなる: {start} → {x}");
+        }
+    }
+
+    #[test]
+    fn a_leap_returns_softly_when_nothing_arrives() {
+        let c = leap_curve(90.0, 0.0, 100.0, 600.0, 0.02, 0.03, 24.0);
+        let step: Vec<f32> = (0..500).map(|k| c.at(k as f64 * 0.001)).collect();
+        let most = step.iter().copied().fold(f32::MIN, f32::max);
+        assert!(most > 112.0 && most <= 124.5, "先読みの量は上限まで: {most}");
+        assert_eq!(c.at(0.5), 100.0);
+        assert!(step.windows(2).all(|w| (w[1] - w[0]).abs() < 1.0), "途中で跳ばない");
+    }
+
+    #[test]
+    fn a_leap_settles_with_a_soft_start_and_end_and_never_crosses() {
+        for (a, b) in [(112.0f32, 100.0), (88.0, 100.0), (101.0, 100.0)] {
+            let c = leap_back(a, b);
+            assert!((c.at(0.0) - a).abs() < 0.01 && c.vel(0.0).abs() < 0.1, "速さ 0 から");
+            assert!(c.vel(c.end - 1e-4).abs() < 20.0, "そっと止まる");
+            let side = (a - b).signum();
+            assert!((0..200).all(|k| (c.at(k as f64 * 0.001) - b) * side >= -0.01), "越えない");
+            assert_eq!(c.at(0.1), b);
+        }
+        // 大きなずれは 60 ms までに戻る（遅れて見えない）
+        assert_eq!(leap_back(112.0, 100.0).at(0.0601), 100.0);
+    }
+
+    /// 「止まっている」と続けて分かっても、戻りを始めからやり直さない（16 ms おきに届くと、落ち着くまで 0.3 秒かかった）
+    #[test]
+    fn repeated_stops_do_not_restart_the_return_of_a_leap() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        // 字は 100 で止まった。訳は 112 で、外へ進んでいる途中
+        let mut g = Glide { t0: Some(t0), to: (0.0, 100.0), last: Some(t0), ..Default::default() };
+        g.y = leap_curve(112.0, 12.0, 100.0, 400.0, 0.02, 0.05, 24.0);
+        for ms in [5, 21, 37, 53] {
+            g = settled(&g, Motion::Leap, at(ms));
+        }
+        assert!((g.at(at(66)).1 - 100.0).abs() < 0.01, "最初に分かってから 60 ms で落ち着く: {}", g.at(at(66)).1);
     }
 
     #[test]

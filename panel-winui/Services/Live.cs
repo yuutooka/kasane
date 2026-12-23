@@ -179,6 +179,9 @@ public static class Live
         return copy.ToJsonString();
     }
 
+    /// <summary>後から作った画面に、今の設定と状態を合わせる（<see cref="Start"/> の最初の知らせに間に合わなかった物のため）。</summary>
+    public static void Sync() => Raise();
+
     static void Raise()
     {
         Syncing = true;

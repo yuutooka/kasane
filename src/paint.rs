@@ -860,6 +860,72 @@ fn running_text(b: &UiaBlock) -> bool {
     b.lines.len() >= 3 || b.lines.len() == 2 && b.text.chars().count() >= 48
 }
 
+/// 行のすぐ右の物が、字でなく色の絵（絵文字・アイコン）か。絵文字の種類や絵柄はアプリで違うので当てず、形と色だけで
+/// 見る: ひと続きの塊が、行の箱の半分以上の幅と高さで、半分より多く塗られ、内側の色が 1 色（地との間の濃淡）に収まらない。
+/// 2026-12-22 の実測で、絵文字の塗りは 0.71〜0.80。読み落とした語は、細い線の字が並び、色は 1 つ
+struct PictureTest<'a> {
+    px: &'a [u8],
+    w: usize,
+    rows: (usize, usize),
+    ground: [i32; 3],
+}
+
+impl<'a> PictureTest<'a> {
+    /// `is_ground`: 行の箱の中の地の画素か。地の色はその画素の平均
+    fn new(px: &'a [u8], w: usize, bx: (usize, usize, usize, usize), is_ground: impl Fn(usize, usize) -> bool) -> Option<Self> {
+        let (x0, y0, x1, y1) = bx;
+        let y1 = y1.min(px.len() / (w * 4));
+        let (mut sum, mut n) = ([0i32; 3], 0);
+        for y in y0..y1 {
+            for x in (x0..x1).filter(|&x| is_ground(x, y)) {
+                let i = (y * w + x) * 4;
+                (0..3).for_each(|k| sum[k] += px[i + k] as i32);
+                n += 1;
+            }
+        }
+        (n > 0).then(|| Self { px, w, rows: (y0, y1), ground: sum.map(|v| v / n) })
+    }
+
+    /// 地からの色のずれ（地と見分けがつかなければ None）
+    fn ink(&self, x: usize, y: usize) -> Option<[f32; 3]> {
+        let i = (y * self.w + x) * 4;
+        let d = [0, 1, 2].map(|k| self.px[i + k] as i32 - self.ground[k]);
+        d.iter().any(|v| v.abs() > 40).then(|| d.map(|v| v as f32))
+    }
+
+    /// `x` の列から、色の絵が始まるか（塊の途中の列では false）
+    fn starts_at(&self, x: usize) -> bool {
+        let (y0, y1) = self.rows;
+        let any = |x: usize| (y0..y1).any(|y| self.ink(x, y).is_some());
+        if x == 0 || !any(x) || any(x - 1) {
+            return false;
+        }
+        let half = (y1 - y0).div_ceil(2);
+        let end = (x..self.w).find(|&x| !any(x)).unwrap_or(self.w);
+        let inked = |y: usize| (x..end).any(|x| self.ink(x, y).is_some());
+        let (Some(top), Some(bottom)) = ((y0..y1).find(|&y| inked(y)), (y0..y1).rfind(|&y| inked(y))) else { return false };
+        let (bw, bh) = (end - x, bottom + 1 - top);
+        if bw < half || bh < half {
+            return false;
+        }
+        let spots = || (top..=bottom).flat_map(|y| (x..end).map(move |x| (x, y)));
+        let filled = spots().filter(|&(x, y)| self.ink(x, y).is_some()).count();
+        // 色は塗りの内側だけで見る（左右 2 px まで塗り）。ClearType の字は、縁の 1〜2 px が赤・青ににじむ
+        let inks: Vec<[f32; 3]> = spots()
+            .filter(|&(u, y)| u >= x + 2 && u + 2 < end && (u - 2..=u + 2).all(|u| self.ink(u, y).is_some()))
+            .filter_map(|(u, y)| self.ink(u, y))
+            .collect();
+        // 1 色の字なら、どの画素のずれも同じ向き（縁は短いだけ）。平均の向きから 30 を超えて外れた画素を数える
+        let mean = [0, 1, 2].map(|k| inks.iter().map(|d| d[k]).sum::<f32>());
+        let len = mean.iter().map(|v| v * v).sum::<f32>().sqrt().max(1.0);
+        let off = |d: &&[f32; 3]| {
+            let along = (0..3).map(|k| d[k] * mean[k]).sum::<f32>() / len;
+            d.iter().map(|v| v * v).sum::<f32>() - along * along > 900.0
+        };
+        filled * 20 > bw * bh * 11 && inks.len() * 10 >= bw * bh * 3 && inks.iter().filter(off).count() * 5 >= inks.len()
+    }
+}
+
 /// OCR の行の箱 `bx`（取り込んだ範囲 `px` の中。幅 `w`）の右に字の画素が続いていれば、その右端まで広げた箱。
 /// 字の画素 = 行の高さの真ん中 6 割の帯で、帯の右側の明るさの中央値（地）から 40 を超えて離れた画素。字の画素の無い
 /// 列が `gap` を超えて続いたら、そこで止める。`limit` より右へは広げない。
@@ -927,7 +993,12 @@ fn extend_right(
     // その先の地図の明るい模様を字の続きとみなし、消す箱を地図の上まで広げて、建物を名札の黒で塗った）
     // 字の縦線の列（地の画素が無い）は、短いうちは字の続きに数える。長く続いたら面の外: その手前まで戻して止める
     let (mut end, mut blank, mut off_face, mut before_off) = (x1, 0, 0, x1);
+    let picture = PictureTest::new(px, w, bx, |x, y| (luma(x, y) - ground).abs() <= 6);
     for x in x1..limit {
+        // 絵文字・色の絵の手前で止める（字に近い濃さの所があると、字の続きに見える）
+        if picture.as_ref().is_some_and(|p| p.starts_at(x)) {
+            break;
+        }
         if (top..bottom).any(|y| (luma(x, y) - ground).abs() <= 25) {
             off_face = 0;
         } else {
@@ -1695,6 +1766,86 @@ mod tests {
             }
         }
         assert_eq!(extend_right(&px, w, (10, 6, 60, 24), 9, w), (10, 6, 60, 24));
+    }
+
+    /// 白地に濃い灰の「字」（x 10..60）を置いた絵と、色を置く手
+    fn text_row(w: usize, h: usize) -> (Vec<u8>, impl Fn(&mut [u8], usize, usize, [u8; 3])) {
+        let mut px = vec![255u8; w * h * 4];
+        let put = move |px: &mut [u8], x: usize, y: usize, rgb: [u8; 3]| {
+            px[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[rgb[2], rgb[1], rgb[0]]);
+        };
+        for y in 8..22 {
+            for x in (10..60).filter(|x| x % 5 < 2) {
+                put(&mut px, x, y, [62, 62, 62]);
+            }
+        }
+        (px, put)
+    }
+
+    /// 行の終わりの絵文字（2026-12-22: 「Thanks for your help everyone 🙏🔥」の絵文字を、読み落とした語とみなして
+    /// 消していた）。絵の外側が字に近い濃さでも、字の続きに数えない
+    #[test]
+    fn an_ocr_box_does_not_grow_over_an_emoji_with_pixels_as_dark_as_the_text() {
+        let (w, h) = (160usize, 30usize);
+        let (mut px, put) = text_row(w, h);
+        // 炎のような丸（径 20）: 外は赤橙（字に近い濃さ）、中は黄。2 つ続く
+        for left in [68usize, 92] {
+            for y in 5..25 {
+                for x in left..left + 20 {
+                    let (dx, dy) = (x as f32 - left as f32 - 9.5, y as f32 - 14.5);
+                    match dx * dx + dy * dy {
+                        r if r <= 30.0 => put(&mut px, x, y, [255, 200, 60]),
+                        r if r <= 100.0 => put(&mut px, x, y, [225, 60, 40]),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(extend_right(&px, w, (10, 6, 60, 24), 9, w), (10, 6, 60, 24));
+    }
+
+    /// 読み落とした語が色の付いたリンクでも、今までどおり広げる（色が違うだけでは絵文字にしない）
+    #[test]
+    fn an_ocr_box_still_grows_over_a_missed_word_in_another_colour() {
+        let (w, h) = (160usize, 30usize);
+        let (mut px, put) = text_row(w, h);
+        // 青い語（x 66..90）: 縦線と、つながった字（線の間に横棒）。縁は地との間の色
+        for y in 8..22 {
+            for x in 66..90 {
+                match (x - 66) % 6 {
+                    0 | 1 => put(&mut px, x, y, [20, 80, 200]),
+                    2 => put(&mut px, x, y, [138, 168, 228]),
+                    _ if y == 8 || y == 14 => put(&mut px, x, y, [20, 80, 200]),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(extend_right(&px, w, (10, 6, 60, 24), 9, w), (10, 6, 90, 24));
+    }
+
+    /// ClearType の太い字は、縦線の左右の縁が赤・青ににじむ（2026-12-22: IntelliJ の「view the file at C:\\Users…」の
+    /// 「C」を絵文字とみなし、手前で止まった）。にじみは色の数に入れない
+    #[test]
+    fn an_ocr_box_still_grows_over_bold_letters_with_colour_fringes() {
+        let (w, h) = (160usize, 30usize);
+        let (mut px, put) = text_row(w, h);
+        // 太い「E」のような字（幅 12）を 2 つ: 縦線 2 px と横棒 3 本。左の縁は赤く、右の縁は青くにじむ
+        for left in [68usize, 84] {
+            for y in 6..24 {
+                let bar = matches!(y, 6..=9 | 13..=16 | 20..=23);
+                for x in left..left + 12 {
+                    match x - left {
+                        0 => put(&mut px, x, y, [230, 140, 70]),
+                        1..=2 => put(&mut px, x, y, [62, 62, 62]),
+                        3 if !bar => put(&mut px, x, y, [70, 140, 230]),
+                        11 if bar => put(&mut px, x, y, [70, 140, 230]),
+                        _ if bar => put(&mut px, x, y, [62, 62, 62]),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(extend_right(&px, w, (10, 6, 60, 24), 9, w), (10, 6, 96, 24));
     }
 
     #[test]

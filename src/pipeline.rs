@@ -279,6 +279,10 @@ pub enum ReaderMsg {
         gen: u64,
         error: Option<String>,
     },
+    /// なぞった（画面の座標の点と時刻。設定 `rub`）
+    Rub(Vec<(i32, i32)>, Instant),
+    /// なぞった所だけ訳していた窓を、窓全体を訳すように変える
+    Whole,
     /// 開発用（`kasane probe --ground`）: 出している訳の地の形を返す
     DumpGround(Sender<Vec<GroundShot>>),
     /// 描き手が描き上げた（`painter`）
@@ -301,6 +305,50 @@ pub struct GroundShot {
     /// 地のうち、元の画面を写したのでなく作り出した画素（1 = 作った。w x h）: 元の字の所を埋めた画素。最初に描いた
     /// とき・じっくりの地はマスクそのもの、すぐの地はマスクを 2 px 広げた所（ground.rs）。ほかは元の画面の写し
     pub generated: Vec<u8>,
+}
+
+/// 60 Hz の半コマ（100 ns）
+const HALF_FRAME: i64 = 83_333;
+/// 絵が届く間隔として見込む長さの下限（100 ns）: 全力（毎フレームだが、続けて 2 枚抜けることがある: 3 コマ）と、
+/// ふつう（50 ms の下限を、60 Hz のコマに丸めた長さ）
+const FRAME_FLOOR_FAST: i64 = 500_000;
+const FRAME_FLOOR: i64 = 666_667;
+
+/// 先読みで動かしている物の、動きの間合い（時刻は 100 ns）。止まったかを、新しい絵からも、絵が来ないことからも決める。
+#[derive(Clone, Copy, Debug)]
+struct Pace {
+    /// 最後に動いたのを見た絵の時刻
+    last: i64,
+    /// 動いた絵どうしの、最後の間隔
+    gap: i64,
+    /// 最近の間隔のうち長いほう（急に 1 枚遅れても、止まったと取り違えないように）
+    slow: i64,
+}
+
+impl Pace {
+    fn new(t: i64) -> Self {
+        Self { last: t, gap: 166_667, slow: 166_667 }
+    }
+
+    /// 時刻 `t` の絵で、動いたのを見た。
+    fn moved(&mut self, t: i64) {
+        if self.last < t {
+            let gap = (t - self.last).clamp(50_000, 1_000_000);
+            *self = Self { last: t, gap, slow: gap.max(self.gap) };
+        }
+    }
+
+    /// 時刻 `t` の新しい絵で動いていなかった。止まったか。
+    fn stopped_in_frame(&self, t: i64) -> bool {
+        t - self.last >= (self.gap * 5 / 4).max(120_000)
+    }
+
+    /// 新しい絵が無いまま `now` になった。止まったか（取り込みは中身が変わったときだけ絵を届けるので、画面が止まると
+    /// `stopped_in_frame` は呼ばれない）。`delivery` は撮ってから届くまで、`floor` は絵が届く間隔として見込む下限。
+    /// 次の絵が届くはずの頃を、半コマ過ぎたら止まったとする。
+    fn stopped_by_silence(&self, now: i64, delivery: i64, floor: i64) -> bool {
+        now - self.last >= self.slow.max(floor) + HALF_FRAME + delivery.clamp(50_000, 300_000)
+    }
 }
 
 /// 先読みで見ている、動いている物（入れ物ごと・訳ごと）。
@@ -397,6 +445,18 @@ impl DraftLane {
 /// 画面の字を PC の外へ送らないエンジンか（ローカルのエンジンと、試し用の mock・訳さない none）。
 fn keeps_text_here(engine: &str) -> bool {
     crate::local::is_local(engine) || matches!(engine, "mock" | "none")
+}
+
+/// 箱 `around` の番号を、新しい文の箱 `new` に近い順に並べる（同じ近さなら前の順のまま）。
+fn nearest_first(around: &[Rect], new: &[Rect]) -> Vec<usize> {
+    let gap = |a: &Rect, b: &Rect| {
+        let dx = (a.x - (b.x + b.w)).max(b.x - (a.x + a.w)).max(0) as i64;
+        let dy = (a.y - (b.y + b.h)).max(b.y - (a.y + a.h)).max(0) as i64;
+        dx * dx + dy * dy
+    };
+    let mut order: Vec<usize> = (0..around.len()).collect();
+    order.sort_by_cached_key(|&i| new.iter().map(|n| gap(&around[i], n)).min());
+    order
 }
 
 /// 下訳の係を付けるエンジンか（ネットの向こうの翻訳器。ローカルのエンジンは、そのものが速いか、自分で下訳を出す）。
@@ -755,6 +815,8 @@ fn retry_numbers(
 }
 
 struct ReaderHandle {
+    /// なぞった所だけ訳す窓（設定 `rub`）なら、選んだ段落の数（読み取りの係が書く）
+    picked: Option<Arc<std::sync::atomic::AtomicUsize>>,
     tx: Sender<ReaderMsg>,
     join: Option<JoinHandle<()>>,
 }
@@ -1062,34 +1124,78 @@ fn read_plan(uia: Option<bool>, capture_err: Option<&str>, ocr_err: Option<&str>
     }
 }
 
+/// 外した窓の読み取りの係が終わるのを、メインのスレッドで待つ上限（ふだんは 10〜30 ms で終わる）
+const LEAVE_WAIT: Duration = Duration::from_millis(200);
+
 /// 窓ごとの読み取りのスレッドの一覧（メインのスレッドが持つ）。
 pub struct Readers {
     live: HashMap<isize, ReaderHandle>,
+    /// 外したが、まだ終わっていない係（窓, スレッド）
+    leaving: Vec<(isize, std::thread::JoinHandle<()>)>,
     translator: Translator,
     tm: Arc<Mutex<Tm>>,
 }
 
 impl Readers {
     pub fn new(translator: Translator, tm: Arc<Mutex<Tm>>) -> Self {
-        Self { live: HashMap::new(), translator, tm }
+        Self { live: HashMap::new(), leaving: Vec::new(), translator, tm }
     }
 
     pub fn start(&mut self, target: HWND, feeder: Feeder) {
+        self.start_with(target, feeder, None);
+    }
+
+    /// なぞった所だけ訳す窓として始める（`rub` で選ぶまで、何も訳さない）。
+    pub fn start_rub(&mut self, target: HWND, feeder: Feeder) {
+        self.start_with(target, feeder, Some(Arc::default()));
+    }
+
+    /// `points`（画面の座標）をなぞった。
+    pub fn rub(&self, target: isize, points: Vec<(i32, i32)>) {
+        if let Some(h) = self.live.get(&target) {
+            let _ = h.tx.send(ReaderMsg::Rub(points, Instant::now()));
+        }
+    }
+
+    /// なぞった所だけ訳している窓の、選んだ段落の数。窓全体を訳している・訳していないなら None。
+    pub fn picked(&self, target: isize) -> Option<usize> {
+        let n = self.live.get(&target)?.picked.as_ref()?;
+        Some(n.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// なぞった所だけ訳していた窓を、窓全体を訳すように変える。
+    pub fn whole(&mut self, target: isize) {
+        if let Some(h) = self.live.get_mut(&target) {
+            h.picked = None;
+            let _ = h.tx.send(ReaderMsg::Whole);
+        }
+    }
+
+    fn start_with(&mut self, target: HWND, feeder: Feeder, picked: Option<Arc<std::sync::atomic::AtomicUsize>>) {
         let key = target.0 as isize;
         self.stop(key);
         let (tx, rx) = mpsc::channel();
         let (translator, tm, reply) = (self.translator.clone(), self.tm.clone(), tx.clone());
+        // 同じ窓の前の係がまだ終わっていなければ、新しい係が待ってから始める（2 つが同じ窓を扱わないように）
+        let count = picked.clone();
+        let before: Vec<_> = self.leaving.extract_if(.., |(k, _)| *k == key).collect();
         let join = std::thread::Builder::new()
             .name("kasane-reader".into())
             .spawn(move || {
+                for (_, j) in before {
+                    let _ = j.join();
+                }
                 match Reader::new(key, feeder, translator, tm, reply) {
-                    Ok(mut r) => r.run(rx),
+                    Ok(mut r) => {
+                        r.picks = count.map(|n| (crate::rub::Picks::default(), n));
+                        r.run(rx)
+                    }
                     Err(e) => eprintln!("読み取りを始められません: {e}"),
                 }
                 set_read_note(key, None);
             })
             .expect("failed to spawn the reader thread");
-        self.live.insert(key, ReaderHandle { tx, join: Some(join) });
+        self.live.insert(key, ReaderHandle { picked, tx, join: Some(join) });
     }
 
     /// やり直し（Ctrl+Alt+R）。
@@ -1126,12 +1232,22 @@ impl Readers {
         rx.recv_timeout(Duration::from_secs(2)).ok()
     }
 
+    /// 窓 `target` の読み取りをやめる。係はふつう数十 ms で終わるので少し待つが、NPU の返事を待っている（最大 15 秒:
+    /// k2/host.rs `RUN_LIMIT`）などで終わらなければ手放す。呼ぶのはメインのスレッドなので、待ち続けるとキーが効かず、
+    /// 操作パネルには「停止中」と出る。
     pub fn stop(&mut self, target: isize) {
         if let Some(mut h) = self.live.remove(&target) {
             let _ = h.tx.send(ReaderMsg::Stop);
             if let Some(j) = h.join.take() {
-                let _ = j.join();
+                let until = Instant::now() + LEAVE_WAIT;
+                while !j.is_finished() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.leaving.push((target, j));
             }
+        }
+        for (_, j) in self.leaving.extract_if(.., |(_, j)| j.is_finished()) {
+            let _ = j.join();
         }
         set_read_note(target, None);
     }
@@ -1142,6 +1258,9 @@ impl Drop for Readers {
         let keys: Vec<isize> = self.live.keys().copied().collect();
         for k in keys {
             self.stop(k);
+        }
+        for (_, j) in self.leaving.drain(..) {
+            let _ = j.join();
         }
     }
 }
@@ -1273,6 +1392,8 @@ enum Catch {
 }
 
 struct Reader {
+    /// なぞった所だけ訳す窓なら、選んだ段落と、その数を知らせる所（rub.rs）
+    picks: Option<(crate::rub::Picks, Arc<std::sync::atomic::AtomicUsize>)>,
     t: HWND,
     feeder: Feeder,
     translator: Translator,
@@ -1358,7 +1479,7 @@ struct Reader {
     /// 見張りが見ている絵を撮った時刻（100 ns 単位。訳をずらす指示が、撮ってからどれだけ後に出たかを測る）
     frame_time: i64,
     /// 先読み: 動いている入れ物・訳と、最後に動いた絵の時刻・動いた間（100 ns）。この回にずらした物。新しい絵を見た回か
-    moving: HashMap<Moving, (i64, i64)>,
+    moving: HashMap<Moving, Pace>,
     moved_now: Vec<Moving>,
     pass_frame: bool,
     /// この見張りの回に、新しい絵を見たか（1 フレームあたりの手間を数える: lag.rs の `work_ms`）
@@ -1488,6 +1609,7 @@ impl Reader {
         let process = picker::process_name(t);
         let tm_generation = tm.lock().map(|tm| tm.generation()).unwrap_or_default();
         Ok(Self {
+            picks: None,
             t,
             feeder,
             translator,
@@ -1801,6 +1923,22 @@ impl Reader {
                 Ok(ReaderMsg::Snapshot) => self.take_snapshot(),
                 Ok(ReaderMsg::Refresh) => {
                     self.refresh();
+                    if !self.scan() {
+                        break;
+                    }
+                    next = Instant::now() + crate::lag::pick(SCAN_INTERVAL, SCAN_FAST);
+                }
+                Ok(ReaderMsg::Rub(points, at)) => {
+                    if let (Some((picks, _)), Some(f)) = (self.picks.as_mut(), geom::frame_bounds(self.t)) {
+                        picks.rub(points.into_iter().map(|(x, y)| (x - f.x, y - f.y)).collect(), at);
+                    }
+                    if !self.scan() {
+                        break;
+                    }
+                    next = Instant::now() + crate::lag::pick(SCAN_INTERVAL, SCAN_FAST);
+                }
+                Ok(ReaderMsg::Whole) => {
+                    self.picks = None;
                     if !self.scan() {
                         break;
                     }
@@ -2429,6 +2567,8 @@ impl Reader {
         prof.report("follow");
         if std::mem::take(&mut self.pass_frame) {
             self.settle_stopped();
+        } else {
+            self.settle_silent();
         }
         // W1 の材料: この回の判定を、続きの 3 フレームと一緒に貯める
         if let Some((window, offset, mut outcomes)) = self.w1_geom.take() {
@@ -2504,27 +2644,43 @@ impl Reader {
             return;
         }
         for m in &moved {
-            let e = self.moving.entry(*m).or_insert((t, 166_667));
-            if e.0 < t {
-                *e = (t, (t - e.0).clamp(50_000, 1_000_000));
-            }
+            self.moving.entry(*m).or_insert(Pace::new(t)).moved(t);
         }
         if !crate::panel::options().motion.by_capture_time() {
             self.moving.clear();
             return;
         }
-        let mut stopped = Vec::new();
-        self.moving.retain(|m, (last, gap)| {
-            if moved.contains(m) {
-                return true;
+        self.settle_where(|m, pace| !moved.contains(m) && pace.stopped_in_frame(t));
+    }
+
+    /// 先読み: 新しい絵が届かない回。次の絵が来るはずの頃を過ぎていれば、動いていた物は止まった（画面が止まると絵は
+    /// 届かないので、これが無いと、曲線が時間切れで戻るまで行き過ぎたままになる）。
+    fn settle_silent(&mut self) {
+        if self.moving.is_empty() {
+            return;
+        }
+        let Some(cap) = self.wgc.as_ref() else { return };
+        // 届いた絵をまだ読めていない（GPU が混んでいる）・まだ見ていないなら、絵が来なくなったのではない
+        if cap.reading() || cap.last().is_none_or(|f| f.id != self.watched) {
+            return;
+        }
+        let delivery = cap.timing().0 - self.frame_time;
+        let floor = if crate::lag::all_out() { FRAME_FLOOR_FAST } else { FRAME_FLOOR };
+        let now = crate::lag::now_100ns();
+        self.settle_where(|_, pace| pace.stopped_by_silence(now, delivery, floor));
+    }
+
+    /// `moving` のうち `stopped` の物を外し、オーバーレイに実際の位置へ戻してもらう。
+    fn settle_where(&mut self, stopped: impl Fn(&Moving, &Pace) -> bool) {
+        let mut done = Vec::new();
+        self.moving.retain(|m, pace| {
+            let stop = stopped(m, pace);
+            if stop {
+                done.push(*m);
             }
-            if t - *last >= (*gap * 5 / 4).max(120_000) {
-                stopped.push(*m);
-                return false;
-            }
-            true
+            !stop
         });
-        for m in stopped {
+        for m in done {
             self.feeder.send(match m {
                 Moving::Container(id) => Cmd::SettleContainer { id },
                 Moving::Key(key) => Cmd::Settle { key },
@@ -3717,6 +3873,9 @@ impl Reader {
         // Do this before assigning pieces: the first OCR row can already account for the
         // painted paragraph in the one-to-one match below. Keep the raw rows as obstacles.
         blocks.retain(|b| !self.painted_wrap_tail(b));
+        if self.picks.is_some() {
+            self.keep_picked(&mut blocks, frame);
+        }
         // 欠片に番号を付ける（前の回と同じ物は同じ番号）。消えた欠片の待ち印は片付ける
         let (bars, containers) = self.map.read(blocks, frame, self.scale);
         prof.mark("map_read");
@@ -4134,7 +4293,7 @@ impl Reader {
         if let Ok(tm) = self.tm.lock() {
             let min = crate::tm::rank(self.translator.engine());
             let mut chars = 0;
-            for b in ahead {
+            for b in ahead.into_iter().filter(|_| self.picks.is_none()) {
                 let n = b.text.chars().count();
                 if misses.len() - visible >= MAX_PREFETCH_BLOCKS || chars + n > MAX_PREFETCH_CHARS {
                     break;
@@ -4367,7 +4526,14 @@ impl Reader {
         let context = crate::panel::options().context;
         if let Some(tm) = self.tm.lock().ok().filter(|_| context) {
             let mut n = 0;
-            for b in self.map.pieces.iter().map(|p| &p.block) {
+            // Sarashina には、入る字数だけを近い順に選んで送る（engine::surroundings）。ほかのエンジンには画面の並び順
+            let mut pieces: Vec<&UiaBlock> = self.map.pieces.iter().map(|p| &p.block).collect();
+            if self.translator.engine() == "sarashina" {
+                let boxes: Vec<Rect> = pieces.iter().map(|b| b.bounds()).collect();
+                let new: Vec<Rect> = misses.iter().take(visible).map(|b| b.bounds()).collect();
+                pieces = nearest_first(&boxes, &new).into_iter().map(|i| pieces[i]).collect();
+            }
+            for b in pieces {
                 if n >= MAX_CONTEXT || misses.iter().any(|m| m.role == b.role && m.text == b.text) {
                     continue;
                 }
@@ -5791,6 +5957,29 @@ impl Reader {
         }
     }
 
+    /// なぞって選んだ段落だけを残す（設定 `rub`）。選んでいない所の訳（もう一度なぞって外した所）は、すぐ片付ける。
+    fn keep_picked(&mut self, blocks: &mut Vec<UiaBlock>, frame: Rect) {
+        let ready = self.ocr_at.is_some() && !self.ocr_stale;
+        let Some((picks, count)) = self.picks.as_mut() else { return };
+        let lines: Vec<Vec<Rect>> = blocks.iter().map(|b| b.lines.iter().map(|r| relative(*r, frame)).collect()).collect();
+        let seen: Vec<crate::rub::Seen> =
+            blocks.iter().zip(&lines).map(|(b, l)| crate::rub::Seen { text: &b.text, lines: l }).collect();
+        let shown: Vec<(u64, Rect)> = self.map.placements.iter().filter(|s| !s.note).map(|s| (s.id, s.rel)).collect();
+        let kept = picks.keep(&seen, &shown, ready, Instant::now());
+        count.store(picks.count(), std::sync::atomic::Ordering::Release);
+        drop(seen);
+        let mut kept = kept.into_iter();
+        blocks.retain(|_| kept.next().unwrap_or(false));
+        let feeder = &self.feeder;
+        self.map.placements.retain(|s| {
+            let stay = picks.on(s.rel);
+            if !stay {
+                feeder.send(Cmd::Remove { key: s.id });
+            }
+            stay
+        });
+    }
+
     /// 読む係の結果を使う: 行を画面の座標にして、要らない行を捨て、段落にまとめて `map.ocr` にする。読んでいる間に
     /// 訳を動かした（動きの段がずらした）か窓が動いたら、読んだ位置は古いので使わない（すぐ読み直せるようにする）。
     fn apply_ocr(
@@ -6342,7 +6531,7 @@ pub(crate) fn shape_read(
     // 訳さない所・ページの外・K2 が日本語と言った所・K2 が字を見なかった所
     let mut dropped = [0usize; 8];
     // コードの枠（等幅の字で、コードか「キー: 値」の行が多いまとまり）の行は、1 行ずつコードに見えなくても訳さない
-    let code = ocr::code_blocks(&lines);
+    let code = ocr::code_blocks(&lines, &words);
     let lines: Vec<ocr::Line> = lines
         .into_iter()
         .zip(code)
@@ -10291,6 +10480,81 @@ fn debug(text: &str, why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 読み取りの係が NPU の返事を待っている間（最大 15 秒）に外しても、本体を止めない（止めると、キーが効かず、
+    /// 操作パネルには「停止中」と出る）
+    #[test]
+    fn detaching_does_not_wait_for_a_stuck_reader() {
+        let mut readers = Readers::new(Translator::start("mock").unwrap(), Arc::new(Mutex::new(Tm::in_memory())));
+        let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stuck = |key: isize, readers: &mut Readers| {
+            let (tx, _rx) = mpsc::channel();
+            let (free, wait) = mpsc::channel::<()>();
+            let n = ended.clone();
+            let join = std::thread::spawn(move || {
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            readers.live.insert(key, ReaderHandle { picked: None, tx, join: Some(join) });
+            free
+        };
+        let (a, b) = (stuck(1, &mut readers), stuck(2, &mut readers));
+        let started = Instant::now();
+        readers.stop(1);
+        assert!(started.elapsed() < Duration::from_secs(1), "外すのに {:?}", started.elapsed());
+        assert_eq!(readers.targets(), vec![2], "外した窓は、もう数えない");
+        assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // すぐ終わる係は、終わるまで待つ（ふだんの外し方は変えない）
+        b.send(()).unwrap();
+        readers.stop(2);
+        assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // kasane を終わるときは、手放した係も終わるのを待つ
+        a.send(()).unwrap();
+        drop(readers);
+        assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// 画面が止まると絵が届かない。次の絵が来るはずの頃を過ぎたら、止まったと決める
+    #[test]
+    fn silence_after_a_move_means_it_stopped() {
+        let ms = |v: f64| (v * 10_000.0) as i64;
+        let silent = |p: &Pace, at: f64, floor: i64| p.stopped_by_silence(ms(at), ms(7.0), floor);
+        // 全力: 16.7 ms おきに届く。撮ってから届くまで 7 ms。続けて 2 枚抜けて 50 ms 空くことがある（実測）ので、
+        // そこまでは待つ（動いている最中に止めると、動きが荒れる）
+        let mut p = Pace::new(ms(0.0));
+        p.moved(ms(16.7));
+        p.moved(ms(33.4));
+        assert!(!silent(&p, 33.4 + 50.0 + 7.0, FRAME_FLOOR_FAST), "2 枚抜けただけでは、決めない");
+        assert!(silent(&p, 33.4 + 68.0, FRAME_FLOOR_FAST), "4 コマのうちに気づく");
+        // もっと間のあく動きは、その間だけ待つ
+        p.moved(ms(113.4));
+        p.moved(ms(130.1));
+        assert!(!silent(&p, 130.1 + 80.0 + 7.0, FRAME_FLOOR_FAST));
+        // ふつうの設定: 絵は 50〜67 ms おきまで。間隔が短く見えても、それより早くは決めない
+        let mut p = Pace::new(ms(0.0));
+        p.moved(ms(33.4));
+        assert!(!silent(&p, 33.4 + 66.7 + 7.0, FRAME_FLOOR));
+        assert!(silent(&p, 33.4 + 84.0, FRAME_FLOOR));
+    }
+
+    /// 届くまでの遅れは、時計のずれで負に見えたり、混んで長く見えたりする
+    #[test]
+    fn silence_does_not_trust_an_odd_delivery_time() {
+        let p = Pace::new(0);
+        assert!(!p.stopped_by_silence(250_000 + 40_000, -20_000, 166_667), "負でも、5 ms は見込む");
+        assert!(p.stopped_by_silence(600_000, 5_000_000, 166_667), "長くても、30 ms まで");
+    }
+
+    #[test]
+    fn context_nearest_to_the_new_text_comes_first() {
+        let at = |x, y| Rect { x, y, w: 100, h: 20 };
+        let new = [at(0, 500)];
+        // 上の帯・すぐ上の行・離れた右の欄・重なる物
+        let around = [at(0, 0), at(0, 470), at(400, 500), at(50, 505)];
+        assert_eq!(nearest_first(&around, &new), [3, 1, 2, 0]);
+        // 新しい文が 2 つなら、近い方からの距離
+        assert_eq!(nearest_first(&around, &[at(0, 500), at(0, 30)]), [3, 0, 1, 2]);
+    }
 
     #[test]
     fn without_capture_or_ocr_the_default_reads_with_uia_and_says_why() {

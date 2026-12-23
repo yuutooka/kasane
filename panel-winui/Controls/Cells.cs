@@ -1,0 +1,208 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
+using System.Numerics;
+using System.Text;
+using Kasane.Panel.Services;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Xaml.Media;
+
+namespace Kasane.Panel.Controls;
+
+/// <summary>
+/// 画面を作っている点の格子の、升ごとの入れ替わり。中心に近い升ほど早く、少しずつばらついて替わるので、点がぱらぱらと元の色に変わって見える。
+/// 途中の姿は前もって 1 枚に並べておき、動かすときは合成の側で型をずらすだけ。止まっている間は何も計算しない。
+/// </summary>
+public sealed class Cells
+{
+    /// <summary>
+    /// 入れ替わりの見せ方（見比べている。窓では L で替わる。KASANE_STAGE_TURN でも選べる）:
+    /// first 色が戻るときはぱらぱら広がり、形どうしはその場でぱっと替わる、wave いつもぱらぱら広がる、short 短く控えめに、cut 動かさずにぱっと替わる。
+    /// </summary>
+    public static readonly string[] Ways = ["first", "wave", "short", "cut"];
+    public static string Way { get; set; } = Environment.GetEnvironmentVariable("KASANE_STAGE_TURN") is { Length: > 0 } given ? given : Ways[0];
+
+    /// <summary>指した所のまわりに出る・窓いっぱいに広がる・形どうしが替わる、それぞれの長さ（ms）。</summary>
+    public static (double Near, double Wide, double Swap) Pace => Way switch { "wave" => (220, 520, 520), "short" => (110, 170, 170), "cut" => (0, 0, 0), _ => (220, 520, 0) };
+
+    /// <summary>全体に広がりきる段。段 0 は、どの升も替わっていない。</summary>
+    public const int Last = 25;
+
+    readonly Compositor _compositor = Tilt.Compositor;
+    readonly LoadedImageSurface _waves;
+    /// <summary>型の中心から端までの升の数（どこから広がっても、画面の端に届く）。</summary>
+    readonly int _nx, _ny;
+
+    /// <summary>地面の上で、色が流れ落ちる向き。中を見るときのカメラ（横へ 12 度回り込んで見下ろす）から見て、手前へまっすぐ下る（design/tools/make_scene.py と同じ）。</summary>
+    static readonly Vector2 Down = new(-MathF.Sin(12 * MathF.PI / 180), MathF.Cos(12 * MathF.PI / 180));
+
+    /// <summary>画面の升の数と、升の大きさ（絵の画素）。</summary>
+    public int Across { get; }
+    public int Rows { get; }
+    public int Size { get; }
+
+    public Cells(StageSet set)
+    {
+        Size = set.Cell > 0 ? set.Cell : 8;
+        (Across, Rows) = ((int)Math.Round(set.Screen.Width) / Size, (int)Math.Round(set.Screen.Height) / Size);
+        (_nx, _ny) = (Across + 1, Rows + 1);
+        var (w, h) = (_nx * 2 + 1, _ny * 2 + 1);
+        // 点の格子を地面と見立てて、手前へ下る向きへは速く、上る向きへはゆっくり広がる。筋ごとに速さが違うので、色がこぼれたように見える
+        var far = new Vector2(_nx, _ny * 1.3f).Length();
+        var turn = new byte[w * h];
+        for (var i = 0; i < turn.Length; i++)
+        {
+            var (x, y) = (i % w, i / w);
+            var (dx, dy) = ((float)(x - _nx), (float)(y - _ny));
+            var (along, across) = (dy * Down.Y + dx * Down.X, dx * Down.Y - dy * Down.X);
+            var away = new Vector2(across, along * (along > 0 ? 0.62f : 1.3f)).Length();
+            var luck = (Scatter(x, y) - 0.5f) * 0.6f + (Scatter((int)MathF.Floor(across + 4096), (int)MathF.Floor(along / 7 + 4096)) - 0.5f) * 0.8f;
+            var when = Math.Clamp(away * (1 + 0.7f * luck) + 5 * luck, 0, far) / far;
+            turn[i] = (byte)Math.Clamp(MathF.Ceiling(Last * MathF.Pow(when, 1 / 1.7f)), 1, Last); // はじめの段ほど、狭い範囲を細かく
+        }
+        _waves = Stencil(w, h * (Last + 1), (x, y) => turn[y % h * w + x] <= y / h);
+        _sparks = Stencil(w, h * Embers, (x, y) =>
+        {
+            var (dx, dy) = ((x - _nx) / 62f, (y % h - _ny) / 24f);
+            return Scatter(x + y / h * 611, y) < 0.12f + 0.15f * MathF.Exp(-dx * dx - dy * dy);
+        });
+    }
+
+    // ---- まばらな升: 止まっている間、眠っている色が所々でともる ----
+
+    /// <summary>ともる升の組の数。</summary>
+    public const int Embers = 3;
+    readonly LoadedImageSurface _sparks;
+    static readonly (double Cycle, double From)[] Beats = [(7.8, 0), (7.8, 1 / 3.0), (7.8, 2 / 3.0)];
+
+    /// <summary>i 組目が、いま光っている強さの式（すっとともって、ゆっくり消える）。</summary>
+    public static string Spark(int i) => FormattableString.Invariant($"Clamp(Mod(beat.S / {Beats[i].Cycle} + {Beats[i].From}, 1) * 11, 0, 1) * Clamp(1.25 - Mod(beat.S / {Beats[i].Cycle} + {Beats[i].From}, 1) * 1.7, 0, 1)");
+
+    /// <summary>i 組目の型。now の X・Y（字の所）に近いほど多い。ともるたびに、少し違う所へずれる。</summary>
+    public CompositionSurfaceBrush Sparks(int i, CompositionPropertySet now, Vector2 box, Vector2 grid, float cell)
+    {
+        var rows = _ny * 2 + 1;
+        var brush = Fit(_compositor.CreateSurfaceBrush(_sparks), box, default, new Vector2(_nx * 2 + 1, rows * Embers) * cell, cell);
+        string Luck(double by, int wide) => FormattableString.Invariant($"Floor(Mod(Abs(Sin(Floor(beat.S / {Beats[i].Cycle} + {Beats[i].From}) * {by} + {i})) * 43.758, 1) * {wide * 2 + 1}) - {wide}");
+        var run = _compositor.CreateExpressionAnimation(
+            $"Vector2(grid.X + (Floor((now.X - grid.X) / cell) - nx + 0.5 + {Luck(12.9898, 9)}) * cell, grid.Y + (Floor((now.Y - grid.Y) / cell) - ny + 0.5 - frame + {Luck(78.233, 3)}) * cell)");
+        run.SetReferenceParameter("now", now);
+        run.SetReferenceParameter("beat", Pulse.At);
+        run.SetVector2Parameter("grid", grid);
+        foreach (var (name, value) in new (string, float)[] { ("cell", cell), ("nx", _nx), ("ny", _ny), ("frame", rows * i) }) run.SetScalarParameter(name, value);
+        brush.StartAnimation("Offset", run);
+        return brush;
+    }
+
+    /// <summary>
+    /// 画面いっぱいの四角に掛ける型: 字の所から色が流れ、輪郭の線でせき止められながら満ちていく（絵ごとに焼いてある。design/tools/make_scene.py）。now の T が段、ahead は何段か先を行く割合。
+    /// </summary>
+    public CompositionSurfaceBrush Fall(StageSet set, CompositionPropertySet now, int ahead = 0)
+    {
+        var box = new Vector2((float)set.Screen.Width, (float)set.Screen.Height);
+        var brush = Fit(set.Brush("fall"), box, default, new Vector2(Across, Rows * (Last + 1)) * Size, Size);
+        var run = _compositor.CreateExpressionAnimation("Vector2(half, half - (now.T < 0.5 ? 0 : Min(last, Round(now.T) + ahead)) * tall)");
+        run.SetReferenceParameter("now", now);
+        foreach (var (name, value) in new (string, float)[] { ("half", Size / 2f), ("tall", Rows * Size), ("last", Last), ("ahead", ahead) }) run.SetScalarParameter(name, value);
+        brush.StartAnimation("Offset", run);
+        return brush;
+    }
+
+    /// <summary>
+    /// 四角（大きさ box）に掛ける型。now の X・Y（四角の中の位置）から、T 段目まで広がった所だけが見える。grid は格子の左上、cell は升の大きさ（どちらも四角の中の単位）。
+    /// ahead は、何段か先を行く割合（元の絵が戻る前に、升 1 つずつの色が先に出る）。
+    /// </summary>
+    public CompositionSurfaceBrush Wave(CompositionPropertySet now, Vector2 box, Vector2 grid, float cell, int ahead = 0)
+    {
+        var rows = _ny * 2 + 1;
+        var brush = Fit(_compositor.CreateSurfaceBrush(_waves), box, default, new Vector2(_nx * 2 + 1, rows * (Last + 1)) * cell, cell);
+        var run = _compositor.CreateExpressionAnimation(
+            "Vector2(grid.X + (Floor((now.X - grid.X) / cell) - nx + 0.5) * cell, grid.Y + (Floor((now.Y - grid.Y) / cell) - ny + 0.5 - (now.T < 0.5 ? 0 : Min(last, Round(now.T) + ahead)) * rows) * cell)");
+        run.SetReferenceParameter("now", now);
+        run.SetVector2Parameter("grid", grid);
+        foreach (var (name, value) in new (string, float)[] { ("cell", cell), ("nx", _nx), ("ny", _ny), ("rows", rows), ("last", Last), ("ahead", ahead) }) run.SetScalarParameter(name, value);
+        brush.StartAnimation("Offset", run);
+        return brush;
+    }
+
+    /// <summary>
+    /// 画面の升のうち、中にある所だけの型。inside は、その升が縁から何升だけ内側か（外なら負）。縁では升ごとにばらけ、外へは spill 升ほどのうちに、まばらになりながらこぼれる。
+    /// more を 1 以上にすると、もとの型には無い、縁の升だけの型になる（重ねて濃さを変えると、縁がゆらぐ）。
+    /// </summary>
+    public LoadedImageSurface Patch(Func<float, float, float> inside, float spill, int more = 0)
+    {
+        return Stencil(Across, Rows, (x, y) => inside(x + 0.5f, y + 0.5f) is var d && (more == 0 ? In(d, x, y, 0) : !In(d, x, y, 0) && In(d + spill * 0.35f, x, y, more)));
+
+        bool In(float d, int x, int y, int seed) => (d > 0 ? 0.52f + d / spill / 1.3f : 0.52f * MathF.Exp(d / spill)) > Scatter(x + 900 + seed * 131, y + 700 + seed * 57);
+    }
+
+    /// <summary>
+    /// 1 画素が 1 升の絵を、四角 box の中の at から size の大きさに、角ばったまま引き伸ばす。one は 1 升の大きさ。
+    /// 合成の側は、端がにじまないように、絵の縁を半画素ずつ内側から読む。升が大きいとそのぶんずれて見えるので、半升だけ内側に置いて打ち消す。
+    /// </summary>
+    public static CompositionSurfaceBrush Fit(CompositionSurfaceBrush brush, Vector2 box, Vector2 at, Vector2 size, float one)
+    {
+        brush.Stretch = CompositionStretch.Fill;
+        brush.BitmapInterpolationMode = CompositionBitmapInterpolationMode.NearestNeighbor;
+        (brush.Scale, brush.Offset) = ((size - new Vector2(one)) / box, at + new Vector2(one / 2));
+        return brush;
+    }
+
+    /// <summary>升ごとのばらつき（0〜1）。1 升ずつと、2 升・5 升のかたまりを混ぜる。</summary>
+    internal static float Scatter(int x, int y) => Dice(x, y, 1) * 0.5f + Dice(x / 2, y / 2, 2) * 0.28f + Dice(x / 5, y / 5, 3) * 0.22f;
+
+    static float Dice(int x, int y, int seed)
+    {
+        unchecked
+        {
+            var n = (uint)(x * 374761393 + y * 668265263 + seed * 1274126177);
+            n = (n ^ (n >> 13)) * 1274126177;
+            return ((n ^ (n >> 16)) & 0xFFFF) / 65535f;
+        }
+    }
+
+    /// <summary>白か透明かだけの、小さな絵（1 升が 1 画素の PNG を組み立てて読ませる）。</summary>
+    internal static LoadedImageSurface Stencil(int w, int h, Func<int, int, bool> on)
+    {
+        var body = new MemoryStream();
+        using (var zip = new ZLibStream(body, CompressionLevel.Fastest, true))
+        {
+            var row = new byte[1 + (w + 7) / 8];
+            for (var y = 0; y < h; y++)
+            {
+                Array.Clear(row);
+                for (var x = 0; x < w; x++) if (on(x, y)) row[1 + x / 8] |= (byte)(0x80 >> (x % 8));
+                zip.Write(row);
+            }
+        }
+        var file = new MemoryStream();
+        file.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        var head = new byte[13];
+        BinaryPrimitives.WriteInt32BigEndian(head, w);
+        BinaryPrimitives.WriteInt32BigEndian(head.AsSpan(4), h);
+        (head[8], head[9]) = (1, 3); // 1 画素 1 ビット、色は表から
+        Chunk("IHDR", head);
+        Chunk("PLTE", [255, 255, 255, 255, 255, 255]);
+        Chunk("tRNS", [0, 255]);
+        Chunk("IDAT", body.ToArray());
+        Chunk("IEND", []);
+        file.Position = 0;
+        return LoadedImageSurface.StartLoadFromStream(file.AsRandomAccessStream());
+
+        void Chunk(string name, byte[] data)
+        {
+            byte[] all = [.. Encoding.ASCII.GetBytes(name), .. data];
+            var number = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(number, data.Length);
+            file.Write(number);
+            file.Write(all);
+            var sum = ~0u;
+            foreach (var one in all)
+            {
+                sum ^= one;
+                for (var k = 0; k < 8; k++) sum = (sum >> 1) ^ (0xEDB88320 & (0 - (sum & 1)));
+            }
+            BinaryPrimitives.WriteUInt32BigEndian(number, ~sum);
+            file.Write(number);
+        }
+    }
+}

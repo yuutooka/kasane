@@ -1,0 +1,57 @@
+using Microsoft.UI.Composition;
+using Microsoft.UI.Dispatching;
+
+namespace Kasane.Panel.Controls;
+
+/// <summary>
+/// 場面をゆっくり動かしておく時計。ひとりでに動く物は、どれもこの時計の値（S: 秒）だけから式で決まる。
+/// 値を進めるのは 1 秒に Beats 回だけなので、画面を描き直すのもその回数で済み、止めれば何も計算しない。
+/// 窓が手前に無い間は、だんだん遅くなって止まる（急に止めない）。Windows で動きを切っていたら、初めから動かさない。
+/// </summary>
+public static class Pulse
+{
+    /// <summary>1 秒に進める回数。ゆっくりした動きなので、画面の更新より少なくて足りる。</summary>
+    static readonly int Beats = int.TryParse(Environment.GetEnvironmentVariable("KASANE_STAGE_BEATS"), out var n) ? n : 24;
+    static CompositionPropertySet? _at;
+    static DispatcherQueueTimer? _turn;
+    static long _last;
+    static double _now = 11, _rate; // 動かないときにも、途中の姿に見える時刻から
+    static bool _on;
+
+    public static CompositionPropertySet At
+    {
+        get
+        {
+            if (_at is not null) return _at;
+            _at = Tilt.Compositor.CreatePropertySet();
+            _at.InsertScalar("S", (float)_now);
+            return _at;
+        }
+    }
+
+    public static void Run(bool on)
+    {
+        if (!Motion.On || _on == on) return;
+        _on = on;
+        if (_turn is null)
+        {
+            _turn = DispatcherQueue.GetForCurrentThread().CreateTimer();
+            _turn.Interval = TimeSpan.FromMilliseconds(1000.0 / Beats);
+            _turn.Tick += (_, _) => Turn();
+        }
+        if (_turn.IsRunning) return;
+        _last = Environment.TickCount64;
+        _turn.Start();
+    }
+
+    static void Turn()
+    {
+        var (now, past) = (Environment.TickCount64, 0.0);
+        past = Math.Min(0.1, (now - _last) / 1000.0);
+        _last = now;
+        _rate = Math.Clamp(_rate + (_on ? past : -past), 0, 1);
+        _now = (_now + past * _rate) % 3600;
+        At.InsertScalar("S", (float)_now);
+        if (_rate <= 0 && !_on) _turn!.Stop();
+    }
+}

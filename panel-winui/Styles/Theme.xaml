@@ -33,6 +33,9 @@
         <SolidColorBrush x:Key="RowLinkBrush" Color="#99E8B070" />
         <!-- 行全体をうっすら照らす形（開発者向けの頁で選ぶ）の色 -->
         <SolidColorBrush x:Key="RowGlowBrush" Color="#16E8B070" />
+        <SolidColorBrush x:Key="BandBrush" Color="#66000000" />
+        <SolidColorBrush x:Key="MiniWindowBrush" Color="#FF17171A" />
+        <SolidColorBrush x:Key="MiniWindowLineBrush" Color="#38FFFFFF" />
         <SolidColorBrush x:Key="RowRestBrush" Color="#24FFFFFF" />
         <SolidColorBrush x:Key="SampleSurfaceBrush" Color="#F4F3EF" />
         <SolidColorBrush x:Key="SampleInkBrush" Color="#1D1E22" />
@@ -57,6 +60,7 @@
         <AcrylicBrush x:Key="NavDrawerBrush" AlwaysUseFallback="True" FallbackColor="#F0272727"
                       TintColor="#272727" TintOpacity="0.3" TintLuminosityOpacity="0.55" />
         <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />
+        <SolidColorBrush x:Key="PageLayerBrush" Color="Transparent" />
         <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="Transparent" />
         <SolidColorBrush x:Key="NavigationViewItemBackgroundSelected" Color="#0FFFFFFF" />
         <SolidColorBrush x:Key="NavigationViewItemBackgroundSelectedPointerOver" Color="#14FFFFFF" />
@@ -138,6 +142,9 @@
         <SolidColorBrush x:Key="RowLinkBrush" Color="#99E8B070" />
         <!-- 行全体をうっすら照らす形（開発者向けの頁で選ぶ）の色 -->
         <SolidColorBrush x:Key="RowGlowBrush" Color="#16E8B070" />
+        <SolidColorBrush x:Key="BandBrush" Color="#66000000" />
+        <SolidColorBrush x:Key="MiniWindowBrush" Color="#FF17171A" />
+        <SolidColorBrush x:Key="MiniWindowLineBrush" Color="#38FFFFFF" />
         <SolidColorBrush x:Key="RowRestBrush" Color="#24FFFFFF" />
         <SolidColorBrush x:Key="SampleSurfaceBrush" Color="#F4F3EF" />
         <SolidColorBrush x:Key="SampleInkBrush" Color="#1D1E22" />
@@ -162,6 +169,7 @@
         <AcrylicBrush x:Key="NavDrawerBrush" AlwaysUseFallback="True" FallbackColor="#F0272727"
                       TintColor="#272727" TintOpacity="0.3" TintLuminosityOpacity="0.55" />
         <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />
+        <SolidColorBrush x:Key="PageLayerBrush" Color="Transparent" />
         <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="Transparent" />
         <SolidColorBrush x:Key="NavigationViewItemBackgroundSelected" Color="#0FFFFFFF" />
         <SolidColorBrush x:Key="NavigationViewItemBackgroundSelectedPointerOver" Color="#14FFFFFF" />
@@ -720,7 +728,8 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
+                            <!-- 説明の無い低い行でも、見出しと操作が行の真ん中に来るように -->
+                            <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <StackPanel VerticalAlignment="Center" Spacing="2">
@@ -795,6 +804,49 @@
                                         <Setter Target="Fill.Opacity" Value="1" />
                                         <Setter Target="Dot.Opacity" Value="1" />
                                         <Setter Target="Ring.Opacity" Value="0" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Unchecked" />
+                                <VisualState x:Name="Indeterminate" />
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 小さな窓の題の帯に並ぶタブ。選んだ 1 つは字が明るくなり、下の縁に線が付く（面は塗らない。字の太さも変えないので幅は動かない） -->
+    <Style x:Key="WindowTab" TargetType="RadioButton">
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="Height" Value="38" />
+        <Setter Property="Padding" Value="12,0,12,0" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+        <Setter Property="FocusVisualMargin" Value="2" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Grid Background="Transparent">
+                        <Border x:Name="Hover" Background="{ThemeResource RowHoverBrush}" Opacity="0" />
+                        <ContentPresenter x:Name="Label" Content="{TemplateBinding Content}" Margin="{TemplateBinding Padding}"
+                                          VerticalAlignment="Center" FontSize="{TemplateBinding FontSize}" Foreground="{ThemeResource Text2Brush}" />
+                        <Rectangle x:Name="Line" Height="2" Margin="{TemplateBinding Padding}" VerticalAlignment="Bottom" Fill="{ThemeResource Text1Brush}" Opacity="0" />
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver">
+                                    <VisualState.Setters><Setter Target="Hover.Opacity" Value="1" /></VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Pressed" />
+                                <VisualState x:Name="Disabled" />
+                            </VisualStateGroup>
+                            <VisualStateGroup x:Name="CheckStates">
+                                <VisualState x:Name="Checked">
+                                    <VisualState.Setters>
+                                        <Setter Target="Line.Opacity" Value="1" />
+                                        <Setter Target="Label.Foreground" Value="{ThemeResource Text1Brush}" />
                                     </VisualState.Setters>
                                 </VisualState>
                                 <VisualState x:Name="Unchecked" />

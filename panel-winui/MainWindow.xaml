@@ -65,11 +65,11 @@
                 <NavigationViewItem Content="開発者向け" Tag="developer">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE943;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="表現の試し" Tag="lab">
+                <NavigationViewItem x:Name="LabItem" Content="表現の試し" Tag="lab" Visibility="Collapsed">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE790;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
             </NavigationView.MenuItems>
-            <!-- 下の状態: ほかの項目と同じ広さで、乗せると説明が出る（押しても頁は変えない）。点は状態の印で、変わったときに動く -->
+            <!-- 下の状態: どの頁からも、押すと起動できる（動いているときは「停止」を選ぶメニュー）。印は、停止中が ▶、動いているときは点 -->
             <NavigationView.FooterMenuItems>
                 <NavigationViewItem x:Name="StatusItem" SelectsOnInvoked="False">
                     <NavigationViewItem.Icon>
@@ -78,7 +78,11 @@
                             <PathIcon.Data><EllipseGeometry Center="8,8" RadiusX="4" RadiusY="4" /></PathIcon.Data>
                         </PathIcon>
                     </NavigationViewItem.Icon>
-                    <TextBlock x:Name="StatusText" Text="停止中" FontSize="12.5" Foreground="{ThemeResource Text2Brush}" />
+                    <Grid>
+                        <TextBlock x:Name="StatusText" Text="停止中" FontSize="12.5" Foreground="{ThemeResource Text2Brush}" />
+                        <TextBlock x:Name="StatusAction" Text="起動" FontSize="12.5" FontWeight="SemiBold" HorizontalAlignment="Right"
+                                   Margin="0,0,8,0" Foreground="{ThemeResource AccentBrush}" />
+                    </Grid>
                 </NavigationViewItem>
             </NavigationView.FooterMenuItems>
 

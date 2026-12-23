@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Kasane.Panel.Pages.SheetsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:c="using:Kasane.Panel.Controls"
+    xmlns:pages="using:Kasane.Panel.Pages"
+    RequestedTheme="Dark">
+    <!-- 試作の窓（NeoWindow）の中身。ホームを、離れた紙（止まっている）と重なった 1 枚（動いている）で見せる。kasane の起動・停止はしない（下の帯は見え方だけを替える）。
+         地（点の格子）は窓の側にあり、ここは透明のまま。決まり: 意味のない線・点は置かない。白く塗った所は、次に押す所 -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="64" />
+        </Grid.RowDefinitions>
+        <Grid x:Name="Scene">
+            <c:SheetStack x:Name="Stack" />
+            <StackPanel Margin="32,18,0,0" HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False">
+                <TextBlock x:Name="StateText" FontSize="34" FontWeight="Bold" Foreground="#FFF5F5F3" />
+                <TextBlock x:Name="StateNote" FontSize="12.5" Foreground="#FFB9C0C4" Margin="0,2,0,0" TextWrapping="Wrap" HorizontalAlignment="Left" />
+            </StackPanel>
+            <!-- 1 枚に重なっている間の頁の入口: 絵の下の縁に付く帯 -->
+            <Grid x:Name="Strip" HorizontalAlignment="Left" VerticalAlignment="Top" Opacity="0" IsHitTestVisible="False" Background="#DC151B1F" BorderBrush="#6AFFFFFF" BorderThickness="1,0,1,1" />
+            <!-- 紙に入らない頁 -->
+            <StackPanel x:Name="Words" Orientation="Horizontal" Margin="0,26,16,0" HorizontalAlignment="Right" VerticalAlignment="Top">
+                <!-- 見比べる用（試作の間だけ）: 翻訳の見せ方・名札の言葉・書体 -->
+                <Button Content="見比べる" FontSize="12.5" Foreground="#FFB9C0C4" Background="Transparent" BorderThickness="0" Padding="12,5,12,6"
+                        ToolTipService.ToolTip="翻訳の見せ方・名札の言葉・書体を替えて見比べます（試作の間だけ）">
+                    <Button.Flyout>
+                        <Flyout Placement="BottomEdgeAlignedRight">
+                            <StackPanel Spacing="12" Width="272">
+                                <ComboBox x:Name="LinkChoice" Header="翻訳の見せ方" SelectedIndex="0" HorizontalAlignment="Stretch">
+                                    <x:String>文ごとの帯</x:String>
+                                    <x:String>語ごとの直線</x:String>
+                                </ComboBox>
+                                <ComboBox x:Name="NameChoice" Header="名札の言葉" SelectedIndex="0" HorizontalAlignment="Stretch">
+                                    <x:String>画面・文字認識・翻訳・背景・訳文</x:String>
+                                    <x:String>画面・読む・訳す・消す・描く</x:String>
+                                    <x:String>画面・読む・訳す・消す・重ねる</x:String>
+                                </ComboBox>
+                                <ComboBox x:Name="FontChoice" Header="名札の書体" SelectedIndex="3" HorizontalAlignment="Stretch">
+                                    <x:String>Yu Gothic UI</x:String>
+                                    <x:String>Yu Gothic</x:String>
+                                    <x:String>BIZ UDPGothic</x:String>
+                                    <x:String>Noto Sans JP</x:String>
+                                    <x:String>Yu Mincho</x:String>
+                                </ComboBox>
+                            </StackPanel>
+                        </Flyout>
+                    </Button.Flyout>
+                </Button>
+            </StackPanel>
+            <Button x:Name="More" Content="…" Margin="0,26,16,0" HorizontalAlignment="Right" VerticalAlignment="Top" Background="Transparent" BorderThickness="0"
+                    Visibility="Collapsed" AutomationProperties.Name="ほかの頁">
+                <Button.Flyout>
+                    <MenuFlyout x:Name="MoreList" Placement="BottomEdgeAlignedRight" />
+                </Button.Flyout>
+            </Button>
+        </Grid>
+        <!-- 「表示」の頁。下の帯はどの頁でも同じ所に残す -->
+        <pages:TouchPage x:Name="Touch" Visibility="Collapsed" Opacity="0" />
+        <!-- 「背景」を中の処理に分けて見せる頁（InsidePage）。開いたときに作って入れる -->
+        <Grid x:Name="InsideHost" Visibility="Collapsed" Opacity="0" />
+        <c:PowerBand x:Name="Band" Grid.Row="1" />
+    </Grid>
+</UserControl>

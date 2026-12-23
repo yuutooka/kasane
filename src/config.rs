@@ -46,6 +46,7 @@ const BOOL_KEYS: &[&str] = &[
     "fade_out",
     "inline_color",
     "right_click_without_focus",
+    "rub",
     "k2",
     "uia",
     "protect_inputs",
@@ -376,7 +377,7 @@ fn parse_setting_value(key: &str, raw: &str) -> Result<Value, String> {
                 Ok(json!(raw))
             } else {
                 Err(format!(
-                    "motion の値が不正です: {raw}（候補: smooth, predict, predict_soft, predict_old, flow, jump）"
+                    "motion の値が不正です: {raw}（候補: smooth, predict, predict_soft, predict_old, flow, jump, leap）"
                 ))
             }
         }

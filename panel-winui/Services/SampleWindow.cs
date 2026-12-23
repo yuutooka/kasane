@@ -46,7 +46,7 @@ public static class SamplePreview
     }
 
     static bool Wanted =>
-        _owner is not null && Prefs.SampleWindow && _ownerActive && _owner.AppWindow.IsVisible
+        _owner is not null && Prefs.Trials && Prefs.SampleWindow && _ownerActive && _owner.AppWindow.IsVisible
         && _owner.AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
 
     static void Update()

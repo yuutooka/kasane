@@ -13,6 +13,7 @@
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="表現の試し" Style="{StaticResource PageTitle}" />
             <TextBlock Text="C 案（舞台と操作台）の動きと光を、WinUI で試す頁です。設定は何も変えません。気に入った表現は、クレジットのような特別な場所から使います。" Style="{StaticResource PageLead}" />
+            <Button x:Name="OpenNeo" Content="試作の窓を開く" Margin="0,4,0,8" />
             <pages:ExpressionLab Margin="0,4,0,0" />
         </StackPanel>
       </Grid>

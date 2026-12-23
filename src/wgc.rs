@@ -283,6 +283,11 @@ impl WindowCapture {
         self.timing
     }
 
+    /// 届いた絵を写したが、まだ読めていないか。
+    pub fn reading(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// 新しい絵が届いていれば読み戻して true（待たない）。
     pub fn poll(&mut self) -> bool {
         self.drain().unwrap_or(false)

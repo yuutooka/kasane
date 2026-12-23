@@ -42,6 +42,7 @@ mod pipeline;
 mod probe;
 mod r1data;
 mod replay;
+mod rub;
 mod screen_reader;
 mod selftest;
 mod snapshot;
@@ -831,7 +832,7 @@ fn k2_dump(part: &str) -> i32 {
                         }
                     }
                     // 本体と同じく、コード（1 行ずつと、コードの枠のまとまり）は訳さない
-                    let code = ocr::code_blocks(&kept);
+                    let code = ocr::code_blocks(&kept, &[]);
                     let mut plain = Vec::new();
                     for (l, c) in kept.into_iter().zip(code) {
                         if c || ocr::looks_like_code(&l.text) {
@@ -1031,6 +1032,8 @@ struct App {
     preview: Option<(isize, u64)>,
     /// 見本の窓として信じなかった窓と番号（同じ物を毎回知らせない）
     preview_refused: Option<(isize, u64)>,
+    /// なぞった所だけ訳している窓（設定 `rub`）と、最後になぞった時刻
+    rubbed: HashMap<isize, Instant>,
 }
 
 /// `engine`: 起動のときに指定したエンジン（無ければ操作パネルの設定、それも無ければ DeepL）。
@@ -1109,6 +1112,7 @@ fn run_app(engine: Option<&str>) -> i32 {
         above_seen: Vec::new(),
         preview: None,
         preview_refused: None,
+        rubbed: HashMap::new(),
     };
     app.write_status(true);
     // 訳している窓の上で右ボタンをダブルクリックしても、やり直し（Ctrl+Alt+R と同じ）
@@ -1119,6 +1123,7 @@ fn run_app(engine: Option<&str>) -> i32 {
     } else {
         None
     };
+    let mut rubbing = clicks::Rubbing::default();
     let mut msg = MSG::default();
     unsafe {
         SetTimer(None, 0, TICK_MS, None);
@@ -1132,6 +1137,9 @@ fn run_app(engine: Option<&str>) -> i32 {
                         })
                     }) {
                         app.refresh_target(target);
+                    }
+                    if let Some(points) = clicks.as_ref().and_then(|_| rubbing.on_input(msg.time)) {
+                        app.rub_under_cursor(points);
                     }
                     DispatchMessageW(&msg);
                 }
@@ -1175,7 +1183,7 @@ impl App {
         }
         // 見本の窓の上に開くのはパネルのメニューなどなので、見本の窓には付いていかない
         let parents: Vec<isize> =
-            targets.into_iter().filter(|t| !self.auto.contains_key(t) && Some(*t) != self.preview.map(|p| p.0)).collect();
+            targets.into_iter().filter(|t| !self.auto.contains_key(t) && !self.rubbed.contains_key(t) && Some(*t) != self.preview.map(|p| p.0)).collect();
         let mut seen_now = Vec::new();
         for parent in parents {
             let ph = windows::Win32::Foundation::HWND(parent as *mut _);
@@ -1272,11 +1280,56 @@ impl App {
         }
     }
 
+    /// なぞった（設定 `rub`）: カーソルの下の窓の、なぞった段落だけを訳す。窓全体を訳している窓では何もしない。
+    fn rub_under_cursor(&mut self, points: Vec<(i32, i32)>) {
+        let Some(target) = picker::window_under_cursor() else { return };
+        let key = target.0 as isize;
+        if !self.overlays.is_on(target) {
+            if picker::check(target).is_err() {
+                return;
+            }
+            self.names.insert(key, format!("{}（なぞった所だけ）", picker::describe(target)));
+            self.overlays.start(target);
+            if let Some(feeder) = self.overlays.feeder(target) {
+                self.readers.start_rub(target, feeder);
+            }
+        } else if self.readers.picked(key).is_none() {
+            return;
+        }
+        self.rubbed.insert(key, Instant::now());
+        self.readers.rub(key, points);
+    }
+
+    /// なぞった所だけ訳している窓に、選んだ段落が無くなったら外す（読み続けない）。設定を切ったときも外す。
+    fn end_rubs(&mut self) {
+        let on = panel::options().rub;
+        let ended: Vec<isize> = self
+            .rubbed
+            .iter()
+            .filter(|(w, at)| {
+                !on || (at.elapsed() > Duration::from_secs(3) && self.readers.picked(**w).is_none_or(|n| n == 0))
+            })
+            .map(|(w, _)| *w)
+            .collect();
+        for w in ended {
+            self.rubbed.remove(&w);
+            let h = windows::Win32::Foundation::HWND(w as *mut _);
+            if self.overlays.is_on(h) {
+                self.overlays.stop(h);
+            }
+        }
+    }
+
     fn toggle_under_cursor(&mut self) {
         let Some(target) = picker::window_under_cursor() else {
             println!("カーソルの下に窓がありません");
             return;
         };
+        if self.rubbed.remove(&(target.0 as isize)).is_some() && self.overlays.is_on(target) {
+            println!("{} の全体を訳します", picker::describe(target));
+            self.readers.whole(target.0 as isize);
+            return;
+        }
         if self.overlays.is_on(target) {
             self.overlays.stop(target);
             return;
@@ -1300,12 +1353,14 @@ impl App {
                 Event::Ready { ms, .. } => println!("{name} に重ねました（{ms:.0} ms）"),
                 Event::Failed { target, reason } => {
                     println!("{name} に重ねられません: {reason}");
+                    self.rubbed.remove(&target);
                     self.readers.stop(target);
                     self.names.remove(&target);
                     self.auto.remove(&target);
                 }
                 Event::Ended { target, reason } => {
                     println!("{name} から外しました（{reason}）");
+                    self.rubbed.remove(&target);
                     self.readers.stop(target);
                     self.names.remove(&target);
                     self.auto.remove(&target);
@@ -1319,6 +1374,7 @@ impl App {
     fn tick(&mut self) {
         self.follow_popups();
         self.follow_preview();
+        self.end_rubs();
         // 切り替え中のエンジンの準備ができたか
         if let Some((name, rx)) = &self.switching {
             match rx.try_recv() {

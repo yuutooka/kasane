@@ -287,11 +287,21 @@ pub enum Motion {
     Flow,
     /// すぐ次の位置へ跳ぶ（前の作り）
     Jump,
+    /// 先読みへ跳ぶ（試作 2026-12-22）: 先読みの位置へその場で跳び、行き過ぎた分と 1〜2 px のずれだけを滑らかに溶かす。
+    /// 遅れは跳ぶのと同じに少なく、行き過ぎを跳んで戻すちらつきが無い
+    Leap,
 }
 
 impl Motion {
-    pub const ALL: [Motion; 6] =
-        [Motion::Smooth, Motion::Predict, Motion::PredictSoft, Motion::PredictOld, Motion::Flow, Motion::Jump];
+    pub const ALL: [Motion; 7] = [
+        Motion::Smooth,
+        Motion::Predict,
+        Motion::PredictSoft,
+        Motion::PredictOld,
+        Motion::Flow,
+        Motion::Jump,
+        Motion::Leap,
+    ];
 
     /// settings.json の名前。
     pub fn name(self) -> &'static str {
@@ -302,6 +312,7 @@ impl Motion {
             Motion::PredictOld => "predict_old",
             Motion::Flow => "flow",
             Motion::Jump => "jump",
+            Motion::Leap => "leap",
         }
     }
 
@@ -311,7 +322,7 @@ impl Motion {
 
     /// 撮った時刻で先読みする（止まったと分かったら戻す）か。
     pub fn by_capture_time(self) -> bool {
-        matches!(self, Motion::Predict | Motion::PredictSoft | Motion::Flow)
+        matches!(self, Motion::Predict | Motion::PredictSoft | Motion::Flow | Motion::Leap)
     }
 }
 
@@ -457,6 +468,8 @@ pub struct Options {
     pub fade_out: bool,
     /// カーソルが翻訳対象の上にあれば、前面の窓が変わっても右ダブルクリックで訳をやり直す（標準は切）。
     pub right_click_without_focus: bool,
+    /// なぞった所だけ訳す（試作。rub.rs）: 訳していない窓の字の上を左右に 2 往復ほどなぞると、その段落だけを訳す
+    pub rub: bool,
     /// 自作の検出器 K2（NPU）で、窓全体の OCR が読み落とした英語の行を見つけて読み直す（M8。NPU が無ければ何もしない）
     pub k2: bool,
     /// UI Automation で窓の文字を読む（切ると OCR だけで読む）。標準（None: 書いていない）は切: 誤った文字や位置を
@@ -619,8 +632,8 @@ impl Default for Options {
             shape: Shape::Soft,
             motion: Motion::Smooth,
             pending: true,
-            pending_style: PendingStyle::Bar,
-            pending_tone: crate::look::veil::ToneSetting::Dark,
+            pending_style: PendingStyle::Veil,
+            pending_tone: crate::look::veil::ToneSetting::System,
             pending_tone_auto: false,
             scale: 1.0,
             match_original_size: false,
@@ -653,6 +666,7 @@ impl Default for Options {
             low_latency: false,
             fade_out: true,
             right_click_without_focus: false,
+            rub: false,
             learn: Learn::default(),
             private: false,
             follow: false,
@@ -717,6 +731,10 @@ pub fn protect_inputs() -> bool {
     OPTIONS.read().map_or(true, |o| o.protect_inputs)
 }
 
+pub fn rub() -> bool {
+    OPTIONS.read().is_ok_and(|o| o.rub)
+}
+
 pub fn right_click_without_focus() -> bool {
     OPTIONS.read().is_ok_and(|o| o.right_click_without_focus)
 }
@@ -772,6 +790,7 @@ pub fn options_from(v: Option<&Value>) -> Options {
         capture: v["capture"].as_bool().unwrap_or(d.capture),
         prefetch: v["prefetch"].as_bool().unwrap_or(d.prefetch),
         fade_out: v["fade_out"].as_bool().unwrap_or(d.fade_out),
+        rub: v["rub"].as_bool().unwrap_or(d.rub),
         right_click_without_focus: v["right_click_without_focus"].as_bool().unwrap_or(d.right_click_without_focus),
         inline_color: v["inline_color"].as_bool().unwrap_or(d.inline_color),
         k2: v["k2"].as_bool().unwrap_or(d.k2),
@@ -831,11 +850,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_pending_mark_stays_a_bar_unless_the_veil_is_chosen() {
+    fn the_pending_mark_is_a_veil_in_the_systems_tone_by_default() {
         use crate::look::veil::ToneSetting as Tone;
         let d = options_from(None);
-        assert!(d.pending && d.pending_style == PendingStyle::Bar);
-        assert_eq!((d.pending_tone, d.pending_tone_auto), (Tone::Dark, false));
+        assert!(d.pending && d.pending_style == PendingStyle::Veil);
+        assert_eq!((d.pending_tone, d.pending_tone_auto), (Tone::System, false));
         let o = options_from(Some(&json!({"pending_style": "veil", "pending_tone": "light", "pending_tone_auto": true})));
         assert_eq!((o.pending_style, o.pending_tone, o.pending_tone_auto), (PendingStyle::Veil, Tone::Light, true));
         for (name, want) in [
@@ -846,7 +865,7 @@ mod tests {
             assert_eq!(options_from(Some(&json!({"pending_tone": name}))).pending_tone, want);
         }
         let bad = options_from(Some(&json!({"pending_style": "glass", "pending_tone": "auto"})));
-        assert_eq!((bad.pending_style, bad.pending_tone), (PendingStyle::Bar, Tone::Dark));
+        assert_eq!((bad.pending_style, bad.pending_tone), (PendingStyle::Veil, Tone::System));
         assert_eq!(PendingStyle::from_name("bar"), Some(PendingStyle::Bar));
         assert_eq!(PendingStyle::from_name("veil"), Some(PendingStyle::Veil));
         assert_eq!(PendingStyle::from_name("slip"), Some(PendingStyle::Slip));

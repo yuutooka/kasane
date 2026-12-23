@@ -28,6 +28,8 @@
   <ItemGroup>
     <Content Include="Assets\**\*.png" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\**\*.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\**\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\fonts\*" CopyToOutputDirectory="PreserveNewest" />
     <None Remove="design\**" />
     <Compile Remove="design\**" />
     <Content Remove="design\**" />

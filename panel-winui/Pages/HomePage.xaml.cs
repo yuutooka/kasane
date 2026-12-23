@@ -14,6 +14,13 @@ public sealed partial class HomePage : UserControl
     /// （2026-11-20、動き出すまでの 1 秒ほどの間に「起動」が 2 回届き、kasane が 2 つ起動した）。
     /// </summary>
     int? _starting;
+
+    /// <summary>
+    /// ここから起動した kasane が動き出した直後（1.5 秒）。起動の二度押しで、動き出したとたんに止めてしまわないように、
+    /// この間はまだ「起動中…」のままにして、「停止」を受け取らない。
+    /// </summary>
+    bool _settling;
+    readonly DispatcherTimer _settle = new() { Interval = TimeSpan.FromMilliseconds(1500) };
     readonly DispatcherTimer _startWatch = new() { Interval = TimeSpan.FromSeconds(1) };
 
     public HomePage()
@@ -42,8 +49,30 @@ public sealed partial class HomePage : UserControl
             var i = ModeChoice.SelectedIndex;
             if (i >= 0 && Look.Modes[i].Mode != Look.Mode) Look.Set(Look.Modes[i].Mode);
         };
+        BounceSwitch.IsOn = Prefs.Bounce;
+        BounceSwitch.Toggled += (_, _) => Prefs.Bounce = BounceSwitch.IsOn;
+        foreach (var button in new[] { Refresh, ClearMemory }) Bounce.Attach(button, button);
+        SizeChanged += (_, e) => Arrange(e.NewSize.Width);
         Live.Changed += Show;
         _startWatch.Tick += (_, _) => WatchStart();
+        _settle.Tick += (_, _) =>
+        {
+            _settle.Stop();
+            _settling = false;
+            Show();
+            StartChanged?.Invoke(false);
+        };
+    }
+
+    /// <summary>頁の余白は、頁が狭いときだけ詰める（ほかの頁は MainWindow.FitPagePadding）。</summary>
+    void Arrange(double width)
+    {
+        if (width <= 0) return;
+        var small = width < 600;
+        double left = small ? 16 : 36, right = small ? 16 : 40;
+        Head.Padding = new Thickness(left, small ? 10 : 14, right, small ? 10 : 12);
+        StateArea.Padding = new Thickness(left, 0, right, 0);
+        Rows.Padding = new Thickness(left, 4, right, small ? 32 : 40);
     }
 
     string? _windowsKey;
@@ -57,27 +86,32 @@ public sealed partial class HomePage : UserControl
         if (running)
         {
             _launchNote = null;
+            if (_starting is not null)
+            {
+                _settling = true;
+                _settle.Start();
+            }
             _starting = null;
             _startWatch.Stop();
         }
 
-        StateTitle.Text = running ? "実行中" : "停止中";
-        StateDetail.Text = _launchNote ?? (running
-            ? (loading.Length > 0
-                ? $"{Engines.Label(loading)} を読み込んでいます。その間は {Engines.Label(engine)} で翻訳します。"
-                : $"翻訳エンジン：{Engines.Label(engine)}")
-            : "kasane は動いていません。");
+        var windows = (status?["windows"] as System.Text.Json.Nodes.JsonArray)?
+            .Select(w => w?.GetValue<string>() ?? "").Where(w => w.Length > 0).ToList() ?? [];
+        // 2 行目は今の様子（失敗や読み込みの知らせがあれば、そちらを先に）。次にすることは、空の一覧に出す（読み込み中も消えない）
+        StateTitle.Text = Starting ? "起動中" : !running ? "停止中" : windows.Count > 0 ? "翻訳中" : "実行中";
+        StateDetail.Text = _launchNote ?? (Starting ? "起動しています…" : !running ? "起動すると、画面の英語に訳を重ねられます。"
+            : loading.Length > 0 ? $"{Engines.Label(loading)} を読み込んでいます。それまでは {Engines.Label(engine)} で訳します。"
+            : windows.Count > 0 ? $"{windows.Count} 個のウィンドウに訳を重ねています。"
+            : "動いています。まだ何も訳していません。");
+        EngineName.Text = Engines.Label(engine);
         // 窓の取り込みか OCR が使えないウィンドウの知らせ（本体の read_notes。代わりに UI オートメーションで読む・読めない）
         var notes = (status?["read_notes"] as System.Text.Json.Nodes.JsonArray)?
             .Select(n => n?.GetValue<string>() ?? "").Where(n => n.Length > 0).ToList() ?? [];
         if (running && _launchNote is null && notes.Count > 0) StateDetail.Text += "　" + notes[0];
-        ToolTipService.SetToolTip(StateDetail, notes.Count > 0 ? string.Join("\n", notes) : null);
-        StartStop.Content = running ? "停止" : _starting is not null ? "起動中…" : "起動";
-        // 止まっているときの主な操作は起動なので、差し色のボタンにする
-        StartStop.Style = (Style)Application.Current.Resources[running ? "DefaultButtonStyle" : "AccentButtonStyle"];
+        // 狭い窓では 1 行に収まらず切れるので、起動の失敗などの理由も全文を出せるようにする
+        ToolTipService.SetToolTip(StateDetail, notes.Count > 0 ? string.Join("\n", notes) : _launchNote);
+        ShowStart(Starting ? "起動中…" : running ? "停止" : "起動", running || Starting);
 
-        var windows = (status?["windows"] as System.Text.Json.Nodes.JsonArray)?
-            .Select(w => w?.GetValue<string>() ?? "").Where(w => w.Length > 0).ToList() ?? [];
         // 一覧は変わったときだけ入れ替える（毎回入れ替えると、設定を変えるたびに一覧を作り直す）
         var windowsKey = string.Join("\n", windows);
         if (windowsKey != _windowsKey)
@@ -87,9 +121,8 @@ public sealed partial class HomePage : UserControl
         }
         WindowEmpty.Visibility = windows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         WindowEmpty.Text = running
-            ? "翻訳したいウィンドウにカーソルを置いて、Ctrl+Alt+T を押してください。"
-            : "kasane を起動すると、翻訳中のウィンドウがここに表示されます。";
-        WindowCount.Text = windows.Count.ToString();
+            ? "訳したいウィンドウにカーソルを置いて、Ctrl+Alt+T。"
+            : "起動したら、訳したいウィンドウにカーソルを置いて、Ctrl+Alt+T。";
         var memory = Live.Long(status?["tm"]) ?? 0;
         MemoryCount.Text = memory.ToString("N0");
         ClearQuestion.Text = $"翻訳メモリの {memory:N0} 件を消去して、表示中の訳文を作り直します。元に戻すことはできません。";
@@ -102,13 +135,26 @@ public sealed partial class HomePage : UserControl
 
     void OnStartStop(object sender, RoutedEventArgs e)
     {
-        if (Live.Running)
-        {
-            Live.Send("quit");
-            return;
-        }
-        Start();
+        if (Starting) return;
+        if (Live.Running) Live.Send("quit");
+        else Start();
     }
+
+    /// <summary>起動を頼んで、動き出すのを待っているか（動き出した直後も含む）。</summary>
+    public bool Starting => _starting is not null || _settling || _previewStarting;
+
+    /// <summary>起動を待っている見た目だけを出す（確かめる用の --starting。本体は起動しない）。</summary>
+    public void PreviewStarting()
+    {
+        _previewStarting = true;
+        Show();
+        StartChanged?.Invoke(false);
+    }
+
+    bool _previewStarting;
+
+    /// <summary>起動の様子が変わった（頼んだ・失敗した）。failed は、理由を見せるべき失敗。左下の状態が使う。</summary>
+    public event Action<bool>? StartChanged;
 
     /// <summary>
     /// 本体が動いていなければ起動する（`--start`: 配った形のスタートメニューとインストールの終わりから開いたとき）。
@@ -123,7 +169,8 @@ public sealed partial class HomePage : UserControl
         if (!running) Start();
     }
 
-    void Start()
+    /// <summary>本体を起動する（この頁のボタンと、左下の状態から）。</summary>
+    public void Start()
     {
         // 起動を頼んだ kasane がまだ動き出していない間は、続けて押されても起動しない
         if (_starting is not null) return;
@@ -135,6 +182,7 @@ public sealed partial class HomePage : UserControl
         }
         _launchNote = error ?? "起動しています…";
         Show();
+        StartChanged?.Invoke(error is not null);
     }
 
     /// <summary>起動を頼んだ kasane が、動き出す前に終わっていないか（終わっていれば、また起動できるようにする）。</summary>
@@ -150,6 +198,7 @@ public sealed partial class HomePage : UserControl
         _startWatch.Stop();
         _launchNote = "kasane が起動の途中で終わりました。理由は開発者向けの頁の kasane.log にあります。";
         Show();
+        StartChanged?.Invoke(true);
     }
 
     static bool Alive(int pid)

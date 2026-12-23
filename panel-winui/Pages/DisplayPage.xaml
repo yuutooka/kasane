@@ -5,37 +5,103 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:c="using:Kasane.Panel.Controls">
     <!-- 表示の頁（2026-12-15 の A 案。docs/design-panel-layout-2026-12-15.md）:
-         上に見出しと 3 つのタブ（表示のしかた・訳文の見た目・収まらないとき）、その下だけがスクロールする。
-         右の見本の列は窮屈だったのでやめ（2026-12-15）、形と文字の見本はそれぞれのまとまりに戻した。
+         上に見出しと小さな窓（題の帯に 3 つのタブ、中に見本）、その下だけがスクロールする。
+         右の見本の列は窮屈だったのでやめ（2026-12-15）、画面の見本は上の窓、文字の大きさの見本はそのまとまりの中に置く。
          本物の見た目は、見出しの右の「見本の窓」でパネルの横に出す英文の窓で見る（Services/SampleWindow.cs） -->
     <Grid x:Name="PageFrame">
-        <Grid.ColumnDefinitions>
-            <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ） -->
-            <ColumnDefinition x:Name="MainColumn" Width="*" MaxWidth="1000" />
-        </Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <StackPanel x:Name="Head" Padding="36,22,40,0">
-            <Grid>
-                <TextBlock Text="表示" Style="{StaticResource PageTitle}" />
-                <!-- 見本の窓: パネルの横に英文の窓を出し、本体が今の設定で本当に訳す（パネルが前にある間だけ） -->
+        
+        <StackPanel x:Name="Head">
+            <Grid x:Name="NameRow" Padding="36,14,40,12">
+                <TextBlock Text="表示" Style="{StaticResource PageTitle}" FontSize="22" VerticalAlignment="Center" />
+                <!-- 見本の窓: パネルの横に英文の窓を出し、本体が今の設定で本当に訳す（パネルが前にある間だけ。試作中） -->
                 <ToggleSwitch x:Name="SampleWindowSwitch" HorizontalAlignment="Right" VerticalAlignment="Center" MinWidth="0"
                               OnContent="見本の窓" OffContent="見本の窓"
                               ToolTipService.ToolTip="パネルの横に英文の窓を出し、今の設定で実際に訳します（翻訳エンジンを使います）。パネルが前にある間だけ出ます。" />
             </Grid>
-            <TextBlock x:Name="Lead" Text="訳文の見せ方を選びます。変更すると、表示中の訳文もすぐに描き直されます。" Style="{StaticResource PageLead}" Margin="0,6,0,8" />
-            <SelectorBar x:Name="Part" Margin="-12,0,0,0" SelectionChanged="OnPart">
-                <SelectorBarItem x:Name="HowItem" Text="表示のしかた" />
-                <SelectorBarItem x:Name="LookItem" Text="訳文の見た目" />
-                <SelectorBarItem x:Name="FitItem" Text="収まらないとき" />
-            </SelectorBar>
+            <Grid x:Name="Stage" Background="{ThemeResource BandBrush}" Padding="36,16,40,22">
+                <Grid x:Name="AppWindow" HorizontalAlignment="Left" CornerRadius="8" BorderThickness="1"
+                      BorderBrush="{ThemeResource MiniWindowLineBrush}" Background="{ThemeResource MiniWindowBrush}" Translation="0,0,48">
+                    <Grid.Shadow><ThemeShadow /></Grid.Shadow>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="38" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid x:Name="TitleRow" Background="Transparent">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <!-- 題の印: 重なった 2 枚の矩形 -->
+                        <Canvas x:Name="WindowMark" IsHitTestVisible="False" Width="14" Height="14" Margin="14,0,6,0" VerticalAlignment="Center">
+                            <Rectangle Width="10" Height="10" Stroke="{ThemeResource Text3Brush}" StrokeThickness="1" />
+                            <Rectangle Canvas.Left="4" Canvas.Top="4" Width="10" Height="10" Fill="{ThemeResource Text1Brush}" />
+                        </Canvas>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <RadioButton x:Name="HowItem" GroupName="display-part" Style="{StaticResource WindowTab}" Content="表示のしかた" />
+                            <RadioButton x:Name="LookItem" GroupName="display-part" Style="{StaticResource WindowTab}" Content="訳文の見た目" />
+                            <RadioButton x:Name="FitItem" GroupName="display-part" Style="{StaticResource WindowTab}" Content="収まらないとき" />
+                        </StackPanel>
+                        <StackPanel x:Name="WindowMarks" Grid.Column="2" Orientation="Horizontal" Margin="0,0,4,0" />
+                    </Grid>
+                    <!-- 見本。タブと設定に合わせて変わる（表示のしかた: 表示モードのとおり、ポイントすると原文か訳に替わる）。背景の形: 訳した後・訳す前・ポイントしたときの絵（縞の見せ方・作り直した所）・薄く重ねる原文・
+                         訳文を描く前の背景・重ねた広さの点線（「範囲」を入れたときだけ）を重ね、不透明度だけをゆっくり変える（Storyboard: Services/Fade.cs）。高さは一定 -->
+                    <Grid x:Name="Slot" Grid.Row="1">
+                    <Grid x:Name="Contents" VerticalAlignment="Top">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid x:Name="SampleBox" Height="170">
+                      <Grid x:Name="Sample" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Image x:Name="SampleAfter" Stretch="Uniform" />
+                        <Image x:Name="SampleBefore" Stretch="Uniform" Opacity="0" />
+                        <Image x:Name="SampleHover" Stretch="Uniform" Opacity="0" />
+                        <!-- 字の設定を変えたときは、本物の処理の絵の代わりに、字を消した絵の上へ今の設定の字を描く（大きさ・書体は目安） -->
+                        <Canvas x:Name="LiveLayer" Opacity="0" IsHitTestVisible="False">
+                          <Border x:Name="LiveSlip"><Grid x:Name="LiveText" /></Border>
+                        </Canvas>
+                        <Image x:Name="SamplePixels" Stretch="Uniform" Opacity="0" />
+                        <Image x:Name="SampleOriginal" Stretch="Uniform" Opacity="0" IsHitTestVisible="False" />
+                        <Image x:Name="SampleErased" Stretch="Uniform" Opacity="0" />
+                        <Image x:Name="SampleRange" Stretch="Uniform" Opacity="0" IsHitTestVisible="False" />
+                      </Grid>
+                    </Grid>
+                    <!-- 一言: ポイントした（キーで移った）設定の説明がここに出る。高さは一定で、下の設定は動かない -->
+                    <Grid x:Name="NoteBox" Grid.Row="1" Height="46" Padding="14,0,14,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        
+                        <StackPanel x:Name="SampleTools" Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="12,0,0,0">
+                            <ToggleButton x:Name="RangeSwitch" Content="範囲" Padding="10,3,10,4" FontSize="12"
+                                          ToolTipService.ToolTip="敷いた背景の広さと、作り直した所を見ます（見本の右クリックでも）" />
+                            <ToggleButton x:Name="Compare" Content="訳す前" Padding="10,3,10,4" FontSize="12"
+                                          ToolTipService.ToolTip="訳す前の画面と比べます" />
+                        </StackPanel>
+                        <TextBlock x:Name="Note" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource Text2Brush}" />
+                    </Grid>
+                    </Grid>
+                    </Grid>
+                </Grid>
+            </Grid>
         </StackPanel>
 
         <ScrollViewer x:Name="PageScroller" Grid.Row="2">
+         <StackPanel>
+          <Grid>
+          <Grid.ColumnDefinitions>
+            <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ） -->
+            <ColumnDefinition Width="*" MaxWidth="1000" />
+          </Grid.ColumnDefinitions>
           <StackPanel x:Name="Body" Padding="36,4,40,40">
 
             <!-- 表示のしかた -->
@@ -47,8 +113,9 @@
                 </Grid>
                 <c:SettingGroup x:Name="ModeGroup" />
 
+                <!-- 表示モードが「常に翻訳」のときだけ出す -->
+                <StackPanel x:Name="AlwaysPart">
                 <TextBlock Text="「常に翻訳」のとき" Style="{StaticResource GroupTitle}" />
-                <TextBlock Style="{StaticResource Caption}" Margin="0,-2,0,10" Text="表示モードが「常に翻訳」のときだけ働きます。ほかのモードでは薄く表示します。" />
                 <c:SettingGroup>
                     <c:SettingRow x:Name="PeekRow" Header="ポイントして待つと原文を透かす"
                                   Description="訳文にポインターを乗せて少し待つと、背景を薄くして原文をうっすら見せます。外すと戻ります。">
@@ -61,6 +128,7 @@
                         </StackPanel>
                     </c:SettingRow>
                 </c:SettingGroup>
+                </StackPanel>
 
                 <TextBlock Text="訳文の出し方" Style="{StaticResource GroupTitle}" />
                 <c:SettingGroup>
@@ -78,6 +146,7 @@
                             <x:String>先読み（前の作り）</x:String>
                             <x:String>先読み・流れるように</x:String>
                             <x:String>すぐ跳ぶ</x:String>
+                            <x:String>先読みへ跳ぶ（試作）</x:String>
                         </ComboBox>
                     </c:SettingRow>
                     <c:SettingRow Header="小さな動きも追う" Description="文字がわずかに揺れたり動いたりしても、訳文を合わせ続けます。">
@@ -94,6 +163,9 @@
 
                 <TextBlock Text="試験的な機能" Style="{StaticResource GroupTitle}" />
                 <c:SettingGroup>
+                    <c:SettingRow Header="なぞった所だけ訳す（試験的）" Description="訳していない窓で、ボタンを押さずに字の上を左右に 2 往復ほどなぞると、その段落だけを訳します。もう一度なぞると消えます。">
+                        <ToggleSwitch x:Name="Rub" />
+                    </c:SettingRow>
                     <c:SettingRow Header="訳を出すタイミングを自動調整（試験的）" Description="文字送り中のセリフは少し待ち、読み終わった項目から訳を表示します。動いている間の読み取りと併用できます。">
                         <ToggleSwitch x:Name="AutoDisplayTiming" />
                     </c:SettingRow>
@@ -110,37 +182,68 @@
             <!-- 訳文の見た目 -->
             <StackPanel x:Name="LookPart" Visibility="Collapsed">
                 <TextBlock Text="背景の形" Style="{StaticResource GroupTitle}" />
-                <TextBlock x:Name="SampleNote" Style="{StaticResource Caption}" Margin="0,-2,0,10"
-                           Text="原文を隠す背景の形です。点線は背景を重ねた広さで、見本にポイントすると、消している原文を薄く重ね、字を消して作り直した所も表示します。" />
-                <StackPanel x:Name="Shapes" Orientation="Horizontal" Spacing="28">
-                    
-                    <RadioButton x:Name="ShapeSoft" GroupName="shape" Content="ミニ" MinWidth="0" />
-                    <RadioButton x:Name="ShapeRect" GroupName="shape" Content="箱" MinWidth="0" />
-                    <RadioButton x:Name="ShapeBrush" GroupName="shape" Content="デカ" MinWidth="0" />
-                    <RadioButton x:Name="ShapeSlip" GroupName="shape" Content="札" MinWidth="0" />
-                </StackPanel>
-                <!-- 選んでいる形の一言（小さな字。ポイントすると、ほかの形の一言も出る: 各ボタンの ToolTip） -->
-                <TextBlock x:Name="ShapeLine" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,8"
-                           Foreground="{ThemeResource Text3Brush}" />
-                <!-- 形の見本: 訳した後・訳す前・ポイントしたときの絵（縞の見せ方・作り直した所）・薄く重ねる原文・
-                     訳文を描く前の背景・重ねた広さの点線（いつも）を重ね、不透明度だけをゆっくり変える（Storyboard: Services/Fade.cs）。高さは一定 -->
-                <Grid x:Name="SampleBox" Height="210" Margin="0,12,0,0" HorizontalAlignment="Left">
-                  <Grid x:Name="Sample" HorizontalAlignment="Left" VerticalAlignment="Center" CornerRadius="4">
-                    <Image x:Name="SampleAfter" Stretch="Uniform" />
-                    <Image x:Name="SampleBefore" Stretch="Uniform" Opacity="0" />
-                    <Image x:Name="SampleHover" Stretch="Uniform" Opacity="0" />
-                    <Image x:Name="SamplePixels" Stretch="Uniform" Opacity="0" />
-                    <Image x:Name="SampleOriginal" Stretch="Uniform" Opacity="0" IsHitTestVisible="False" />
-                    <Image x:Name="SampleErased" Stretch="Uniform" Opacity="0" />
-                    <Image x:Name="SampleRange" Stretch="Uniform" Opacity="0" IsHitTestVisible="False" />
-                    <ToggleButton x:Name="Compare" Content="訳す前" HorizontalAlignment="Right" VerticalAlignment="Top"
-                                  Margin="0,8,8,0" Padding="10,3,10,4" FontSize="12"
-                                  ToolTipService.ToolTip="訳す前の画面と比べます" />
-                  </Grid>
+                <!-- 名前は、何を覆うかで付ける（2026-12-22。前は ミニ・箱・デカ・札）。設定の値（soft・rect・brush・slip）は変えない。
+                     絵: 斜めの線が後ろの景色。どこまで隠すかを、線の消え方で見せる -->
+                <!-- 横は上の窓・下の行と同じ幅いっぱい。後ろの斜めの線は、幅に合わせてコードで引く（DrawScenery） -->
+                <Grid x:Name="Shapes" Margin="-6,0,-6,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <RadioButton x:Name="ShapeSoft" Grid.Column="0" GroupName="shape" Style="{StaticResource WindowTab}" Height="112" Padding="6,0,6,0"
+                                 HorizontalAlignment="Stretch" AutomationProperties.Name="字形">
+                        <StackPanel Spacing="6">
+                            <Grid x:Name="ShapeSoftPicture" Height="72">
+                                <Canvas x:Name="ShapeSoftScenery" />
+                                <StackPanel Orientation="Horizontal" Spacing="-2" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <Rectangle Width="29" Height="28" RadiusX="10" RadiusY="10" Fill="{ThemeResource MiniWindowBrush}" />
+                                    <Rectangle Width="29" Height="28" RadiusX="10" RadiusY="10" Fill="{ThemeResource MiniWindowBrush}" />
+                                </StackPanel>
+                                <TextBlock Text="訳文" FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Foreground="{ThemeResource Text1Brush}" />
+                            </Grid>
+                            <TextBlock Text="字形" HorizontalAlignment="Center" FontSize="13" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton x:Name="ShapeRect" Grid.Column="1" GroupName="shape" Style="{StaticResource WindowTab}" Height="112" Padding="6,0,6,0"
+                                 HorizontalAlignment="Stretch" AutomationProperties.Name="矩形">
+                        <StackPanel Spacing="6">
+                            <Grid x:Name="ShapeRectPicture" Height="72">
+                                <Canvas x:Name="ShapeRectScenery" />
+                                <Rectangle HorizontalAlignment="Center" VerticalAlignment="Center" Width="72" Height="40" RadiusX="0" RadiusY="0" Fill="{ThemeResource MiniWindowBrush}" />
+                                <TextBlock Text="訳文" FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Foreground="{ThemeResource Text1Brush}" />
+                            </Grid>
+                            <TextBlock Text="矩形" HorizontalAlignment="Center" FontSize="13" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton x:Name="ShapeBrush" Grid.Column="2" GroupName="shape" Style="{StaticResource WindowTab}" Height="112" Padding="6,0,6,0"
+                                 HorizontalAlignment="Stretch" AutomationProperties.Name="広く覆う">
+                        <StackPanel Spacing="6">
+                            <Grid x:Name="ShapeBrushPicture" Height="72">
+                                <Canvas x:Name="ShapeBrushScenery" />
+                                <Rectangle HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="6,0,6,0" Height="64" RadiusX="30" RadiusY="30" Fill="{ThemeResource MiniWindowBrush}" />
+                                <TextBlock Text="訳文" FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Foreground="{ThemeResource Text1Brush}" />
+                            </Grid>
+                            <TextBlock Text="広く覆う" HorizontalAlignment="Center" FontSize="13" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton x:Name="ShapeSlip" Grid.Column="3" GroupName="shape" Style="{StaticResource WindowTab}" Height="112" Padding="6,0,6,0"
+                                 HorizontalAlignment="Stretch" AutomationProperties.Name="札">
+                        <StackPanel Spacing="6">
+                            <Grid x:Name="ShapeSlipPicture" Height="72">
+                                <Canvas x:Name="ShapeSlipScenery" />
+                                <Rectangle HorizontalAlignment="Center" VerticalAlignment="Center" Width="68" Height="38" RadiusX="0" RadiusY="0" Fill="{ThemeResource Text1Brush}" Opacity="0.82" />
+                                <TextBlock Text="訳文" FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Foreground="{ThemeResource MiniWindowBrush}" />
+                            </Grid>
+                            <TextBlock Text="札" HorizontalAlignment="Center" FontSize="13" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </RadioButton>
                 </Grid>
-                <TextBlock x:Name="SampleHint" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,0"
-                           Foreground="{ThemeResource Text3Brush}"
-                           Text="右クリック: 作り直した所の強調を入り切り。右ダブルクリック: 訳文を描く前の背景（右クリックで戻る）" />
                 <!-- 札: 訳文の行ごとに、字の幅ぴったりの角のある半透明の札を敷く（設定 shape = "slip"） -->
                 <c:SettingGroup x:Name="SlipRows" Margin="0,12,0,0">
                     <c:SettingRow Header="札の色" Description="札を選んだときだけ働きます。自動は字の色はそのままで、字と逆の明るさの札にします。黒寄り・白寄りでは、字を札と逆の色にします。">
@@ -181,21 +284,6 @@
                         </ComboBox>
                     </c:SettingRow>
                 </c:SettingGroup>
-                <!-- 文字の大きさの見本。中の高さは一定（150% の和文が 2 行まで入る）。大きさを変えても、この欄の外は動かない -->
-                <Border x:Name="TextSample" Margin="0,12,0,0" MaxWidth="420" HorizontalAlignment="Left"
-                        Background="{ThemeResource SampleSurfaceBrush}" CornerRadius="3" Padding="14,8,14,8">
-                    <Grid RowSpacing="2" Height="104">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="26" />
-                            <RowDefinition Height="*" />
-                        </Grid.RowDefinitions>
-                        <TextBlock Text="Save changes before closing?" FontFamily="Segoe UI" FontSize="18" TextTrimming="CharacterEllipsis"
-                                   Foreground="{ThemeResource SampleInkBrush}" />
-                        <TextBlock x:Name="SampleJa" Grid.Row="1" Text="閉じる前に変更を保存しますか?" FontFamily="Yu Gothic UI" FontSize="18"
-                                   TextWrapping="Wrap" Foreground="{ThemeResource SampleInkBrush}" VerticalAlignment="Top" />
-                    </Grid>
-                </Border>
-
                 <TextBlock Text="翻訳待ちの印" Style="{StaticResource GroupTitle}" />
                 <c:SettingGroup>
                     <c:SettingRow Header="翻訳待ちの印を表示する" Description="翻訳を待っている文に、待っている印を表示します。">
@@ -253,7 +341,7 @@
                 </c:SettingGroup>
 
                 <TextBlock Text="収め方の優先度" Style="{StaticResource GroupTitle}" />
-                <TextBlock Text="訳文が収まらないとき、どの手から使うかの好みです。右へ動かすほど先に使い、左へ動かすほど後に回します。真ん中が標準です。" TextWrapping="Wrap" Margin="0,0,0,8" Foreground="{ThemeResource Text2Brush}" />
+                <TextBlock Text="右へ動かすほど、先に使います。" TextWrapping="Wrap" Margin="0,0,0,8" Foreground="{ThemeResource Text2Brush}" />
                 <c:SettingGroup>
                     <c:SettingRow Header="縮める" Description="訳文を小さくして収めます。">
                         <StackPanel Orientation="Horizontal" Spacing="12">
@@ -288,6 +376,8 @@
                 </c:SettingGroup>
             </StackPanel>
           </StackPanel>
+          </Grid>
+         </StackPanel>
         </ScrollViewer>
     </Grid>
 </UserControl>
