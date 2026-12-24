@@ -12,7 +12,8 @@ public sealed record Engine(
     string Description,
     string Needs,
     string[] KeyVariables,
-    string? Caution = null);
+    string? Caution = null,
+    string? KeyPage = null); // API キーを作る（写す）公式の頁
 
 /// <summary>API キーなどがある所（本体は資格情報マネージャーを環境変数より先に読む: src/keys.rs）。</summary>
 public enum KeySource { None, Credential, Environment }
@@ -23,15 +24,17 @@ public static class Engines
     public static readonly Engine[] All =
     [
         new("deepl", "DeepL", true, "1 画面 約 1 秒",
-            "速く、訳文の質も高い翻訳エンジンです。", "DeepL の API キー", ["DEEPL_API_KEY"]),
+            "速く、訳文の質も高い翻訳エンジンです。", "DeepL の API キー", ["DEEPL_API_KEY"],
+            KeyPage: "https://www.deepl.com/en/your-account/keys"),
         new("claude", "Claude Haiku", true, "最初の訳まで 約 1 秒",
             "訳文の質が最も高い翻訳エンジンです。Claude の利用枠を使います。", "Claude Code（claude コマンド）", []),
         new("sarashina", "Sarashina（無料ベータ）", true, "1 画面 0.5〜1.5 秒",
             "速く、自然な訳文です。無料版では、送信した文章が学習に使われます。", "Sarashina の API キー", ["SARASHINA_API_KEY"],
-            "個人の情報が映る画面では使わないでください。"),
+            "個人の情報が映る画面では使わないでください。", "https://chat.sarashina.ai/dashboard/api-keys"),
         new("azure", "Azure Translator", true, "1 画面 0.2〜0.5 秒",
             "最も速い翻訳エンジンです。短い項目名は誤訳することがあります。送信した文章は保存されません。",
-            "API キーとリージョン（無料枠は月 200 万文字）", ["AZURE_TRANSLATOR_KEY", "AZURE_TRANSLATOR_REGION"]),
+            "API キーとリージョン（無料枠は月 200 万文字）", ["AZURE_TRANSLATOR_KEY", "AZURE_TRANSLATOR_REGION"],
+            KeyPage: "https://learn.microsoft.com/ja-jp/azure/ai-services/translator/how-to/create-translator-resource"),
         new("local", "ローカル（高速）", false, "項目 0.2 秒・文章 0.6 秒",
             "NPU と GPU を同時に使い、この PC の中だけで翻訳します。", "NPU（ない場合は GPU のみ）", []),
         new("local-light", "ローカル（最軽量・CPU）", false, "項目 0.04 秒・文章 0.4 秒",

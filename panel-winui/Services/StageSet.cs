@@ -41,6 +41,10 @@ public sealed class StageSet
     /// 訳文が 2 行の見本には無い。
     /// </summary>
     public (float En, float Ja, float Shift, float Left, float Right)? Half { get; private init; }
+    /// <summary>札の右の端（無ければ、訳文の右の端）。</summary>
+    public float Plate { get; private init; }
+    /// <summary>低い窓で見せる範囲: 絵の左と右の端、窓の中での文の高さ（0〜1）。無ければ、文の後ろ半分に寄る（文のまわりが暗いだけの絵では、景色まで入れたほうがよい）。</summary>
+    public (float Left, float Right, float At)? Small { get; private init; }
     /// <summary>飛ぶ点: 原文の字の中の点から、同じ意味の訳文の字の中の点へ。</summary>
     public (Vector2 From, Vector2 To)[] Motes { get; private init; } = [];
     /// <summary>升で描いた短いアニメ（こまを縦に並べた絵）の、上の端の升・1 こまの升の行数・こまの数。無い一式では、こま 0。</summary>
@@ -48,6 +52,12 @@ public sealed class StageSet
     public (int Top, int Rows, int Frames) Drip { get; private init; }
     /// <summary>翻訳の段で流れ続ける点: ほどけかけた原文の字の中から、集まりかけた訳文の字の中へ。</summary>
     public (Vector2 From, Vector2 To)[] Flow { get; private init; } = [];
+    /// <summary>翻訳の段を指したときに、左から右へ渡っていく点: 残っている原文の字の中から、少し先の訳文の字の中へ。Turned は、その段の字の左の端・ふだんから訳文になっている所の始まり・右の端。</summary>
+    public (Vector2 From, Vector2 To)[] Sweep { get; private init; } = [];
+    public (float Left, float Done, float Right) Turned { get; private init; }
+
+    /// <summary>読み取った語の囲み（文字認識の段の、四角の線）と、その下の写真の色（囲みの中と、すぐ上下の画素の平均）。</summary>
+    public (Rect At, Windows.UI.Color Under)[] Words { get; private init; } = [];
 
     string _folder = "";
     HashSet<string> _own = [];
@@ -65,19 +75,22 @@ public sealed class StageSet
             float[] Numbers(string name) => root.TryGetProperty(name, out var v) ? v.Deserialize<float[]>()! : [];
             (Vector2, Vector2)[] Pairs(string name) => [.. Numbers(name).Chunk(4).Select(m => (new Vector2(m[0], m[1]), new Vector2(m[2], m[3])))];
             (int, int, int) Reel(string name) => Numbers(name) is [var top, var rows, var frames] ? ((int)top, (int)rows, (int)frames) : default;
-            Rect Box(string name) => Numbers(name) is [var x, var y, var w, var h] ? new Rect(x, y, w, h) : default;
+            Rect Area(string name) => Numbers(name) is [var x, var y, var w, var h] ? new Rect(x, y, w, h) : default;
             var (en, frame) = (Numbers("en"), Numbers("frame"));
-            var look = Box("look");
+            var look = Area("look");
             var band = Numbers("band") is [var upper, var lower] ? (upper, lower) : (frame[0], frame[1]);
             return new StageSet
             {
-                _folder = folder, Screen = Box("screen"), Part = Box("part"), Look = look, Wall = Box("wall"),
+                _folder = folder, Screen = Area("screen"), Part = Area("part"), Look = look, Wall = Area("wall"),
                 Front = root.TryGetProperty("front", out var front) ? front.GetSingle() : (float)(look.X + look.Width * 0.56),
                 En = new Rect(en[0], en[1], en[2] - en[0], en[3] - en[1]), Frame = (frame[0], frame[1]), Band = band,
                 _own = root.TryGetProperty("own", out var own) ? [.. own.Deserialize<string[]>()!] : [],
                 Ja = Numbers("ja") is [var a, var b, var c, var d] ? new Rect(a, b, c - a, d - b) : default, Cell = root.TryGetProperty("cell", out var cell) ? cell.GetInt32() : 0, Cuts = Numbers("cuts"), JaCuts = Numbers("jacuts"),
                 Half = Numbers("half") is [var p, var q, var r, var s, var t] ? (p, q, r, s, t) : null,
-                Motes = Pairs("motes"), Flow = Pairs("flow"), Slide = Reel("slide"), Drip = Reel("drip"),
+                Plate = root.TryGetProperty("plate", out var plate) ? plate.GetSingle() : Numbers("ja") is [_, _, var end, _] ? end : 0,
+                Small = Numbers("small") is [var from, var to, var at] ? (from, to, at) : null,
+                Motes = Pairs("motes"), Flow = Pairs("flow"), Sweep = Pairs("sweep"), Turned = Numbers("turned") is [var began, var done, var ended] ? (began, done, ended) : default, Slide = Reel("slide"), Drip = Reel("drip"),
+                Words = [.. Numbers("words").Chunk(7).Select(w => (new Rect(w[0], w[1], w[2] - w[0], w[3] - w[1]), Windows.UI.Color.FromArgb(255, (byte)w[4], (byte)w[5], (byte)w[6])))],
             };
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or IndexOutOfRangeException or InvalidOperationException)

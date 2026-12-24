@@ -6,7 +6,7 @@ namespace Kasane.Panel.Controls;
 /// <summary>
 /// 場面をゆっくり動かしておく時計。ひとりでに動く物は、どれもこの時計の値（S: 秒）だけから式で決まる。
 /// 値を進めるのは 1 秒に Beats 回だけなので、画面を描き直すのもその回数で済み、止めれば何も計算しない。
-/// 窓が手前に無い間は、だんだん遅くなって止まる（急に止めない）。Windows で動きを切っていたら、初めから動かさない。
+/// 窓が手前に無い間と、Windows の省電力の間は、だんだん遅くなって止まる（急に止めない）。Windows で動きを切っていたら、初めから動かさない。
 /// </summary>
 public static class Pulse
 {
@@ -16,7 +16,11 @@ public static class Pulse
     static DispatcherQueueTimer? _turn;
     static long _last;
     static double _now = 11, _rate; // 動かないときにも、途中の姿に見える時刻から
-    static bool _on;
+    static bool _on, _saving;
+
+    /// <summary>窓が手前にあって、動いてよいか。手前に来たら Woke が鳴る。省電力の間も、指したときに見せる動きは止めない。</summary>
+    public static bool Awake => _on;
+    public static event Action? Woke;
 
     public static CompositionPropertySet At
     {
@@ -33,15 +37,34 @@ public static class Pulse
     {
         if (!Motion.On || _on == on) return;
         _on = on;
+        Kick();
+        if (on) Woke?.Invoke();
+    }
+
+    /// <summary>省電力の間は、ひとりでに動く物を止めておく。</summary>
+    public static void Save(bool on)
+    {
+        if (_saving == on) return;
+        _saving = on;
+        Kick();
+    }
+
+    static bool Moving => _on && !_saving;
+
+    static void Kick()
+    {
+        if (!Moving || !Motion.On) return;
         if (_turn is null)
         {
             _turn = DispatcherQueue.GetForCurrentThread().CreateTimer();
             _turn.Interval = TimeSpan.FromMilliseconds(1000.0 / Beats);
             _turn.Tick += (_, _) => Turn();
         }
-        if (_turn.IsRunning) return;
-        _last = Environment.TickCount64;
-        _turn.Start();
+        if (!_turn.IsRunning)
+        {
+            _last = Environment.TickCount64;
+            _turn.Start();
+        }
     }
 
     static void Turn()
@@ -49,9 +72,9 @@ public static class Pulse
         var (now, past) = (Environment.TickCount64, 0.0);
         past = Math.Min(0.1, (now - _last) / 1000.0);
         _last = now;
-        _rate = Math.Clamp(_rate + (_on ? past : -past), 0, 1);
+        _rate = Math.Clamp(_rate + (Moving ? past : -past), 0, 1);
         _now = (_now + past * _rate) % 3600;
         At.InsertScalar("S", (float)_now);
-        if (_rate <= 0 && !_on) _turn!.Stop();
+        if (_rate <= 0 && !Moving) _turn!.Stop();
     }
 }

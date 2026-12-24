@@ -495,6 +495,8 @@ pub struct Options {
     /// 行頭にかかる物・飾り・数字と紛れる I を、取り込んだ画素で確かめて読む（標準は切。pipeline/reading.rs と
     /// pipeline/edit/leading.rs の両方。片方だけでは字の欠けか行の一時的な消えが残る）
     pub clean_reading: bool,
+    /// OCR と R1 の読みが違う所で、R1 の logits と辞書などからよい方を選ぶ（判定器。k2/choose.rs。標準は切）
+    pub choose_reading: bool,
     /// 動いている間も読んで訳す（標準は切）。切: 画面が動いている間は OCR を 1.5 秒おきに控え、動いている所で新しく
     /// 読めた文は止まってから描く。入: 動いている間も 0.6 秒（か OCR の時間の 3 倍）おきに読み、止まるのを待たずに描く
     /// （読んだあとに訳の位置がずれて読んだ位置が古いときだけ待つ）
@@ -649,6 +651,7 @@ impl Default for Options {
             stake_shadow: true,
             stake_keep: false,
             clean_reading: false,
+            choose_reading: false,
             read_while_moving: false,
             auto_display_timing: false,
             context: true,
@@ -713,6 +716,11 @@ pub fn clean_reading(env: &std::sync::OnceLock<Option<bool>>, name: &str) -> boo
         _ => None,
     });
     forced.unwrap_or_else(|| OPTIONS.read().is_ok_and(|o| o.clean_reading))
+}
+
+/// 設定 `choose_reading`。
+pub fn choose_reading() -> bool {
+    OPTIONS.read().is_ok_and(|o| o.choose_reading)
 }
 
 /// 設定 `uia`（書いていなければ None）。設定全体を写さずに読む。
@@ -802,6 +810,7 @@ pub fn options_from(v: Option<&Value>) -> Options {
         stake_shadow: v["stake_shadow"].as_bool().unwrap_or(d.stake_shadow),
         stake_keep: v["stake_keep"].as_bool().unwrap_or(d.stake_keep),
         clean_reading: v["clean_reading"].as_bool().unwrap_or(d.clean_reading),
+        choose_reading: v["choose_reading"].as_bool().unwrap_or(d.choose_reading),
         read_while_moving: v["read_while_moving"].as_bool().unwrap_or(d.read_while_moving),
         auto_display_timing: v["auto_display_timing"].as_bool().unwrap_or(d.auto_display_timing),
         context: v["context"].as_bool().unwrap_or(d.context),
@@ -871,6 +880,13 @@ mod tests {
         assert_eq!(PendingStyle::from_name("slip"), Some(PendingStyle::Slip));
         let o = options_from(Some(&json!({"pending_style": "slip"})));
         assert_eq!(o.pending_style, PendingStyle::Slip);
+    }
+
+    #[test]
+    fn the_reading_chooser_is_opt_in() {
+        assert!(!options_from(None).choose_reading);
+        assert!(!options_from(Some(&json!({"clean_reading": true}))).choose_reading);
+        assert!(options_from(Some(&json!({"choose_reading": true}))).choose_reading);
     }
 
     #[test]

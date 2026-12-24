@@ -1,0 +1,240 @@
+using System.Text.Json.Nodes;
+using Kasane.Panel.Controls;
+using Kasane.Panel.Services;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Windows.Foundation;
+using Lane = Kasane.Panel.Controls.World.Lane;
+
+namespace Kasane.Panel.Pages;
+
+/// <summary>試作の窓の、段ごとに選べる物と、その言葉。</summary>
+public sealed partial class StagePage
+{
+    /// <summary>試験のときと、触ってみる用の写し（KASANE_TRY）では、本物の kasane の起動・停止も、API キーの書き込みもしない（見た目だけ変える）。</summary>
+    static readonly bool Trial = Environment.GetEnvironmentVariable("KASANE_TRY") is not null
+        || Environment.GetEnvironmentVariable("KASANE_TEST_AT") is not null && Environment.GetEnvironmentVariable("KASANE_TEST_REAL") is null; // KASANE_TEST_REAL は、別の置き場所（KASANE_HOME）の本物で、起動と停止を確かめるときだけ
+
+    static readonly Dictionary<Scene, Lane> LaneOf = new() { [Scene.Screen] = Lane.Screen, [Scene.Read] = Lane.Read, [Scene.Turn] = Lane.Turn, [Scene.Ground] = Lane.Ground, [Scene.Text] = Lane.Text };
+    static Scene SceneOf(Lane lane) => LaneOf.First(p => p.Value == lane).Key;
+
+    // ---- 言葉: 絵に語らせて、できるだけ減らす。どれも、それだけ見て何のことか分かる短い名前にし（続けて読まないと通じない言い方はしない）、指したときだけ出す ----
+
+    /// <summary>段の名前。</summary>
+    static string What(Lane lane) => lane switch { Lane.Screen => "画面", Lane.Read => "文字認識", Lane.Turn => "翻訳", Lane.Ground => "背景", _ => "訳文" };
+    static string Told(Lane lane) => lane switch { Lane.Screen => "ここから字を探す", Lane.Read => "字の場所と中身を読む", Lane.Turn => "読んだ文を日本語にする", Lane.Ground => "元の字を消して塗る", _ => "同じ場所に訳を重ねる" };
+
+    /// <summary>背景の形。</summary>
+    static readonly Choice[] Shapes =
+    [
+        new("soft", "字形", "原文を、字の形に沿って消す", "soft"), new("rect", "矩形", "原文を、行ごとに四角く消す", "rect"),
+        new("brush", "広く覆う", "原文を、まわりまで広く消す", "brush"), new("slip", "札", "原文を消して、色の板を敷く", "slip"),
+    ];
+    /// <summary>訳文の出し方。Rest と Pointed は、ふだんと指したときに訳文が出ているか。</summary>
+    static readonly Choice[] Modes =
+    [
+        new("always", "いつも訳文", "指しても変わらない", null, true, true), new("replace", "指すと原文", "ふだんは訳文", null, true, false),
+        new("hover", "指すと訳文", "ふだんは原文", null, false, true), new("off", "原文のまま", "訳文を重ねない", null, false, false),
+    ];
+    /// <summary>画面のどこを訳すか・どこに残るか。それぞれ別に、入れたり切ったりする。Id は設定の名前。</summary>
+    static readonly Choice[] Screens =
+    [
+        new("follow", "上に開いた窓も訳す", "同じアプリが手前に開いた窓やメニューも訳す"),
+        new("rub", "なぞって訳す", "文の上でマウスを 2 往復すると、その段落だけ訳す。訳していない窓でも使える"),
+        new("capture", "録画にも映す", "録画・スクリーンショット・画面の共有に、訳文も入れる"),
+        new("private", "何も残さない", "訳した文も記録も、この PC に残さない"),
+    ];
+    /// <summary>読む言語。</summary>
+    static readonly Choice[] Tongues =
+    [
+        new("en", "英語", "いちばんよく読める", Draw: [Sign.Door]),
+        new("ko", "韓国語", "", Draw: [Sign.DoorKo]),
+        new("zh-Hans", "中国語（簡体字）", "", Draw: [Sign.DoorHans]),
+        new("zh-Hant", "中国語（繁体字）", "", Draw: [Sign.DoorHant]),
+        new("auto", "自動", "窓ごとに、4 つの言語から見分ける", Draw: [Sign.Door, Sign.DoorKo, Sign.DoorHans, Sign.DoorHant]),
+    ];
+    /// <summary>翻訳エンジン。前の 4 つは文を外へ送り、後の 4 つはこの PC の中だけで訳す。説明は、どこで訳すか・速さ・質の順。</summary>
+    static readonly Choice[] Turns =
+    [
+        new("deepl", "DeepL", "文を DeepL へ送る。1 秒ほどで訳が出る。訳の質が高い", Word: "DEEPL"),
+        new("claude", "Claude Haiku", "文を Claude へ送る（利用枠を使う）。1 秒ほどで訳が出はじめる。訳の質がいちばん高い", Word: "CLAUDE"),
+        new("sarashina", "Sarashina", "無料版では、送った文が学習に使われる。個人の情報が映る画面では使わない。0.5〜1.5 秒で訳が出る", Word: "SARASHINA"),
+        new("azure", "Azure Translator", "文を Azure へ送る（保存はされない）。0.2〜0.5 秒で訳が出る。短い項目名は誤訳することがある", Word: "AZURE"),
+        new("local", "ローカル（高速）", "NPU と GPU で、この PC の中だけで訳す。短い文は 0.2 秒、長い文は 0.6 秒", Word: "NPU+GPU"),
+        new("local-light", "ローカル（最軽量）", "CPU だけで、この PC の中で訳す。短い文は 0.04 秒、長い文は 0.4 秒。訳の質は少し下がる", Word: "CPU"),
+        new("local-npu", "ローカル（NPU のみ）", "NPU だけで、この PC の中で訳す。短い文は 0.2 秒、長い文は 1.5〜3 秒。GPU が空くので、ゲーム中に向く", Word: "NPU"),
+        new("local-quality", "ローカル（高品質）", "NPU の下訳をすぐ出し、GPU の大きなモデルの訳に替える。どちらも、この PC の中", Word: "NPU>GPU"),
+    ];
+    /// <summary>1 つの文の訳が出るまでの長さ（Engines の速さの、文章のほう。高品質は、下訳とあとの訳）。</summary>
+    static Route.Way WayOf(string id) => id switch
+    {
+        "deepl" or "claude" or "sarashina" => new(1000), "azure" => new(350), "local" => new(600), "local-light" => new(400), "local-npu" => new(2200), _ => new(600, 3000),
+    };
+
+    /// <summary>まだ試験中の物の、名前の横に付ける言葉。</summary>
+    const string Early = "まだ不安定";
+
+    static string Named(Choice[] all, string id) => (all.FirstOrDefault(c => c.Id == id) ?? all[0]).Name;
+
+    // ---- 場面を作る ----
+
+    Zones ChoicesOf(Scene scene)
+    {
+        if (_choices.TryGetValue(scene, out var choices)) return choices;
+        var key = scene switch { Scene.Ground => "shape", Scene.Text => "mode", Scene.Read => "source_lang", _ => "engine" };
+        choices = scene switch
+        {
+            Scene.Screen => new Zones(_set, _cells, Screens, Board.Fours, many: true, make: (choice, i) => choice.Id switch { "follow" => new Follow(_set, i), "rub" => new Rub(_set, i), "capture" => new Capture(_set, i), _ => new Private(_set, i) }) { Now = id => (id == "rub" ? Early : null, null) }, // 入れてあるかは、色と印で分かる
+            Scene.Ground => new Zones(_set, _cells, Shapes),
+            Scene.Text => new Zones(_set, _cells, Modes),
+            Scene.Read => new Zones(_set, _cells, Tongues, Board.Columns, make: (choice, _) => new Speech(_set, choice.Id == "auto" ? ["en", "ko", "zh-Hans", "zh-Hant"] : [choice.Id])) { Now = TongueNow },
+            _ => new Zones(_set, _cells, Turns, Board.Route, way: WayOf) { Now = EngineNow, Locked = Locked },
+        };
+        if (scene == Scene.Turn)
+        {
+            choices.Wanted += (id, spot) => Keys.Show(Engines.All.First(e => e.Id == id), spot, Have);
+            choices.Moved += spot => Keys.Lay(spot);
+            Engines.RefreshVariables(DispatcherQueue, choices.Remark);
+        }
+        if (scene == Scene.Read) OcrPacks.Refresh(DispatcherQueue, choices.Remark);
+        choices.Picked += id => Live.Set(key, id);
+        choices.Toggled += (id, on) => Live.Set(id, on);
+        choices.Closed += () => Go(Scene.Inside);
+        _choices[scene] = choices;
+        _stage.Children.Insert(_stage.Children.IndexOf(_note), choices);
+        Say();
+        return choices;
+    }
+
+    /// <summary>その言語が、いま読めるか・訳せるか。</summary>
+    static (string? State, string? Told) TongueNow(string id)
+    {
+        if (id != "en" && Live.Str(Live.Settings, "engine", "deepl") == "local-light") return ("英語だけ", "いまの翻訳（ローカル・最軽量）は、英語しか訳せない");
+        if (id == "auto") return (new[] { "ko", "zh-Hans", "zh-Hant" }.All(one => OcrPacks.Has(one) == false) ? "英語だけ" : Early, null);
+        return OcrPacks.Has(id) == false ? ("OCR が要る", "Windows に、この言語の OCR が入っていない。入れるには、管理者の許可が要る") : (id == "en" ? null : Early, null);
+    }
+
+    // ---- 翻訳エンジンの API キー ----
+
+    /// <summary>この窓で入れた物の名前（書いたあと、有無を確かめ直すまでの間も、ある物として扱う）。</summary>
+    static readonly HashSet<string> Given = [];
+    static readonly bool Bare = Environment.GetEnvironmentVariable("KASANE_STAGE_KEYS") == "none";
+    KeyEntry? _keys;
+
+    KeyEntry Keys
+    {
+        get
+        {
+            if (_keys is not null) return _keys;
+            _keys = new KeyEntry { Save = Save, Get = engine => { if (Environment.GetEnvironmentVariable("KASANE_TEST_AT") is null) _ = Windows.System.Launcher.LaunchUriAsync(new Uri(engine.KeyPage!)); } };
+            _keys.Opened += () => { if (_choices.TryGetValue(Scene.Turn, out var turns)) turns.Unlock(); };
+            _keys.Closed += opened =>
+            {
+                if (!_choices.TryGetValue(Scene.Turn, out var choices)) return;
+                choices.Release(opened);
+                if (_scene == Scene.Turn) choices.Enter(FocusState.Pointer);
+            };
+            _stage.Children.Insert(_stage.Children.IndexOf(_note), _keys);
+            _keys.UpdateLayout();
+            return _keys;
+        }
+    }
+
+    static bool Have(string name) => Given.Contains(name) || !Bare && Engines.Present(name) != false; // まだ確かめていない間は、ある物として見せる
+    static bool? Locked(string id) => Engines.All.First(e => e.Id == id).KeyVariables is { Length: > 0 } names ? names.Any(name => !Have(name)) : null;
+
+    async Task<string?> Save(Engine engine, IReadOnlyList<(string Name, string Value)> given)
+    {
+        try
+        {
+            if (!Trial) await Task.Run(() => { foreach (var (name, value) in given) Credentials.Write(name, value); });
+        }
+        catch (System.ComponentModel.Win32Exception e)
+        {
+            return e.Message; // 値は出さない。理由だけ
+        }
+        // 錠が開くのは、点が届いてから（Zones.Release）
+        Given.UnionWith(given.Select(g => g.Name));
+        Engines.RefreshVariables(DispatcherQueue, () => { });
+        // 入れたエンジンを使う。同じエンジンのままでも、本体に作り直させる（前の鍵・鍵の無い状態のままにしない）
+        Live.Set("engine", engine.Id);
+        if (Trial) Obey(engine.Id, true);
+        else Live.Send("reload_engine");
+        return null;
+    }
+
+    /// <summary>翻訳エンジンの、いまの様子。</summary>
+    (string? State, string? Told) EngineNow(string id)
+    {
+        if (Locked(id) == true) return ("API キーが要る", null);
+        if (Live.Str(Live.Settings, "engine", "deepl") != id || Status is not { } status) return (null, null);
+        if (Live.Str(status, "loading", "") == id) return ("読み込み中", null);
+        if (Live.Str(status, "state", "") == "error") return ("使えない", Short(Live.Str(status, "message", "")));
+        return (Live.Str(status, "engine", "") == id ? "使用中" : "切り替え待ち", null);
+    }
+
+    /// <summary>本体の知らせを、短い 2 行までに折る。</summary>
+    static string? Short(string text)
+    {
+        const int wide = 30;
+        text = text.Replace('\n', ' ').Replace('。', ' ').Trim();
+        return text.Length == 0 ? null : text.Length <= wide ? text : text[..wide] + "。" + (text.Length <= wide * 2 ? text[wide..] : text[wide..(wide * 2 - 1)] + "…");
+    }
+
+    // ---- いまの設定と状態 ----
+
+    void Say()
+    {
+        if (Trial) Obey(Live.Str(Live.Settings, "engine", "deepl"));
+        var windows = Covered.Length;
+        var before = _pointed is { } on ? _values.GetValueOrDefault(on) : null;
+        _power.Show(Running || Starting, Starting || Stopping);
+        _power.Name(Starting ? "kasane を起動しています" : Stopping ? "kasane を終了しています" : Running ? "kasane を停止" : "kasane を起動");
+        _world.Power(Running, windows > 0 || _shown);
+        _world.Wake(Starting);
+        Linger();
+        // 色が画面を満たしてから、次にすることを出す
+        if (Running && _ran == false && _scene == Scene.Home)
+        {
+            _filling = true;
+            Motion.After(1150, () =>
+            {
+                _filling = false;
+                Guide();
+            });
+        }
+        _ran = Running;
+        Guide();
+        var picked = Live.Str(Live.Settings, "engine", "deepl");
+        var mode = Live.Str(Live.Settings, "mode", "replace");
+        var shape = Live.Str(Live.Settings, "shape", "soft");
+        var light = Live.Str(Live.Settings, "slip_tone", "auto") == "light";
+        var strength = (float)(Live.Settings["slip_opacity"] is JsonValue v && v.TryGetValue<double>(out var given) ? given : 0.6);
+        Name(Lane.Screen, windows > 0 ? $"{windows} つの窓" : "アプリの画面");
+        Name(Lane.Read, Named(Tongues, Live.Str(Live.Settings, "source_lang", "en")));
+        Name(Lane.Turn, Named(Turns, Live.Str(Status, "engine", picked)));
+        Name(Lane.Ground, Named(Shapes, shape));
+        Name(Lane.Text, Named(Modes, mode));
+        _world.Shape(shape, light, strength);
+        foreach (var choices in _choices.Values) choices.Dress(shape, light, strength);
+        foreach (var (scene, value) in new[] { (Scene.Ground, shape), (Scene.Text, mode), (Scene.Turn, picked), (Scene.Read, Live.Str(Live.Settings, "source_lang", "en")) })
+            if (_choices.TryGetValue(scene, out var choices)) choices.Choose(value);
+
+        if (_choices.TryGetValue(Scene.Screen, out var screen))
+            foreach (var one in Screens) screen.Set(one.Id, Live.Bool(Live.Settings, one.Id, false));
+
+        // 指したままの間に様子が変わったら、出ている札もかき直す
+        if (_choices.TryGetValue(_scene, out var open)) open.Restate();
+        else if (_scene == Scene.Inside && _pointed is { } shown && before != _values[shown])
+        {
+            Point(null);
+            Point(shown);
+        }
+
+        void Name(Lane lane, string value)
+        {
+            _values[lane] = value;
+            AutomationProperties.SetName(_lanes[lane], $"{What(lane)}、{value}。{Telling(lane)}");
+        }
+    }
+}

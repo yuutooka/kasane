@@ -50,6 +50,7 @@ public static class Schema
         new("uia", Kind.Bool, false, "文字認識（誤った答え・待ち時間が増えるアプリが多いので標準は切。書いていなければ、OCR が使えない窓では UIA で読む）"),
         new("protect_inputs", Kind.Bool, true, "文字認識（入力欄とパスワード欄を読まず、学習データでも塗りつぶす）"),
         new("k2", Kind.Bool, true, "文字認識"),
+        new("choose_reading", Kind.Bool, false, "文字認識（読み取りの違いを見比べて選ぶ。試験的）"),
         new("read_while_moving", Kind.Bool, false, "文字認識（動いている間も読んで訳す）"),
         new("right_click_without_focus", Kind.Bool, false, "表示（別の窓が前面でも右ダブルクリックで訳し直す）"),
         new("rub", Kind.Bool, false, "表示（なぞった所だけ訳す。試験的）"),

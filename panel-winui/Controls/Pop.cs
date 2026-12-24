@@ -86,7 +86,7 @@ public sealed partial class Pop : Canvas
 
     /// <summary>
     /// 言葉を決める（同じ物なら、そのまま）。value は名前の横の小さな面に入れる、いまの値。told は、待つと開く短い説明。
-    /// right なら、右の端から左へ開く。stem なら、札の左下から点の糸を下ろす（説明は、その横に開く）。beside なら、説明を札の下ではなく横に開く。
+    /// name が空なら、値だけの小さな黒い札になる。right なら、右の端から左へ開く。stem なら、札の左下から点の糸を下ろす（説明は、その横に開く）。beside なら、説明を札の下ではなく横に開く。
     /// </summary>
     public void Set(string name, string? value = null, string? told = null, double big = 25, bool right = false, bool stem = false, bool beside = false)
     {
@@ -105,9 +105,11 @@ public sealed partial class Pop : Canvas
         var (names, values, lines) = (Row(name, big, Neo.Word, white ? Neo.Black : Neo.Ink), value is null ? [] : Row(value, small, Plate.Face, Neo.Ink), new List<List<(TextBlock, double)>>());
         foreach (var one in (told ?? "").Split('。', StringSplitOptions.RemoveEmptyEntries)) lines.Add(Row(one, small, Plate.Face, Neo.Ink));
         var (pad, edge) = (cell * 2, cell * 1.5);
-        var tab = Cells(Wide(names) + pad * 2);
+        var tab = name.Length == 0 ? 0 : Cells(Wide(names) + pad * 2);
         var tile = value is null ? 0 : Cells(Wide(values) + edge * 2);
-        var body = lines.Count == 0 ? (0, 0) : (Cells(lines.Max(Wide) + pad + (stem ? pad : edge)), beside ? down : Cells(lines.Count * line + cell * 1.6));
+        var body = lines.Count == 0 ? (0, 0) : (Cells(lines.Max(Wide) + pad + (stem ? pad : edge)), Cells(lines.Count * line + cell * 1.6));
+        var high = down * cell; // 字を置く高さ（札が高くなっても、字は真ん中に）
+        if (beside && lines.Count > 0) down = body.Item2 = Math.Max(down, body.Item2); // 横に開くときは、札と説明の高さをそろえて 1 本の帯にする
         (Tab, Body) = (new Size((tab + tile) * cell, down * cell), new Size(body.Item1 * cell, body.Item2 * cell));
         var full = beside ? Tab.Width + Body.Width : Math.Max(Tab.Width, Body.Width);
         (Width, Height) = (full, beside ? Tab.Height : Tab.Height + Body.Height);
@@ -120,9 +122,10 @@ public sealed partial class Pop : Canvas
         var black = Color.FromArgb(0xF4, 0x0B, 0x0B, 0x0D);
         bool Cut(int cx, int cy) => (right ? cx : across - 1 - cx) + (down - 1 - cy) < 2; // 押す所から遠い側の、下の角
         Face("F", x, y, across, down, white ? Neo.InkColor : black, (cx, cy) => cx < tab && !Cut(cx, cy), When, true);
-        if (tile > 0) Face("F", x, y, across, down, white ? Color.FromArgb(0xFF, 0x2B, 0x2B, 0x2F) : Color.FromArgb(0xFF, 0x22, 0x22, 0x26), (cx, cy) => cx >= tab && !Cut(cx, cy), When, false);
-        Place(names, _name, x + (tab * cell - Wide(names)) / 2, y, Tab.Height, big, p => When((int)((p.X - x) / cell), down / 2));
-        Place(values, _name, x + tab * cell + edge, y, Tab.Height, small, p => When((int)((p.X - x) / cell), down / 2));
+        if (tile > 0) Face("F", x, y, across, down, tab == 0 ? black : white ? Color.FromArgb(0xFF, 0x2B, 0x2B, 0x2F) : Color.FromArgb(0xFF, 0x22, 0x22, 0x26), (cx, cy) => cx >= tab && !Cut(cx, cy), When, tab == 0);
+        y += (Tab.Height - high) / 2;
+        Place(names, _name, x + (tab * cell - Wide(names)) / 2, y, high, big, p => When((int)((p.X - x) / cell), down / 2));
+        Place(values, _name, x + tab * cell + edge, y, high, small, p => When((int)((p.X - x) / cell), down / 2));
 
         // 説明の面
         if (lines.Count > 0)
@@ -155,8 +158,9 @@ public sealed partial class Pop : Canvas
         foreach (var c in text)
         {
             var block = new TextBlock { Text = c.ToString(), FontFamily = face, FontSize = size, Foreground = ink, FontWeight = size < 16 ? Microsoft.UI.Text.FontWeights.Medium : Microsoft.UI.Text.FontWeights.Normal, IsTextScaleFactorEnabled = false };
+            AutomationProperties.SetAccessibilityView(block, AccessibilityView.Raw); // 入れ物を外しても、中の字は 1 つずつ読まれてしまう
             block.Measure(all);
-            row.Add((block, block.DesiredSize.Width));
+            row.Add((block, c == ' ' ? size * 0.27 : block.DesiredSize.Width)); // 空きだけの字は、幅が 0 と測られる
         }
         return row;
     }
@@ -191,13 +195,15 @@ public sealed partial class Pop : Canvas
             var at = Math.Clamp((int)MathF.Ceiling(when(nx, ny) * Steps), 1, Steps);
             turn[i] = (cx, cy) == (nx, ny) ? part(cx, cy) ? at : 0 : spark && part(nx, ny) && Controls.Cells.Scatter(cx * 5 + 40, cy * 7 + 30) < 0.36f ? -at : 0; // 負は、こぼれてすぐ消える升
         }
-        var surface = Controls.Cells.Stencil(w, h * (Steps + 1), (px, py) => turn[py % h * w + px] is var t && py / h is var k && (t > 0 ? k >= t : t < 0 && k >= -t && k < 2 - t && k < Steps));
+        // 段と段の間には、空の 1 行を挟む（場所が画素の途中に来る拡大率では、面の縁が 1 画素はみ出して、となりの段の升が細い線になって見える。2026-12-24、125%）
+        var tall = h + 1;
+        var surface = Controls.Cells.Stencil(w, tall * (Steps + 1), (px, py) => py % tall < h && turn[py % tall * w + px] is var t && py / tall is var k && (t > 0 ? k >= t : t < 0 && k >= -t && k < 2 - t && k < Steps));
         _made.Add(surface);
         var (box, brush) = (new Vector2(w, h) * (float)Cell, compositor.CreateMaskBrush());
-        var mask = Controls.Cells.Fit(compositor.CreateSurfaceBrush(surface), box, default, new Vector2(w, h * (Steps + 1)) * (float)Cell, (float)Cell);
+        var mask = Controls.Cells.Fit(compositor.CreateSurfaceBrush(surface), box, default, new Vector2(w, tall * (Steps + 1)) * (float)Cell, (float)Cell);
         var run = compositor.CreateExpressionAnimation($"Vector2(half, half - Floor(now.{frame} + 0.5) * tall)");
         run.SetReferenceParameter("now", _now);
-        run.SetScalarParameter("tall", box.Y);
+        run.SetScalarParameter("tall", tall * (float)Cell);
         run.SetScalarParameter("half", (float)Cell / 2);
         mask.StartAnimation("Offset", run);
         (brush.Source, brush.Mask) = (compositor.CreateColorBrush(color), mask);
@@ -239,6 +245,22 @@ public sealed partial class Pop : Canvas
         Say(_name, from, delay);
     }
 
+    /// <summary>名前の横の値。</summary>
+    public string? Value => _key.Item2;
+
+    /// <summary>名前の横の値だけを、出したまま替える（字の数が同じとき）。</summary>
+    public void Restate(string value)
+    {
+        var (name, old, told, big, right, stem, beside, way, scale) = _key;
+        if (old is null || old.Length != value.Length || old == value) return;
+        _key = (name, value, told, big, right, stem, beside, way, scale);
+        for (var i = 0; i < value.Length; i++)
+        {
+            var one = _name[name.Length + i] = _name[name.Length + i] with { Text = value[i].ToString() };
+            one.Block.Text = one.Text;
+        }
+    }
+
     /// <summary>少し待った: 説明の面が開く。</summary>
     public void Tell(IReadOnlyList<Point>? from = null)
     {
@@ -269,9 +291,10 @@ public sealed partial class Pop : Canvas
         foreach (var one in _name.Concat(_told)) Run(one.Visual, "Opacity", 0, 80);
         Run(_shade, "Opacity", 0, 100);
         foreach (var name in new[] { "F", "G" }) Run(_now, name, 0, Shut);
+        Motion.After(Shut + 80, () => { if (!Shown) _whole.IsVisible = false; });
     }
 
-    /// <summary>場所を移す。glide なら、少し遅れてついて来る（指している物の上を動いている間）。</summary>
+    /// <summary>場所を移す。glide なら、滑って移る（出たあとに、上に乗った矢印をよけるとき）。</summary>
     public void Move(Vector2 to, bool glide)
     {
         if (!glide || !Motion.On)

@@ -38,7 +38,7 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
-use crate::engine::{Engine, ReqBlock, Request};
+use crate::engine::{Engine, Failure, ReqBlock, Request};
 use crate::net;
 
 /// GPU に同時に送る依頼の数（llama-server のスロット数と同じ）。
@@ -316,7 +316,7 @@ impl Engine for Local {
         settles_names(self.name)
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
         let mut todo: Vec<&ReqBlock> = req.blocks.iter().filter(|b| !b.ctx).collect();
         // local-light（英語から日本語の Marian）は英語しか訳せない: 韓国語・中国語のブロックは訳さずに知らせる
         // （ほかのローカルのエンジン Hy-MT2・LFM2 は、元の言語を書かない指示文のまま中国語・韓国語も訳す）
@@ -332,7 +332,7 @@ impl Engine for Local {
             }
         }
         if todo.is_empty() {
-            return refused.map_or(Ok(()), Err);
+            return refused.map_or(Ok(()), |e: String| Err(e.into()));
         }
         let (tx, rx) = mpsc::channel::<Done>();
         // 確定の訳が届いたブロック（下訳はもう要らない）
@@ -430,7 +430,7 @@ impl Engine for Local {
                 }
             }
         });
-        first_error.or(refused).map_or(Ok(()), Err)
+        first_error.or(refused).map_or(Ok(()), |e| Err(e.into()))
     }
 }
 
@@ -746,7 +746,7 @@ mod tests {
             fn settles_names(&self) -> bool {
                 self.inner.settles_names()
             }
-            fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+            fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
                 self.sent.extend(req.blocks.iter().filter(|b| !b.ctx).map(|b| b.text.clone()));
                 self.inner.translate(req, on)
             }

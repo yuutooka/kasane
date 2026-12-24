@@ -117,6 +117,7 @@ public sealed partial class DisplayPage : UserControl
         PendingStyleChoice.SelectionChanged += (_, _) => ShowPendingRows();
         Live.Changed += ShowPendingRows;
         Bind.Toggle(Rub, "rub", false);
+        Bind.Toggle(ChooseReading, "choose_reading", false);
         Bind.Toggle(RightClickWithoutFocus, "right_click_without_focus", false);
 
         // 常に翻訳のときだけ働く。ほかの表示モードでは薄く見せる（設定は前もって変えられる）

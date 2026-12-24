@@ -15,6 +15,7 @@ mod painter;
 mod probe;
 mod reading;
 mod snapshot_take;
+mod swap;
 mod w2;
 
 use std::collections::{HashMap, HashSet};
@@ -551,6 +552,66 @@ pub struct EngineHandle {
     engine: &'static str,
     /// 低遅延で足す、同じエンジンの手（`Helpers`。DeepL・Azure だけ）
     helpers: Option<Helpers>,
+    refused: Arc<Refused>,
+}
+
+/// サービスに断られたままの理由（鍵が違う・使用量の上限。操作パネルに出す）。訳が 1 つ届けば消える。エンジンごとに持つので、
+/// エンジンか鍵を替えれば消え、前のエンジンに遅れて届いた返事も混ざらない。
+#[derive(Default)]
+struct Refused(Mutex<Answers>);
+
+/// サービスからの返事の続き具合。
+#[derive(Default)]
+struct Answers {
+    /// 最後に訳が届いた時刻
+    ok: Option<Instant>,
+    /// それから断られている様子
+    refusing: Option<Refusing>,
+}
+
+#[derive(Clone, Copy)]
+struct Refusing {
+    refusal: engine::Refusal,
+    /// 断られ始めた時刻（最初に断られた依頼を頼んだとき。その途中で訳が届いていれば、届いたとき）
+    from: Instant,
+    /// 最後に断られた時刻
+    last: Instant,
+}
+
+/// 送りすぎ（`Refusal::Rate`）は混んでいるだけのこともあるので、訳が 1 つも来ないまま、これだけ続いたら出す。
+/// 頼み直すまでの間（`BACKOFF`）より短くして、頼み直しても断られたら出るようにする
+const RATE_LASTS: Duration = Duration::from_secs(4);
+
+/// 送りすぎを、最後に断られてから出しておく長さ。上限は 1 分ごとに戻るが、訳す窓が無くなると次の訳が来ず、出たままになる
+const RATE_HOLD: Duration = Duration::from_secs(60);
+
+impl Refused {
+    /// `from` に頼んだ依頼が、`now` に断られた。
+    fn refuse(&self, refusal: engine::Refusal, from: Instant, now: Instant) {
+        use engine::Refusal::Rate;
+        let Ok(mut answers) = self.0.lock() else { return };
+        let from = answers.ok.map_or(from, |ok| ok.max(from));
+        answers.refusing = Some(match answers.refusing {
+            // 鍵や今月分の上限は、そのあとの 429 で直ったことにはならない
+            Some(old) if refusal == Rate && old.refusal != Rate => old,
+            Some(old) if refusal == Rate && now.duration_since(old.last) < RATE_HOLD => Refusing { last: now, ..old },
+            _ => Refusing { refusal, from, last: now },
+        });
+    }
+
+    /// `now` に訳が届いた。
+    fn clear(&self, now: Instant) {
+        if let Ok(mut answers) = self.0.lock() {
+            *answers = Answers { ok: Some(now), refusing: None };
+        }
+    }
+
+    /// 時刻 `now` に出しておく理由。
+    fn at(&self, now: Instant) -> Option<engine::Refusal> {
+        let r = self.0.lock().ok()?.refusing?;
+        let lasts = r.last.duration_since(r.from) >= RATE_LASTS && now.duration_since(r.last) < RATE_HOLD;
+        (r.refusal != engine::Refusal::Rate || lasts).then_some(r.refusal)
+    }
 }
 
 /// エンジンを作る手順（足す手の分だけ、何度でも作る）。
@@ -565,6 +626,7 @@ struct Helpers {
     rx: Arc<Mutex<mpsc::Receiver<Job>>>,
     make: MakeEngine,
     running: Arc<std::sync::atomic::AtomicUsize>,
+    refused: Arc<Refused>,
 }
 
 impl Helpers {
@@ -580,6 +642,7 @@ impl Helpers {
                 continue;
             }
             let (rx, make, running) = (self.rx.clone(), self.make.clone(), self.running.clone());
+            let refused = self.refused.clone();
             let spawned = std::thread::Builder::new().name("kasane-translator-more".into()).spawn(move || {
                 if let Ok(mut engine) = make() {
                     // 受け口を、依頼を受け取るまでだけ借りる（訳しているあいだは、ほかの手が受け取れる）。低遅延を
@@ -596,7 +659,7 @@ impl Helpers {
                                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             }
                         };
-                        serve(&mut *engine, job);
+                        serve(&mut *engine, job, &refused);
                     }
                 }
                 running.fetch_sub(1, Ordering::AcqRel);
@@ -650,6 +713,8 @@ impl Translator {
         let rx = Arc::new(Mutex::new(rx));
         let (ready_tx, ready_rx) = mpsc::channel();
         let (first_rx, first_make) = (rx.clone(), make.clone());
+        let refused = Arc::<Refused>::default();
+        let first_refused = refused.clone();
         std::thread::Builder::new()
             .name("kasane-translator".into())
             .spawn(move || {
@@ -665,13 +730,13 @@ impl Translator {
                 };
                 // 受け口を、依頼を受け取るまでだけ借りる（低遅延で足した手と分け合う。`Helpers`）
                 while let Some(job) = first_rx.lock().ok().and_then(|rx| rx.recv().ok()) {
-                    serve(&mut *engine, job);
+                    serve(&mut *engine, job, &first_refused);
                 }
             })
             .map_err(|e| e.to_string())?;
         let engine = ready_rx.recv().map_err(|_| "翻訳のスレッドが起動しませんでした".to_string())??;
-        let helpers = parallel.then(|| Helpers { rx, make, running: Arc::default() });
-        Ok(EngineHandle { tx, engine, helpers })
+        let helpers = parallel.then(|| Helpers { rx, make, running: Arc::default(), refused: refused.clone() });
+        Ok(EngineHandle { tx, engine, helpers, refused })
     }
 
     /// エンジンを差し替える。前のエンジンは、受けている依頼を終えてから止まる。
@@ -684,6 +749,11 @@ impl Translator {
     /// いまのエンジンの名前。
     pub fn engine(&self) -> &'static str {
         self.inner.lock().map(|i| i.engine).unwrap_or("?")
+    }
+
+    /// いまのエンジンがサービスに断られたままなら、その理由（操作パネルに出す文）。
+    pub fn refused(&self) -> Option<&'static str> {
+        self.inner.lock().ok()?.refused.at(Instant::now()).map(engine::Refusal::message)
     }
 
     /// 依頼を送る。送れたら、受けたエンジンの名前（読み手が、訳を翻訳メモリに入れる段階に使う）。
@@ -746,14 +816,18 @@ impl Translator {
     }
 }
 
-/// 依頼 1 つを訳して、届いた訳と終わりを読み手に返す（翻訳のスレッド・足した手）。
-fn serve(engine: &mut dyn engine::Engine, job: Job) {
+/// 依頼 1 つを訳して、届いた訳と終わりを読み手に返す（翻訳のスレッド・足した手）。断られたか訳せたかを `refused` に残す。
+fn serve(engine: &mut dyn engine::Engine, job: Job, refused: &Refused) {
     let (gen, reply) = (job.gen, job.reply.clone());
+    let from = Instant::now();
     // 数を落とした・変えた訳（読み手は描かない）は、すぐには送らず、数を目印にして訳し直す
     let mut dropped: Vec<(u32, String)> = Vec::new();
     let source = |id: u32| job.req.blocks.iter().find(|b| b.id == id && !b.ctx).map(|b| b.text.as_str());
     // 名前を知らない軽いエンジンの訳は、名前を用語帳の訳にそろえる（tl::terms。名前を落とした訳は目印で訳し直す）
     let result = engine::translate_with_terms(engine, &job.req, true, &mut |ids, ja, draft| {
+        if !draft {
+            refused.clear(Instant::now());
+        }
         if let ([id], false) = (ids, draft) {
             if source(*id).is_some_and(|src| !jastyle::numbers_kept(src, ja)) {
                 dropped.push((*id, ja.to_string()));
@@ -762,11 +836,15 @@ fn serve(engine: &mut dyn engine::Engine, job: Job) {
         }
         let _ = reply.send(ReaderMsg::Entry { gen, ids: ids.to_vec(), ja: ja.to_string(), draft });
     });
+    // 一時の失敗（時間切れ・通信の途切れ）では変えない
+    if let Err(engine::Failure { refusal: Some(refusal), .. }) = result {
+        refused.refuse(refusal, from, Instant::now());
+    }
     for (id, ja) in retry_numbers(engine, &job.req, dropped) {
         let _ = reply.send(ReaderMsg::Entry { gen, ids: vec![id], ja, draft: false });
     }
     job.finished.store(true, std::sync::atomic::Ordering::Release);
-    let _ = reply.send(ReaderMsg::Done { gen, error: result.err() });
+    let _ = reply.send(ReaderMsg::Done { gen, error: result.err().map(|e| e.text) });
 }
 
 /// 数を落とした・変えた訳（`dropped`: 番号と訳）を、数を目印（X1…）にした文で訳し直し、目印を数に戻す。戻して数が
@@ -7531,6 +7609,8 @@ pub struct AlignCount {
     pub dropped: usize,
     /// 穴埋めした区間
     pub filled: usize,
+    /// 判定器が R1 の側へ替えた区間（設定 `choose_reading`）
+    pub chosen: usize,
     /// 合った語の位置合わせ（R1 の列）: R1 の字の真ん中と OCR の箱の真ん中のずれの中央値（片寄り）と、字ごとの、語の
     /// 箱の外へのはみ出しの 9 割の点
     pub pos_p50: f32,
@@ -7957,6 +8037,36 @@ fn r1_words(
     words
 }
 
+/// 穴埋めの語のうち、OCR の行の語と語の間で読み落とした物（「turret side walls」の「side」）を、その行の語の並び
+/// `revised` に入れる（別の行にすると、つなぐときに行の終わりに付き、語の順が崩れる）。行の外の語を返す。
+/// 入れた語は終わりに足すだけにする: OCR の 1 行に K2 の行が 2 本以上乗ると、次の行が覚えている語の番号で直すので、
+/// ここで並べ替えると別の語を直す。並べるのは、K2 の行を全部見た後に 1 回（`in_reading_order`）。
+fn fill_lines(read: &[ocr::Line], revised: &mut [Vec<ocr::Word>], words: Vec<ocr::Word>) -> Vec<ocr::Word> {
+    let mut outside = Vec::new();
+    for w in words {
+        let cx = w.rect.x + w.rect.w / 2;
+        let host = read.iter().enumerate().find(|(i, o)| {
+            let v = (o.rect.y + o.rect.h).min(w.rect.y + w.rect.h) - o.rect.y.max(w.rect.y);
+            let ws = &revised[*i];
+            v * 10 >= o.rect.h.min(w.rect.h) * 6
+                && ws.iter().any(|f| f.rect.x < cx)
+                && ws.iter().any(|l| l.rect.x + l.rect.w > cx)
+        });
+        match host {
+            Some((i, _)) => revised[i].push(w),
+            None => outside.push(w),
+        }
+    }
+    outside
+}
+
+/// 語を入れた行（元の `words` より語の増えた行）の語を、左から並べる。
+fn in_reading_order(words: &[Vec<ocr::Word>], revised: &mut [Vec<ocr::Word>]) {
+    for (_, r) in words.iter().zip(revised).filter(|(w, r)| r.len() > w.len()) {
+        r.sort_by_key(|w| w.rect.x);
+    }
+}
+
 /// R1 だけで読んだ語（`r1_words`）を、語の間に面の境目がある所で別の札（OCR の行と同じ形）に切る（設計 wave3 §1.1。
 /// K2 がタブ 3 つを 1 本の行に見つけ、R1 が「Game Controls Multiplayer」と読んだ）。
 fn r1_labels(px: &[u8], pw: usize, words: Vec<ocr::Word>) -> Vec<ocr::Line> {
@@ -8022,6 +8132,7 @@ pub fn k2_reread_with(
 ) -> Option<K2Read> {
     use crate::k2::decode::Script;
     let started = Instant::now();
+    let choose = crate::panel::choose_reading();
     let pw = area.w as usize;
     let detected = match detected {
         Some(d) => d,
@@ -8151,11 +8262,11 @@ pub fn k2_reread_with(
         let key = line_key(px, pw, &rl);
         let soft = soft_key(&rl, &on.iter().map(|(_, _, w)| *w).collect::<Vec<_>>());
         // 画素が同じ行は前の読み。画素は違っても、前に全部合った行で OCR が同じ語を読んだら、前の読みをずらして使う
-        let reading = memo.cache.get(&key).cloned().or_else(|| {
+        let reading = memo.cache.get(&key).and_then(|r| swap::kept(r, choose)).or_else(|| {
             if memo.rechecks.iter().any(|r| overlaps(*r, core)) { return None; }
             let (r, x0) = memo.agreed_lines.get(&soft).filter(|_| !on.is_empty())?;
             let dx = rl.baseline[0][0] - x0;
-            Some(crate::k2::Reading { xs: r.xs.iter().map(|x| x + dx).collect(), ..r.clone() })
+            Some(crate::k2::Reading { xs: r.xs.iter().map(|x| x + dx).collect(), ..swap::kept(r, choose)? })
         });
         todo.push(Todo { line: *l, core, on, number, align, missed, reading, key, soft });
     }
@@ -8207,7 +8318,7 @@ pub fn k2_reread_with(
             if let Some((mut check, lookalike, value)) = d.number.take() {
                 if let Some(r) = &d.reading {
                     check.verdict = compare_numbers(&check.ocr, lookalike, r);
-                    check.r1 = Some(r.clone());
+                    check.r1 = Some(r.without_logits());
                 } else if value && !r1_down {
                     continue; // 数と単位だけの行で、枠が足りずに読まなかった: 確かめない（OCR の読みのまま）
                 }
@@ -8273,7 +8384,7 @@ pub fn k2_reread_with(
     let mut agreed_lines = HashMap::new();
     let previous_digits = std::mem::take(&mut memo.edited_digits);
     for (d, call) in todo.iter().zip(calls) {
-        let Some((calls, holes)) = call else { continue };
+        let Some((calls, mut holes)) = call else { continue };
         if !calls.is_empty() && holes.is_empty() && calls.iter().all(|c| *c == WordCall::Agreed) {
             let r = d.reading.clone().expect("aligned lines have a reading");
             agreed_lines.insert(d.soft, (r, d.line.baseline_window[0][0]));
@@ -8407,36 +8518,24 @@ pub fn k2_reread_with(
                     words: unsure_numbers,
                     verdict: NumberVerdict::Unsure,
                     ocr: d.on.iter().map(|(_, _, w)| w.text.as_str()).collect::<Vec<_>>().join(" "),
-                    r1: Some(r.clone()),
+                    r1: Some(r.without_logits()),
                 }),
             }
+        }
+        // 判定器: 直した語と R1 の読みの違いのうち、R1 の方がよい区間を替える
+        if choose {
+            count_align.chosen += swap::choose_words(
+                &mut revised, &mut holes, &d.on, r, d.line.x_height_window, d.line.baseline_window, &d.core,
+            );
         }
         // 穴埋めの語も OCR の箱と同じ形にして、面の境目で切る（K2 の行の高さの箱は、つないだ切れ端の箱を縦に広げ、
         // 面の境目を札の外の縁で見ることになる）
         let xclip = (d.core.x as f32, (d.core.x + d.core.w) as f32);
         for (_, _, _, range) in holes {
             let words = r1_words(r, range, d.line.x_height_window, d.line.baseline_window, xclip);
-            // OCR の行の語と語の間で読み落とした語（「turret side walls」の「side」）は、その行の語の並びに x の順で
-            // 入れる（別の行にすると、つなぐときに行の終わりに付き、語の順が崩れる）。行の外の語は、前のとおり別の行
-            let mut outside_line = Vec::new();
-            for w in words {
-                let cx = w.rect.x + w.rect.w / 2;
-                let host = read.iter().enumerate().find(|(i, o)| {
-                    let v = (o.rect.y + o.rect.h).min(w.rect.y + w.rect.h) - o.rect.y.max(w.rect.y);
-                    let ws = &revised[*i];
-                    v * 10 >= o.rect.h.min(w.rect.h) * 6
-                        && ws.first().is_some_and(|f| f.rect.x < cx)
-                        && ws.last().is_some_and(|l| l.rect.x + l.rect.w > cx)
-                });
-                match host {
-                    Some((i, _)) => {
-                        revised[i].push(w);
-                        revised[i].sort_by_key(|w| w.rect.x);
-                        count_align.filled += 1;
-                    }
-                    None => outside_line.push(w),
-                }
-            }
+            let asked = words.len();
+            let outside_line = fill_lines(read, &mut revised, words);
+            count_align.filled += asked - outside_line.len();
             let lines = r1_labels(px, pw, outside_line);
             count_align.filled += usize::from(!lines.is_empty());
             extra.extend(lines.into_iter().map(|mut l| {
@@ -8446,6 +8545,7 @@ pub fn k2_reread_with(
         }
     }
     memo.agreed_lines = agreed_lines;
+    in_reading_order(words, &mut revised);
     // 位置合わせ: 片寄り（R1 の字の真ん中 − OCR の箱の真ん中の中央値。CTC は字の左寄りで字を出すので、ふつう負）と、
     // そこからのばらつきの 9 割の点（R1 の列）
     let pick = |v: &mut Vec<f32>, q: f32| {
@@ -8519,7 +8619,7 @@ pub fn k2_reread_with(
     let detail = format!(
         "tiles={} tile={}x{} npu_ms={:.0} decode_ms={:.1} lines={} latin={} japanese={} other={} missed={missed} r1={by_r1} \
          r1_lines={} r1_cached={cached} r1_ms={r1_ms:.1} reread={} aligned={} agreed={} differed={} took_r1={} by_dict={} \
-         ja_r1={} no_r1={} dropped={} filled={} number_missed={number_missed} pos_bias={:.2} pos_out90={:.2} pos_out_max={out_max:.2} dict={} numbers={} sure={} unsure={} unread={} ms={:.0}",
+         ja_r1={} no_r1={} dropped={} filled={} chosen={} number_missed={number_missed} pos_bias={:.2} pos_out90={:.2} pos_out_max={out_max:.2} dict={} numbers={} sure={} unsure={} unread={} ms={:.0}",
         t.tiles,
         t.tile.0,
         t.tile.1,
@@ -8540,6 +8640,7 @@ pub fn k2_reread_with(
         c.no_r1,
         c.dropped,
         c.filled,
+        c.chosen,
         c.pos_p50,
         c.pos_p90,
         memo.agreed.len(),
@@ -10514,6 +10615,188 @@ mod tests {
         assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    /// 試験が告げた結果を、依頼ごとに 1 つずつ返すエンジン（`Ok` なら訳を 1 つ届ける）。告げるまでは、訳している途中
+    struct Told(mpsc::Receiver<Result<(), engine::Failure>>);
+
+    impl engine::Engine for Told {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn translate(
+            &mut self,
+            req: &engine::Request,
+            on: &mut dyn FnMut(&[u32], &str, bool),
+        ) -> Result<(), engine::Failure> {
+            let told = self.0.recv_timeout(Duration::from_secs(5)).expect("試験が結果を告げる");
+            if told.is_ok() {
+                on(&[req.blocks[0].id], "訳", false);
+            }
+            told
+        }
+    }
+
+    fn told_engine() -> (Sender<Result<(), engine::Failure>>, EngineHandle) {
+        let (tell, told) = mpsc::channel();
+        let told = Mutex::new(Some(told));
+        let make: MakeEngine = Arc::new(move || {
+            let told = told.lock().unwrap().take().expect("作るのは 1 度だけ");
+            Ok(Box::new(Told(told)) as Box<dyn engine::Engine>)
+        });
+        (tell, Translator::spawn_with(make, false).unwrap())
+    }
+
+    fn ask_for(text: &str) -> engine::Request {
+        let block = engine::ReqBlock { id: 1, role: "text", text: text.into(), max: None, ctx: false, ja: None };
+        engine::Request {
+            process: "a.exe".into(),
+            title: String::new(),
+            kind: "desktop",
+            blocks: vec![block],
+            context: false,
+            source: crate::lang::Source::En,
+            terms: Vec::new(),
+        }
+    }
+
+    fn refuse(refusal: engine::Refusal) -> Result<(), engine::Failure> {
+        Err(engine::Failure { text: "断られた".into(), refusal: Some(refusal) })
+    }
+
+    #[test]
+    fn a_refusal_stays_until_a_translation_arrives() {
+        let (tell, handle) = told_engine();
+        let translator = Translator::with(handle);
+        let after = |result: Result<(), engine::Failure>| {
+            tell.send(result).unwrap();
+            let _ = translator.translate_wait(ask_for("Save"));
+            translator.refused()
+        };
+        assert_eq!(after(Err("応答がありません".into())), None, "通信の途切れは、断りではない");
+        let key = Some(engine::Refusal::Key.message());
+        assert_eq!(after(refuse(engine::Refusal::Key)), key);
+        assert_eq!(after(Err("応答がありません".into())), key, "あとの途切れで、断られた理由を忘れない");
+        assert_eq!(after(Ok(())), None, "訳が 1 つ届いた");
+    }
+
+    /// 数を落とした訳は、読み手に届けずに訳し直す。それでも、サービスは断っていない
+    #[test]
+    fn a_translation_without_its_number_still_ends_the_refusal() {
+        let (tell, handle) = told_engine();
+        let translator = Translator::with(handle);
+        tell.send(refuse(engine::Refusal::Quota)).unwrap();
+        let _ = translator.translate_wait(ask_for("Save 5 files"));
+        assert_eq!(translator.refused(), Some(engine::Refusal::Quota.message()));
+        for _ in ["訳", "訳し直し"] {
+            tell.send(Ok(())).unwrap();
+        }
+        translator.translate_wait(ask_for("Save 5 files")).unwrap();
+        assert_eq!(translator.refused(), None);
+    }
+
+    #[test]
+    fn a_new_engine_or_key_starts_without_the_old_refusal() {
+        let (tell, old) = told_engine();
+        let translator = Translator::with(old);
+        tell.send(refuse(engine::Refusal::Key)).unwrap();
+        let _ = translator.translate_wait(ask_for("Save"));
+        assert!(translator.refused().is_some());
+        // 前のエンジンが訳している途中で差し替える（鍵を入れ直したときも、作り直して差し替える: main.rs の reload_engine）
+        let (reply, late) = mpsc::channel();
+        translator.submit(Job { req: ask_for("Open"), gen: 2, reply, finished: Arc::default() }).unwrap();
+        let (_tell_new, new) = told_engine();
+        translator.replace(new);
+        assert_eq!(translator.refused(), None);
+        tell.send(refuse(engine::Refusal::Key)).unwrap();
+        let done = late.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(done, Ok(ReaderMsg::Done { gen: 2, error: Some(_) })));
+        assert_eq!(translator.refused(), None, "前のエンジンに遅れて届いた断りは、いまのエンジンの物ではない");
+    }
+
+    /// 送りすぎ（429）は、混んでいるだけのこともある。1 度では出さず、訳が 1 つも来ないまま続いたら出す
+    #[test]
+    fn too_many_requests_is_told_only_when_it_goes_on() {
+        let (refused, start) = (Refused::default(), Instant::now());
+        let at = |secs: f32| start + Duration::from_secs_f32(secs);
+        let rate = Some(engine::Refusal::Rate);
+        // 1 回で返す DeepL: 5 秒あけて（BACKOFF）頼み直しても、まだ断られた
+        refused.refuse(engine::Refusal::Rate, at(0.0), at(0.2));
+        refused.refuse(engine::Refusal::Rate, at(0.1), at(0.4));
+        assert_eq!(refused.at(at(4.9)), None, "ほとんど同時に頼んだ 2 つが断られただけ");
+        refused.refuse(engine::Refusal::Rate, at(5.2), at(5.4));
+        assert_eq!(refused.at(at(5.4)), rate);
+        // 訳が届いたら、数え直す
+        refused.clear(at(7.0));
+        refused.refuse(engine::Refusal::Rate, at(8.0), at(8.2));
+        assert_eq!(refused.at(at(8.2)), None);
+        // 自分で間をあけて送り直す Azure・Sarashina: 1 つの依頼の間に続いた
+        refused.clear(at(9.0));
+        refused.refuse(engine::Refusal::Rate, at(10.0), at(16.4));
+        assert_eq!(refused.at(at(16.4)), rate);
+        // 鍵と今月分は、待っても変わらないので、すぐ出す
+        for refusal in [engine::Refusal::Key, engine::Refusal::Quota] {
+            refused.refuse(refusal, at(20.0), at(20.2));
+            assert_eq!(refused.at(at(20.2)), Some(refusal));
+        }
+    }
+
+    /// 長い依頼の途中まで訳が届いていて、最後に 1 度だけ断られたのは、続いたうちに入らない
+    #[test]
+    fn a_translation_in_the_middle_of_a_request_starts_the_count_again() {
+        let (refused, start) = (Refused::default(), Instant::now());
+        let at = |secs: f32| start + Duration::from_secs_f32(secs);
+        refused.clear(at(6.0));
+        refused.refuse(engine::Refusal::Rate, at(0.0), at(6.2));
+        assert_eq!(refused.at(at(6.2)), None);
+        refused.refuse(engine::Refusal::Rate, at(11.2), at(11.4));
+        assert_eq!(refused.at(at(11.4)), Some(engine::Refusal::Rate));
+    }
+
+    /// 鍵が違うと分かったあとの 429 は、鍵が通った印ではない
+    #[test]
+    fn too_many_requests_does_not_hide_a_bad_key() {
+        let (refused, start) = (Refused::default(), Instant::now());
+        let at = |secs: f32| start + Duration::from_secs_f32(secs);
+        for refusal in [engine::Refusal::Key, engine::Refusal::Quota] {
+            refused.refuse(refusal, at(0.0), at(0.2));
+            for t in [5.0, 10.0, 15.0] {
+                refused.refuse(engine::Refusal::Rate, at(t), at(t + 0.2));
+                assert_eq!(refused.at(at(t + 0.2)), Some(refusal));
+            }
+        }
+    }
+
+    /// 訳す窓が無くなると、次の訳も来ない。1 分ごとに戻る上限を、いつまでも出しておかない
+    #[test]
+    fn too_many_requests_is_forgotten_after_a_minute() {
+        let (refused, start) = (Refused::default(), Instant::now());
+        let at = |secs: f32| start + Duration::from_secs_f32(secs);
+        refused.refuse(engine::Refusal::Rate, at(0.0), at(10.0));
+        assert_eq!(refused.at(at(69.0)), Some(engine::Refusal::Rate));
+        assert_eq!(refused.at(at(70.0)), None);
+        refused.refuse(engine::Refusal::Rate, at(600.0), at(600.2));
+        assert_eq!(refused.at(at(600.2)), None, "前に断られたときの続きではない");
+        refused.refuse(engine::Refusal::Quota, at(700.0), at(700.2));
+        assert_eq!(refused.at(at(7000.0)), Some(engine::Refusal::Quota), "今月分は、1 分では戻らない");
+    }
+
+    /// 1 つの依頼の中で送り直していた間（Azure・Sarashina）も、断られていた長さに数える
+    #[test]
+    fn the_time_spent_inside_a_request_counts() {
+        let (tell, handle) = told_engine();
+        let refused = handle.refused.clone();
+        let translator = Translator::with(handle);
+        let wait = Duration::from_millis(60);
+        let telling = std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            tell.send(refuse(engine::Refusal::Rate)).unwrap();
+        });
+        let _ = translator.translate_wait(ask_for("Save"));
+        telling.join().unwrap();
+        let r = refused.0.lock().unwrap().refusing.expect("断られた");
+        assert!(r.last.duration_since(r.from) >= wait, "{:?}", r.last.duration_since(r.from));
+    }
+
     /// 画面が止まると絵が届かない。次の絵が来るはずの頃を過ぎたら、止まったと決める
     #[test]
     fn silence_after_a_move_means_it_stopped() {
@@ -11521,6 +11804,7 @@ mod tests {
             conf: vec![conf; n],
             runs: 1,
             xs: (0..n).map(|i| x0 + i as f32 * pitch).collect(),
+            logits: None,
         }
     }
 
@@ -11552,6 +11836,25 @@ mod tests {
         let ws: Vec<&ocr::Word> = words.iter().collect();
         let (calls, _) = align_line(&ws, &r, 10.0, (95.0, 220.0), &[], &|_| false, &|_| false);
         assert_eq!(calls, [WordCall::Agreed, WordCall::Agreed]);
+    }
+
+    #[test]
+    fn a_filled_word_keeps_the_places_of_the_words_already_read() {
+        // OCR の 1 行「turret walls Armour 90 mm」に K2 の行が 2 本（左の「turret side walls」と右の「Armour 90 mm」）乗る。
+        // 左の行で「side」を入れても、右の行が覚えている語の番号（2 = Armour）は変わらない
+        let read = [ocr::Line { text: "turret walls Armour 90 mm".into(), rect: Rect { x: 100, y: 100, w: 400, h: 20 } }];
+        let words = vec![vec![word_at("turret", 100, 10), word_at("walls", 220, 10), word_at("Armour", 350, 10)]];
+        let mut revised = words.clone();
+        let outside = fill_lines(&read, &mut revised, vec![word_at("side", 170, 10), word_at("far", 900, 10)]);
+        assert_eq!(outside.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["far"]);
+        assert_eq!((revised[0][1].text.as_str(), revised[0][2].text.as_str()), ("walls", "Armour"));
+        // 入れた語の後でも、行の中と外を同じに見分ける（終わりの語が、行のいちばん右とは限らない）
+        let outside = fill_lines(&read, &mut revised, vec![word_at("the", 300, 10)]);
+        assert!(outside.is_empty(), "{outside:?}");
+        // 全部の行を見た後に、左から並べる
+        in_reading_order(&words, &mut revised);
+        let line: Vec<&str> = revised[0].iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(line, ["turret", "side", "walls", "the", "Armour"]);
     }
 
     #[test]
@@ -11697,7 +12000,7 @@ mod tests {
                 xs.push((wd.rect.x + wd.rect.w) as f32 + 4.0);
             }
         }
-        let r = crate::k2::Reading { conf: vec![0.99; xs.len()], runs: 1, xs, text };
+        let r = crate::k2::Reading { conf: vec![0.99; xs.len()], runs: 1, xs, text, logits: None };
         let words = r1_words(&r, 0..r.xs.len(), 12.0, [[0.0, 41.0], [640.0, 41.0]], (0.0, 640.0));
         let labels = r1_labels(&px, w, words);
         let texts: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();

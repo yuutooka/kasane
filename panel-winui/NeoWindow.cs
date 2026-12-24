@@ -11,6 +11,7 @@ using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Graphics;
+using Windows.System.Power;
 using Color = Windows.UI.Color;
 
 namespace Kasane.Panel;
@@ -18,28 +19,30 @@ namespace Kasane.Panel;
 /// <summary>
 /// 試作の窓: いまのパネルとは別に、枠・題名の帯・中身を 1 つの画面にした窓。左の並びは無く、画面を押すと中が開き、もう一度押すと閉じる。
 /// ふだんは小さい窓で、中を開くと、左上はそのままに窓ごと右と下へ広がる（同じ絵のカメラが回り込むのと同じ速さで）。閉じると、また小さくたたまれる。
-/// 中身がまだ無い段を選ぶと、いまのパネルの頁を開く。開発者向けの「試作中のものを表示」を入れたときだけ、表現の試しの頁から開ける。
+/// 開発者向けの「試作中のものを表示」を入れたときだけ、表現の試しの頁から開ける。
 /// 確かめる用: --neo で、この窓だけを開く（--size は始まる場面の窓の大きさ、--open は中を開いたときの大きさ。どちらも 幅x高さ。KASANE_TEST_AT の画面に従う）。
 /// </summary>
 public sealed partial class NeoWindow : Window
 {
-    const double BarHeight = 40, Left = 24;
+    public const double BarHeight = 40;
+    const double Left = 24;
 
     readonly TextBlock _name = new() { Foreground = Neo.Ink, FontFamily = Neo.Word, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Margin = new Thickness(Left + 27, 0, 0, 1) };
-    readonly Rectangle _back = Box(2), _front = Box(6);
+    readonly Rectangle _back = Box(2), _middle = Box(4), _front = Box(6);
     readonly Button _mark;
     readonly Grid _bar;
     readonly StagePage _page = new();
     /// <summary>窓の中身。窓の大きさが変わっている間は、広いほうの大きさのまま動かさない。</summary>
     readonly Grid _root;
-    bool _opened, _near;
+    bool _near;
+    /// <summary>いる所の深さ（0 = はじめの画面、1 = 中を見る、2 = 選ぶ場面）。</summary>
+    int _deep;
 
-    public NeoWindow(Action<string> open, SizeInt32? size = null, PointInt32? at = null)
+    public NeoWindow(SizeInt32? size = null, PointInt32? at = null)
     {
         Title = "kasane";
         Grid.SetRowSpan(_page, 2);
-        _page.Chosen += open;
-        // 左上の印と、いまいる所の名前。押すと 1 つ手前へ戻る。2 枚の四角は、開いている間は離れ、閉じると重なる
+        // 左上の印と、いまいる所の名前。押すと 1 つ手前へ戻る。2 枚の四角は、中を開くと離れ、奥の場面へ入ると、もう 1 枚重なる
         _mark = new Button
         {
             Height = BarHeight, MinWidth = 44, HorizontalAlignment = HorizontalAlignment.Left, UseSystemFocusVisuals = true, FocusVisualMargin = new Thickness(3),
@@ -51,29 +54,31 @@ public sealed partial class NeoWindow : Window
         var keyed = false;
         _mark.GotFocus += (_, _) => { if (keyed = _mark.FocusState == FocusState.Keyboard) Near(true); };
         _mark.LostFocus += (_, _) => { if (keyed) Near(false); };
-        foreach (var box in new[] { _back, _front }) ElementCompositionPreview.SetIsTranslationEnabled(box, true);
+        foreach (var box in new[] { _back, _middle, _front }) ElementCompositionPreview.SetIsTranslationEnabled(box, true);
+        _middle.Opacity = 0;
         var bar = _bar = new Grid
         {
             Height = BarHeight, Background = new SolidColorBrush(Neo.White(0)),
             Children =
             {
-                new Grid { Width = 19, Height = 19, Margin = new Thickness(Left - 2, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Children = { _back, _front } },
+                new Grid { Width = 19, Height = 19, Margin = new Thickness(Left - 2, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Children = { _back, _middle, _front } },
                 _name, _mark,
             },
         };
         _page.Titled += (name, opened) =>
         {
-            (_opened, _near) = (opened, false);
+            (_deep, _near) = (!opened ? 0 : name == "kasane" ? 1 : 2, false);
             _name.FontSize = name == "kasane" ? 14 : 18;
             Cipher.To(_name, name);
             // 押せる幅は、決まったあとの字で測る（記号から決まる途中の字は、幅が違う）
             var word = new TextBlock { Text = name, FontFamily = _name.FontFamily, FontSize = _name.FontSize };
             word.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
             _mark.Width = Math.Ceiling(Left + 27 + word.DesiredSize.Width + 16);
-            AutomationProperties.SetName(_mark, opened ? $"{name}を閉じる" : "kasane の中を見る");
+            AutomationProperties.SetName(_mark, !opened ? "kasane の中を見る" : name == "kasane" ? "はじめの画面へ戻る" : $"{name}を閉じる");
             Spread();
             Reach();
         };
+        _page.Headed += Near;
         _page.Folded += Fold;
         _root = new Grid
         {
@@ -119,7 +124,15 @@ public sealed partial class NeoWindow : Window
         // 場面をゆっくり動かすのは、この窓が手前にある間だけ（試験の窓は手前に来ないので、いつも動かす。--stage-front なら、ふだんと同じ決まりで）
         var (testing, still) = (Environment.GetEnvironmentVariable("KASANE_TEST_AT") is not null && !given.Contains("--stage-front"), given.Contains("--stage-still"));
         Activated += (_, e) => Pulse.Run(!still && (testing || e.WindowActivationState != WindowActivationState.Deactivated));
-        Closed += (_, _) => Pulse.Run(false);
+        void Save() => Pulse.Save(PowerManager.EnergySaverStatus == EnergySaverStatus.On || given.Contains("--stage-save"));
+        void Saver(object? sender, object e) => DispatcherQueue.TryEnqueue(Save);
+        PowerManager.EnergySaverStatusChanged += Saver;
+        Save();
+        Closed += (_, _) =>
+        {
+            PowerManager.EnergySaverStatusChanged -= Saver;
+            Pulse.Run(false);
+        };
         if (testing) Pulse.Run(!still);
         Live.Sync();
     }
@@ -299,15 +312,18 @@ public sealed partial class NeoWindow : Window
     {
         if (_near == near) return;
         _near = near;
+        _page.Corner(near, _mark.Width);
         Spread();
     }
 
-    /// <summary>2 枚の四角の離れ具合。指している間は、押したあとの形へ少しだけ動く。</summary>
+    /// <summary>四角の離れ具合。指している間は、押したあとの形へ少しだけ動く（奥の場面では、いちばん手前の 1 枚が戻りかける）。</summary>
     void Spread()
     {
-        var away = _opened ? _near ? 0.4f : 1.9f : _near ? 1.1f : 0;
-        foreach (var (box, side) in new[] { (_back, -1), (_front, 1) })
-            foreach (var axis in new[] { "Translation.X", "Translation.Y" }) Motion.Slide(ElementCompositionPreview.GetElementVisual(box), axis, side * away, 260);
+        var (back, front, last) = (_deep, _near) switch { (0, false) => (0, 0, 1), (0, true) => (-1.1f, 1.1f, 1), (1, false) => (-1.9f, 1.9f, 1), (1, true) => (-0.4f, 0.4f, 1), (_, false) => (-3.4f, 3.4f, 1), _ => (-3.4f, 1.2f, 0.5f) };
+        foreach (var (box, to) in new[] { (_back, back), (_front, front) })
+            foreach (var axis in new[] { "Translation.X", "Translation.Y" }) Motion.Slide(ElementCompositionPreview.GetElementVisual(box), axis, to, 260);
+        Fade.To(_middle, _deep > 1 ? 1 : 0, 200);
+        Fade.To(_front, last, 200);
     }
 
     /// <summary>印の四角（重なる 2 枚で kasane）。</summary>

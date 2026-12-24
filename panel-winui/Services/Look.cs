@@ -782,6 +782,13 @@ public static class Prefs
         set => Change(p => p["pane_open"] = value);
     }
 
+    /// <summary>試作の窓で、始め方の見本をもう見せなくてよいか（1 度でも窓を訳せたら）。</summary>
+    public static bool Learned
+    {
+        get => Live.Bool(Read(), "learned", false);
+        set => Change(p => p["learned"] = value);
+    }
+
     /// <summary>試作の窓の、置いた場所（画面の画素）と、たたんだとき・開いたときの大きさ（DIP）。</summary>
     public static int[] Neo
     {

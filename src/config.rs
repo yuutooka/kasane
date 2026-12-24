@@ -56,6 +56,7 @@ const BOOL_KEYS: &[&str] = &[
     "stake_shadow",
     "stake_keep",
     "clean_reading",
+    "choose_reading",
     "read_while_moving",
     "auto_display_timing",
     "context",

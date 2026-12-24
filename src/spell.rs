@@ -33,15 +33,19 @@ static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 /// `word`（英字だけの 1 語）が英語の辞書にあるか。辞書が使えなければ None。全部大文字の語は小文字にして確かめる
 /// （綴りの確かめは、全部大文字の語を確かめずに正しいとみなすことがある: ロシア語の字を読んだ「BIIBHKOC」が通ってしまう）。
 pub fn known(word: &str) -> Option<bool> {
-    let w = if word.chars().any(|c| c.is_lowercase()) { word.to_string() } else { word.to_lowercase() };
+    if word.chars().any(|c| c.is_lowercase()) { known_as_is(word) } else { known_as_is(&word.to_lowercase()) }
+}
+
+/// `known` と同じだが、全部大文字の語もそのまま確かめる（判定器 `k2::choose` の特徴。学習のときと同じ引き方）。
+pub fn known_as_is(word: &str) -> Option<bool> {
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(&k) = cache.lock().ok()?.get(&w) {
+    if let Some(&k) = cache.lock().ok()?.get(word) {
         return Some(k);
     }
     let k = CHECKER.with(|c| {
         let c = c.as_ref()?;
         unsafe {
-            let errors = c.Check(&HSTRING::from(w.as_str())).ok()?;
+            let errors = c.Check(&HSTRING::from(word)).ok()?;
             let mut first = None;
             // 誤りがあれば S_OK と 1 件、無ければ S_FALSE
             Some(!(errors.Next(&mut first) == S_OK && first.is_some()))
@@ -51,7 +55,7 @@ pub fn known(word: &str) -> Option<bool> {
         if m.len() > 50_000 {
             m.clear();
         }
-        m.insert(w, k);
+        m.insert(word.to_string(), k);
     }
     Some(k)
 }

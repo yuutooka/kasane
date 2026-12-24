@@ -6,6 +6,7 @@
 //! タイルの大きさは 640x352 と 1280x704（同じ重み）から、窓を速く覆えるほうを選ぶ（開いたときに 1 回の時間を測る）。
 //! 同じ環境に R1（行を読むモデル。reader.rs）と W1（見る係。watcher.rs）も載せる。
 
+pub mod choose;
 // 復号は全部（部品・隔絶の面も）写して試験している。本体が今使うのは行だけ（部品・入れ物は段階 5）
 #[allow(dead_code)]
 pub mod decode;
@@ -16,7 +17,7 @@ pub mod watcher;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -368,9 +369,18 @@ pub struct Reading {
     pub runs: usize,
     /// 字ごとの位置: 窓の絵の座標の、行のベースラインの上の x（CTC の字が出た列から。`reader::decode`）。字と同じ数
     pub xs: Vec<f32>,
+    /// 判定器（`choose`）が使う、窓をつないだ logits（時刻 × 字。`reader::merged`）。設定 `choose_reading` が切のときの
+    /// 読みは None。字の数が判定器の物と違う R1 では空（判定器は何も替えない）
+    pub logits: Option<Arc<Vec<f32>>>,
 }
 
 impl Reading {
+    /// 覚えておくための写し（logits は大きいので持たない）
+    pub fn without_logits(&self) -> Self {
+        let Self { text, conf, runs, xs, logits: _ } = self;
+        Self { text: text.clone(), conf: conf.clone(), runs: *runs, xs: xs.clone(), logits: None }
+    }
+
     /// いちばん自信の無い字の確からしさ（字が無ければ 0）。
     pub fn min_conf(&self) -> f32 {
         self.conf.iter().copied().reduce(f32::min).unwrap_or(0.0)
@@ -491,7 +501,10 @@ impl Detector {
         }
         let (text, conf, cols) = reader::decode(&logits, &starts, classes, &self.charset);
         let xs = cols.into_iter().map(|c| reader::window_x(l.baseline, l.x_height, c)).collect();
-        Ok(Reading { text, conf, runs: starts.len(), xs })
+        let logits = crate::panel::choose_reading().then(|| {
+            Arc::new(if classes == choose::CLASSES { reader::merged(&logits, &starts, classes) } else { Vec::new() })
+        });
+        Ok(Reading { text, conf, runs: starts.len(), xs, logits })
     }
 
     /// W1 を読み込んだか。

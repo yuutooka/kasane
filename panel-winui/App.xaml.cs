@@ -15,6 +15,8 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         var given = Environment.GetCommandLineArgs().Skip(1).ToArray();
+        // 確かめるときは、ユーザーの入力先を奪わない（窓が手前にあるときの動きを見る --stage-front だけは別）
+        if (MainWindow.TestScreenAt() is not null && !given.Contains("--stage-front")) Quiet.Keep();
         // 確かめる用: 試作の窓だけを開く。頁を選んだら、いまのパネルをその頁で開く
         if ((given.Contains("--neo") || given.Contains("--overlay")) && Prefs.Trials)
         {
@@ -55,7 +57,7 @@ public partial class App : Application
     {
         if (_neo is null)
         {
-            _neo = new NeoWindow(OpenPage, size, MainWindow.TestScreenAt());
+            _neo = new NeoWindow(size, MainWindow.TestScreenAt());
             _neo.AppWindow.Closing += (window, e) =>
             {
                 e.Cancel = true;

@@ -1427,7 +1427,11 @@ impl App {
                     println!("読む言語: {}", new.source_lang.name());
                 }
                 // 言語・文中の採色・読み方は OCR 結果から作るため、現在の窓を読み直す。
-                if source_changed || inline_color_changed || new.clean_reading != old.clean_reading {
+                if source_changed
+                    || inline_color_changed
+                    || new.clean_reading != old.clean_reading
+                    || new.choose_reading != old.choose_reading
+                {
                     self.refresh_all();
                 }
             }
@@ -1513,7 +1517,9 @@ impl App {
                 None => note,
             })
             .collect();
-        let state = match (&self.switching, &self.engine_error) {
+        // 訳せない理由: エンジンを読み込めなかった、またはサービスに断られている（鍵・使用量の上限。短い決まった文）
+        let trouble = self.engine_error.clone().or_else(|| self.translator.refused().map(str::to_string));
+        let state = match (&self.switching, &trouble) {
             (Some(_), _) => "loading",
             (None, Some(_)) => "error",
             _ => "ready",
@@ -1526,7 +1532,7 @@ impl App {
             "state": state,
             "loading": self.switching.as_ref().map(|(n, _)| n.clone()),
             "mode": panel::mode().name(),
-            "message": self.engine_error.clone().unwrap_or_default(),
+            "message": trouble.unwrap_or_default(),
             "windows": windows,
             "read_notes": read_notes,
             "tm": self.tm.lock().map(|t| t.len()).unwrap_or(0),

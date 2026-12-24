@@ -166,6 +166,9 @@
                     <c:SettingRow Header="なぞった所だけ訳す（試験的）" Description="訳していない窓で、ボタンを押さずに字の上を左右に 2 往復ほどなぞると、その段落だけを訳します。もう一度なぞると消えます。">
                         <ToggleSwitch x:Name="Rub" />
                     </c:SettingRow>
+                    <c:SettingRow Header="読み取りの違いを見比べて選ぶ（試験的）" Description="2 つの文字認識で読みが違う所を見比べ、合っていそうな方を選びます。読み違いが減ります。「NPU で文字を検出する」が入のときに働きます。">
+                        <ToggleSwitch x:Name="ChooseReading" />
+                    </c:SettingRow>
                     <c:SettingRow Header="訳を出すタイミングを自動調整（試験的）" Description="文字送り中のセリフは少し待ち、読み終わった項目から訳を表示します。動いている間の読み取りと併用できます。">
                         <ToggleSwitch x:Name="AutoDisplayTiming" />
                     </c:SettingRow>

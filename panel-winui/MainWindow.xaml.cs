@@ -74,7 +74,7 @@ public sealed partial class MainWindow : Window
         // 配った形のスタートメニュー・インストールの終わりから: 本体が動いていなければ、いっしょに起動する
         if (_args.Contains("--starting")) HomePage.PreviewStarting(); // 起動を待つ見た目だけ（本体は起動しない）
         if (Arg("--sweep") is { } every) HomePage.PreviewSweep(int.Parse(every)); // 起動のボタンの切り替わりだけ（同じく）
-        if (_args.Contains("--start")) HomePage.StartIfStopped();
+        if (_args.Contains("--start")) Starter.StartIfStopped();
         Root.Loaded += (_, _) =>
         {
             if (Nav.SelectedItem is NavigationViewItem item) item.Focus(FocusState.Programmatic);
@@ -239,11 +239,11 @@ public sealed partial class MainWindow : Window
         if (HomePage.Starting) return;
         if (!Live.Running)
         {
-            HomePage.Start();
+            Starter.Start();
             return;
         }
         var stop = new MenuFlyoutItem { Text = "kasane を停止" };
-        stop.Click += (_, _) => Live.Send("quit");
+        stop.Click += (_, _) => Starter.Stop();
         new MenuFlyout { Items = { stop } }.ShowAt(StatusItem);
     }
 

@@ -118,6 +118,14 @@ public static class Motion
         timer.Start();
     }
 
+    /// <summary>同じ時計で待つ。</summary>
+    public static Task Wait(double ms)
+    {
+        var done = new TaskCompletionSource();
+        After(ms, done.SetResult);
+        return done.Task;
+    }
+
     static CompositionEasingFunction? _ease;
     static CompositionEasingFunction Ease => _ease ??= Tilt.Compositor.CreateCubicBezierEasingFunction(new Vector2(0.32f, 0f), new Vector2(0.08f, 1f));
 

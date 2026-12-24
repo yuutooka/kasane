@@ -124,16 +124,7 @@ pub fn decode(outs: &[Vec<f32>], starts: &[usize], classes: usize, charset: &[ch
     // 字ごとの、出た時刻の始めと終わり
     let mut span: Vec<(usize, usize)> = Vec::new();
     for t in 0..total {
-        // この時刻を受け持つ窓（窓の端からいちばん遠い物）
-        let pick = starts
-            .iter()
-            .zip(outs)
-            .filter_map(|(&s, o)| {
-                let k = t.checked_sub(s / STEP).filter(|k| *k < steps)?;
-                Some((k.min(steps - 1 - k), k, o))
-            })
-            .max_by_key(|(d, _, _)| *d);
-        let Some((_, k, o)) = pick else { continue };
+        let Some((k, o)) = window_at(outs, starts, t) else { continue };
         let logit = |c: usize| o[c * steps + k];
         let best = (0..classes).fold(0, |b, c| if logit(c) > logit(b) { c } else { b });
         let m = logit(best);
@@ -157,6 +148,27 @@ pub fn decode(outs: &[Vec<f32>], starts: &[usize], classes: usize, charset: &[ch
     }
     let cols = span.into_iter().map(|(a, b)| (a + b + 1) as f32 / 2.0 * STEP as f32).collect();
     (text, conf, cols)
+}
+
+/// 時刻 `t` を受け持つ窓（窓の端からいちばん遠い物）と、その窓の中の時刻
+fn window_at<'a>(outs: &'a [Vec<f32>], starts: &[usize], t: usize) -> Option<(usize, &'a Vec<f32>)> {
+    let steps = LINE_W / STEP;
+    let own = starts.iter().zip(outs).filter_map(|(&s, o)| {
+        let k = t.checked_sub(s / STEP).filter(|k| *k < steps)?;
+        Some((k.min(steps - 1 - k), k, o))
+    });
+    own.max_by_key(|(d, _, _)| *d).map(|(_, k, o)| (k, o))
+}
+
+/// 窓をつないだ logits（時刻 × 字）。時刻ごとの窓の選び方は `decode` と同じ。
+pub fn merged(outs: &[Vec<f32>], starts: &[usize], classes: usize) -> Vec<f32> {
+    let steps = LINE_W / STEP;
+    let total = starts.last().map_or(steps, |s| s / STEP + steps);
+    let mut out = Vec::with_capacity(total * classes);
+    for (k, o) in (0..total).filter_map(|t| window_at(outs, starts, t)) {
+        out.extend((0..classes).map(|c| o[c * steps + k]));
+    }
+    out
 }
 
 /// 正面に直した行の x（px）を、窓の絵の座標の、ベースラインの上の点の x に戻す（`rectify` の逆）。

@@ -16,13 +16,14 @@ public sealed class Cells
 {
     /// <summary>
     /// 入れ替わりの見せ方（見比べている。窓では L で替わる。KASANE_STAGE_TURN でも選べる）:
+    /// water 水面のように、矢印の動きから輪が広がり、色がその後ろを追いかける（Water）、
     /// first 色が戻るときはぱらぱら広がり、形どうしはその場でぱっと替わる、wave いつもぱらぱら広がる、short 短く控えめに、cut 動かさずにぱっと替わる。
     /// </summary>
-    public static readonly string[] Ways = ["first", "wave", "short", "cut"];
+    public static readonly string[] Ways = ["water", "first", "wave", "short", "cut"];
     public static string Way { get; set; } = Environment.GetEnvironmentVariable("KASANE_STAGE_TURN") is { Length: > 0 } given ? given : Ways[0];
 
     /// <summary>指した所のまわりに出る・窓いっぱいに広がる・形どうしが替わる、それぞれの長さ（ms）。</summary>
-    public static (double Near, double Wide, double Swap) Pace => Way switch { "wave" => (220, 520, 520), "short" => (110, 170, 170), "cut" => (0, 0, 0), _ => (220, 520, 0) };
+    public static (double Near, double Wide, double Swap) Pace => Way switch { "wave" or "water" => (220, 520, 520), "short" => (110, 170, 170), "cut" => (0, 0, 0), _ => (220, 520, 0) };
 
     /// <summary>全体に広がりきる段。段 0 は、どの升も替わっていない。</summary>
     public const int Last = 25;
@@ -32,8 +33,8 @@ public sealed class Cells
     /// <summary>型の中心から端までの升の数（どこから広がっても、画面の端に届く）。</summary>
     readonly int _nx, _ny;
 
-    /// <summary>地面の上で、色が流れ落ちる向き。中を見るときのカメラ（横へ 12 度回り込んで見下ろす）から見て、手前へまっすぐ下る（design/tools/make_scene.py と同じ）。</summary>
-    static readonly Vector2 Down = new(-MathF.Sin(12 * MathF.PI / 180), MathF.Cos(12 * MathF.PI / 180));
+    /// <summary>地面の上で、色が流れ落ちる向き。落ち始めたときの見え方に合わせる: 選ぶ場面も起動と停止も、正面から見ているので、まっすぐ下（design/tools/make_scene.py も同じ。中を見る間だけは、回り込んだカメラに合わせて斜め）。</summary>
+    static readonly Vector2 Down = new(0, 1);
 
     /// <summary>画面の升の数と、升の大きさ（絵の画素）。</summary>
     public int Across { get; }
@@ -158,6 +159,23 @@ public sealed class Cells
             n = (n ^ (n >> 13)) * 1274126177;
             return ((n ^ (n >> 16)) & 0xFFFF) / 65535f;
         }
+    }
+
+    /// <summary>
+    /// 升ごとに 1 つずつの、小さな四角い点の 1 列。from は、いちばん端の升の左上。
+    /// くり返す階調の筆（区切りの点と同じかき方）は使わない: 部品の間に挟むと、その部品の字と面に、後ろの絵が半分透けて重なる（2026-12-23、鍵の欄）。
+    /// </summary>
+    internal static ContainerVisual Row(Vector2 from, float length, bool down, float cell, byte light)
+    {
+        var (compositor, dot) = (Tilt.Compositor, Math.Max(1.5f, cell * 0.36f));
+        var (row, ink) = (compositor.CreateContainerVisual(), compositor.CreateColorBrush(Neo.White(light)));
+        for (var i = 0; i < (int)MathF.Round(length / cell); i++)
+        {
+            var one = compositor.CreateSpriteVisual();
+            (one.Brush, one.Size, one.Offset) = (ink, new Vector2(dot), new Vector3(from + new Vector2((cell - dot) / 2) + (down ? new Vector2(0, i * cell) : new Vector2(i * cell, 0)), 0));
+            row.Children.InsertAtTop(one);
+        }
+        return row;
     }
 
     /// <summary>白か透明かだけの、小さな絵（1 升が 1 画素の PNG を組み立てて読ませる）。</summary>

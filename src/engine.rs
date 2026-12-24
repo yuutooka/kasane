@@ -113,11 +113,67 @@ impl Request {
     }
 }
 
+/// 訳せなかった理由。
+#[derive(Clone, Debug)]
+pub struct Failure {
+    /// 本体の記録に出す文
+    pub text: String,
+    /// サービスに断られたのなら、その理由。`None` は一時の失敗（時間切れ・通信の途切れ・サービスの不調）で、頼み直せば訳が来る
+    pub refusal: Option<Refusal>,
+}
+
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self { text, refusal: None }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// サービスに断られた理由。鍵を直すか、待つか、エンジンを替えるまで訳が来ない物だけ（操作パネルに出す。pipeline の
+/// `Refused`）。返事の番号からの見分けは、関数の `refusal`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// 鍵が違う
+    Key,
+    /// 鍵かリージョンが違う（Azure は、どちらが違うかを言わない）
+    KeyOrRegion,
+    /// 接続元で断られた（Sarashina は日本の外・VPN から使えない）
+    Place,
+    /// 今月分の字数を使い切った
+    Quota,
+    /// 短い間に送れる量を超えた（混んでいるだけのこともあるので、続いたときだけ出す）
+    Rate,
+}
+
+impl Refusal {
+    /// 操作パネルに出す文。パネルは 30 字で折るので、それに収める。訳す文・鍵・サービスからの返事は入れない
+    pub fn message(self) -> &'static str {
+        match self {
+            Refusal::Key => "この API キーは使えません。入れ直してください",
+            Refusal::KeyOrRegion => "API キーかリージョンが違います。入れ直してください",
+            Refusal::Place => "接続元を断られました。VPN を切ると使えることがあります",
+            Refusal::Quota => "今月分の字数を使い切りました。ほかのエンジンを選べます",
+            Refusal::Rate => "短い間に送れる量を超えました。少し待つと、また訳します",
+        }
+    }
+}
+
 pub trait Engine: Send {
     fn name(&self) -> &'static str;
     /// 訳す。訳が 1 つ届くたびに `on(ids, ja, draft)` を呼ぶ（ids は束ねられたブロックの番号）。
     /// `draft` は下訳（速いエンジンの仮の訳。あとで同じ番号の確定の訳が届いて差し替わる）。
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String>;
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure>;
     /// 訳したあとで名前を用語帳の訳にそろえるか（`translate_with_terms`）: 名前を知らず、文脈も読めない軽いエンジン
     fn settles_names(&self) -> bool {
         false
@@ -135,7 +191,7 @@ pub fn translate_with_terms(
     req: &Request,
     retry: bool,
     on: &mut dyn FnMut(&[u32], &str, bool),
-) -> Result<Vec<(u32, bool)>, String> {
+) -> Result<Vec<(u32, bool)>, Failure> {
     use crate::tl::terms;
     if !engine.settles_names() || req.terms.is_empty() {
         return engine.translate(req, on).map(|_| Vec::new());
@@ -224,8 +280,8 @@ impl Engine for Unavailable {
         "none"
     }
 
-    fn translate(&mut self, _req: &Request, _on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
-        Err(self.0.clone())
+    fn translate(&mut self, _req: &Request, _on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
+        Err(self.0.clone().into())
     }
 }
 
@@ -252,7 +308,7 @@ impl Engine for Mock {
         "mock"
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
         // 開発用: 訳が届くまでの時間をまねる（`KASANE_MOCK_DELAY_MS`。エンジンの速さで追い方が変わるかを試す）
         if let Some(ms) = std::env::var("KASANE_MOCK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_millis(ms));
@@ -349,6 +405,34 @@ pub fn pseudo_ja(text: &str) -> String {
     out
 }
 
+// ---- ネットの翻訳サービス（DeepL・Sarashina・Azure） ----
+
+/// 200 でない返事が、断り（`Refusal`）かを見分ける。番号の意味は会社ごとに違う（各社の説明書、2026-12-24）:
+/// - DeepL: 403 は鍵、456 は今月分の字数、429 と 529 は送りすぎ
+/// - Azure: 401 と 403 は鍵かリージョン。403 でも本文の番号が 403001 なら、無料枠を使い切った。429 は送りすぎ
+/// - Sarashina: 401 は鍵、403 は接続元（日本の外・VPN）、429 は 1 分の回数
+fn refusal(service: &str, status: u32, body: &str) -> Option<Refusal> {
+    match (service, status) {
+        (_, 456) => Some(Refusal::Quota),
+        (_, 429 | 529) => Some(Refusal::Rate),
+        ("Azure", 401 | 403) => {
+            let reply: Value = serde_json::from_str(body).unwrap_or_default();
+            let code = &reply["error"]["code"];
+            Some(if *code == 403001 || *code == "403001" { Refusal::Quota } else { Refusal::KeyOrRegion })
+        }
+        ("Sarashina", 403) => Some(Refusal::Place),
+        (_, 401 | 403) => Some(Refusal::Key),
+        _ => None,
+    }
+}
+
+/// 200 でない返事を、失敗の理由にする。返事の本文は、鍵の一部や訳す文が入ることがあるので残さない。
+fn failure(service: &str, status: u32, body: &str) -> Failure {
+    let refusal = refusal(service, status, body);
+    let why = refusal.map_or(String::new(), |r| format!(": {}", r.message()));
+    Failure { text: format!("{service} がエラーを返しました（{status}）{why}"), refusal }
+}
+
 // ---- DeepL ----
 
 /// DeepL API。画面の文脈は説明文で渡す（行を並べるだけだと後ろの行が訳に混ざる: 調査 B）。
@@ -381,7 +465,7 @@ impl Engine for DeepL {
         "deepl"
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
         for (source, todo) in req.by_source() {
             self.translate_from(req, source, &todo, on)?;
         }
@@ -397,7 +481,7 @@ impl DeepL {
         source: crate::lang::Source,
         todo: &[&ReqBlock],
         on: &mut dyn FnMut(&[u32], &str, bool),
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
         if todo.is_empty() {
             return Ok(());
         }
@@ -437,10 +521,7 @@ impl DeepL {
         let (status, text) =
             net::post_json(self.host, "/v2/translate", &[("Authorization", auth.as_str())], &body.to_string())?;
         if status != 200 {
-            return Err(format!(
-                "DeepL がエラーを返しました（{status}）: {}",
-                text.chars().take(200).collect::<String>()
-            ));
+            return Err(failure("DeepL", status, &text));
         }
         let v: Value = serde_json::from_str(&text).map_err(|e| format!("DeepL の応答を読めません: {e}"))?;
         let list = v["translations"].as_array().ok_or("DeepL の応答に translations がありません")?;
@@ -513,7 +594,7 @@ impl Sarashina {
         self.sent.push_back(Instant::now());
     }
 
-    fn post(&mut self, text: &str, source: crate::lang::Source) -> Result<String, String> {
+    fn post(&mut self, text: &str, source: crate::lang::Source) -> Result<String, Failure> {
         let body = json!({ "text": text, "source_lang": source.code(), "target_lang": "ja" }).to_string();
         for _ in 0..3 {
             self.wait_turn();
@@ -531,15 +612,11 @@ impl Sarashina {
                 }
                 // ほかの所からも同じキーで送っていると、こちらの数え方より先に上限に届く
                 429 => std::thread::sleep(Duration::from_secs(5)),
-                _ => {
-                    return Err(format!(
-                        "Sarashina がエラーを返しました（{status}）: {}",
-                        resp.chars().take(200).collect::<String>()
-                    ))
-                }
+                _ => return Err(failure("Sarashina", status, &resp)),
             }
         }
-        Err("Sarashina の 1 分の回数の上限に届いています".into())
+        let text = "Sarashina の 1 分の回数の上限に届いています".into();
+        Err(Failure { text, refusal: Some(Refusal::Rate) })
     }
 }
 
@@ -547,9 +624,9 @@ impl Sarashina {
 fn sarashina_items(
     items: &[(u32, String)],
     source: crate::lang::Source,
-    post: &mut dyn FnMut(&str, crate::lang::Source) -> Result<String, String>,
+    post: &mut dyn FnMut(&str, crate::lang::Source) -> Result<String, Failure>,
     on: &mut dyn FnMut(&[u32], &str, bool),
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let joined = items.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
     let ja = post(&joined, source)?;
     if let [(id, _)] = items {
@@ -593,8 +670,8 @@ fn sarashina_among(
     around: &[String],
     items: &[(u32, String)],
     source: crate::lang::Source,
-    post: &mut dyn FnMut(&str, crate::lang::Source) -> Result<String, String>,
-) -> Result<Option<Vec<String>>, String> {
+    post: &mut dyn FnMut(&str, crate::lang::Source) -> Result<String, Failure>,
+) -> Result<Option<Vec<String>>, Failure> {
     let all: Vec<&str> = around.iter().chain(items.iter().map(|(_, t)| t)).map(String::as_str).collect();
     let ja = post(&all.join("\n\n"), source)?;
     let parts: Vec<&str> = ja.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
@@ -605,9 +682,9 @@ fn sarashina_among(
 /// 訳し済みのまわりの文があれば先に並べて送り、文脈にする（1 文だけだと「Close」が「閉じる」か「終値」か決まらない）。
 fn sarashina_translate(
     req: &Request,
-    post: &mut dyn FnMut(&str, crate::lang::Source) -> Result<String, String>,
+    post: &mut dyn FnMut(&str, crate::lang::Source) -> Result<String, Failure>,
     on: &mut dyn FnMut(&[u32], &str, bool),
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     for (source, todo) in req.by_source() {
         let items: Vec<(u32, String)> = todo
             .iter()
@@ -641,7 +718,7 @@ impl Engine for Sarashina {
         "sarashina"
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
         sarashina_translate(req, &mut |text, source| self.post(text, source), on)
     }
 }
@@ -694,7 +771,7 @@ impl Azure {
         Ok(Self { key, region })
     }
 
-    fn post(&self, texts: &[&str], source: crate::lang::Source) -> Result<Vec<String>, String> {
+    fn post(&self, texts: &[&str], source: crate::lang::Source) -> Result<Vec<String>, Failure> {
         let body = Value::Array(texts.iter().map(|t| json!({ "Text": t })).collect()).to_string();
         let headers =
             [("Ocp-Apim-Subscription-Key", self.key.as_str()), ("Ocp-Apim-Subscription-Region", self.region.as_str())];
@@ -712,15 +789,11 @@ impl Azure {
                 }
                 // 1 分あたりの字数の上限: 少し待ってからもう一度
                 429 => std::thread::sleep(Duration::from_secs(2)),
-                _ => {
-                    return Err(format!(
-                        "Azure がエラーを返しました（{status}）: {}",
-                        resp.chars().take(200).collect::<String>()
-                    ))
-                }
+                _ => return Err(failure("Azure", status, &resp)),
             }
         }
-        Err("Azure の字数の上限に届いています（しばらく待ってください）".into())
+        let text = "Azure の字数の上限に届いています（しばらく待ってください）".into();
+        Err(Failure { text, refusal: Some(Refusal::Rate) })
     }
 }
 
@@ -729,7 +802,7 @@ impl Engine for Azure {
         "azure"
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
         // ブロックの中の改行は空白にする（改行のまま送ると、行ごとに訳してつなぐので語順が崩れる:
         // 「設定を同期するにはサインインしてくださいデバイス間で。」）。元の言語ごとに送る（中国語の窓の英語のメニュー）
         for (source, blocks) in req.by_source() {
@@ -832,7 +905,7 @@ impl Claude {
         Ok(Running { child, stdin, lines, screens: 0 })
     }
 
-    fn send_screen(run: &mut Running, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+    fn send_screen(run: &mut Running, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
         let msg = json!({ "type": "user", "message": { "role": "user", "content": req.screen_json() } });
         writeln!(run.stdin, "{msg}")
             .and_then(|_| run.stdin.flush())
@@ -859,7 +932,7 @@ impl Claude {
                 }
                 Some("result") => {
                     return if ev["is_error"] == true {
-                        Err(format!("claude がエラーを返しました: {}", ev["result"].as_str().unwrap_or("")))
+                        Err(format!("claude がエラーを返しました: {}", ev["result"].as_str().unwrap_or("")).into())
                     } else {
                         Ok(())
                     };
@@ -875,7 +948,7 @@ impl Engine for Claude {
         "claude"
     }
 
-    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+    fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
         if self.proc.as_ref().is_none_or(|p| p.screens >= CLAUDE_SCREENS_PER_PROCESS) {
             if let Some(mut old) = self.proc.take() {
                 let _ = old.child.kill();
@@ -925,7 +998,7 @@ mod tests {
         fn settles_names(&self) -> bool {
             true
         }
-        fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), String> {
+        fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
             for b in req.blocks.iter().filter(|b| !b.ctx) {
                 self.sent.push(b.text.clone());
                 let ja = self.table.iter().find(|(en, _)| *en == b.text).map_or("?", |(_, ja)| *ja);
@@ -1036,6 +1109,55 @@ mod tests {
             req.by_source().into_iter().map(|(s, v)| (s, v.iter().map(|b| b.id).collect())).collect();
         assert_eq!(groups, vec![(crate::lang::Source::ZhHans, vec![1, 3]), (crate::lang::Source::En, vec![2])]);
         assert!(req.screen_json().contains("\"language\":\"Simplified Chinese\""), "{}", req.screen_json());
+    }
+
+    /// 番号の意味は会社ごとに違う（`refusal` の説明）
+    #[test]
+    fn a_reply_is_read_as_a_bad_key_a_limit_or_a_passing_failure() {
+        use Refusal::*;
+        let azure = |code: u32| format!(r#"{{"error":{{"code":{code},"message":"The operation isn't allowed."}}}}"#);
+        for (service, status, body, want) in [
+            ("DeepL", 403, String::new(), Key),
+            ("DeepL", 401, String::new(), Key),
+            ("Sarashina", 401, String::new(), Key),
+            ("Azure", 401, azure(401000), KeyOrRegion),
+            ("Azure", 403, azure(403000), KeyOrRegion),
+            // 鍵は合っていて、日本の外か VPN からつないでいる
+            ("Sarashina", 403, String::new(), Place),
+            ("DeepL", 456, String::new(), Quota),
+            ("Azure", 403, azure(403001), Quota),
+            ("Azure", 403, azure(403001).replace("403001", "\"403001\""), Quota),
+            ("DeepL", 429, String::new(), Rate),
+            ("DeepL", 529, String::new(), Rate),
+            ("Sarashina", 429, String::new(), Rate),
+            ("Azure", 429, azure(429001), Rate),
+        ] {
+            assert_eq!(refusal(service, status, &body), Some(want), "{service} {status} {body}");
+        }
+        // サービスの不調・依頼の形の誤りは、鍵や上限のせいにしない
+        for service in ["DeepL", "Sarashina", "Azure"] {
+            for status in [400, 404, 408, 413, 500, 502, 503, 504] {
+                assert_eq!(refusal(service, status, ""), None, "{service} {status}");
+            }
+        }
+    }
+
+    /// 返事の本文には、鍵の一部が入ることがある
+    #[test]
+    fn the_record_of_a_failure_leaves_out_the_reply() {
+        let told = |status: u32| failure("DeepL", status, r#"{"message":"the key 1234-abcd is not valid"}"#).text;
+        assert_eq!(told(403), format!("DeepL がエラーを返しました（403）: {}", Refusal::Key.message()));
+        assert_eq!(told(500), "DeepL がエラーを返しました（500）");
+    }
+
+    /// 操作パネルは、理由を 30 字で折る（panel-winui/Pages/StagePage の `Short`）
+    #[test]
+    fn a_refusal_is_told_in_one_line_of_the_panel() {
+        use Refusal::*;
+        for refusal in [Key, KeyOrRegion, Place, Quota, Rate] {
+            let chars = refusal.message().chars().count();
+            assert!((1..=30).contains(&chars), "{refusal:?}: {chars} 字「{}」", refusal.message());
+        }
     }
 
     #[test]
