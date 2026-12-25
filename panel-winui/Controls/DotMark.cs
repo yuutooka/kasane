@@ -12,8 +12,7 @@ namespace Kasane.Panel.Controls;
 /// <summary>
 /// 点でかいた、押せる印。2 つの形を持ち、点が 1 つずつ移って形が替わる: 起動（▶）と停止（■）、中を見る前（重なった 2 枚）と見ている間（離れた 2 枚）。
 /// 動きは 2 つを重ねる。形の変化（どの点がどこへ行くか）と、点の物理（Beads: 揺れて戻る・押し合う・矢印に引きずられる）。
-/// 指すと、次の形になりかけてすぐ戻り、指している間は小さく漂う。押すと、本当に替わる。
-/// 頼んだことがまだ終わっていない間は、次の形になりきれないまま、行きかけては戻る。終わったときに、形が決まる。
+/// 起動の印は、押した向きに詰めて待ち、本体の返事で形を決める。右の印だけは指している間も漂う。
 /// </summary>
 public sealed partial class DotMark : Button
 {
@@ -25,6 +24,7 @@ public sealed partial class DotMark : Button
     public static bool Touch { get; set; } = Environment.GetEnvironmentVariable("KASANE_STAGE_TOUCH") != "none";
 
     readonly Beads _beads;
+    readonly bool _power;
     readonly SpriteVisual[] _dots;
     readonly Vector2[] _from, _to;
     /// <summary>点の動き出す順（0〜1）: ばらばら、左から、真ん中から。いま使っている順と、点ごとの、次の形へ進んだ割合。</summary>
@@ -35,6 +35,7 @@ public sealed partial class DotMark : Button
     readonly float _lean;
     /// <summary>この印の時計（秒。動いている間だけ進む）と、形が替わりはじめたとき・指したとき。</summary>
     float _time, _turned = -9, _peeked = -9;
+    float _pressUntil = -1;
     bool _on, _near, _keyed, _busy;
     (Vector2 At, double Time)? _passed;
 
@@ -52,7 +53,7 @@ public sealed partial class DotMark : Button
     /// <summary>起動と停止: 25 個の点。▶ は 1・3・5・7・5・3・1 個の 7 段、■ は 5 × 5。</summary>
     public static DotMark Power() => new(
         Sorted(Enumerable.Range(-3, 7).SelectMany(y => Enumerable.Range(0, 7 - 2 * Math.Abs(y)).Select(x => At(x - 3, y)))),
-        Sorted(Enumerable.Range(0, 25).Select(i => At((i % 5 - 2) * 1.18, (i / 5 - 2) * 1.18))), 0.4f);
+        Sorted(Enumerable.Range(0, 25).Select(i => At((i % 5 - 2) * 1.18, (i / 5 - 2) * 1.18))), 0.0f, power: true);
 
     /// <summary>中を見る: 四角 2 枚。閉じている間はほとんど重なり、開くと離れる（左上の kasane の印と同じ形）。</summary>
     public static DotMark Layers()
@@ -61,8 +62,9 @@ public sealed partial class DotMark : Button
         return new([.. Two(0.55)], [.. Two(1.3)], 0.95f);
     }
 
-    DotMark(Vector2[] from, Vector2[] to, float lean)
+    DotMark(Vector2[] from, Vector2[] to, float lean, bool power = false)
     {
+        _power = power;
         (_from, _to, _lean, _went) = (from, to, lean, new float[from.Length]);
         (MinWidth, MinHeight, Padding, BorderThickness) = (0, 0, new Thickness(0), new Thickness(0));
         (UseSystemFocusVisuals, FocusVisualMargin) = (true, new Thickness(6));
@@ -116,6 +118,8 @@ public sealed partial class DotMark : Button
     public void Show(bool on, bool busy = false, bool animate = true)
     {
         if (_on == on && _busy == busy) return;
+        if (_power && busy && animate && IsLoaded && Motion.On) _pressUntil = _time + 0.105f;
+        else if (_on != on) _pressUntil = -1; // 起動失敗などで元に戻った
         if (_on != on)
         {
             _near = false; // 押したあとは、もう一度指し直すまで、替わった形のまま
@@ -129,6 +133,7 @@ public sealed partial class DotMark : Button
     /// <summary>矢印が通った（at は印の左上から、time は ms）。近くの点が引きずられる。</summary>
     public void Pass(Vector2 at, double time)
     {
+        if (_power) return;
         if (_passed is { } last)
         {
             if (time <= last.Time) return;
@@ -154,7 +159,7 @@ public sealed partial class DotMark : Button
     {
         for (var i = 0; i < _dots.Length; i++)
         {
-            _went[i] = !_busy ? _on ? 1 : 0 : _on ? 0.6f : 0.4f;
+            _went[i] = _on != _busy ? 1 : 0;
             _beads.Home[i] = Vector2.Lerp(_from[i], _to[i], _went[i]);
         }
         _beads.Rest();
@@ -169,18 +174,18 @@ public sealed partial class DotMark : Button
     bool Step(float passed)
     {
         _time += passed;
+        if (_power) return StepPower(passed);
         var (turn, x) = (_time - _turned, (_time - _peeked) / 0.13f);
         var lean = x is >= 0 and < 12 ? _lean * x * MathF.Exp(1 - x) : 0;
         var order = _orders[_order];
         for (var i = 0; i < _dots.Length; i++)
         {
-            if (turn >= order[i] * (_busy ? 0.12f : 0.2f)) _went[i] = _busy ? Trying(i) : _on ? 1 : 0;
+            if (turn >= order[i] * 0.2f) _went[i] = _on ? 1 : 0;
             _beads.Home[i] = Vector2.Lerp(_from[i], _to[i], _went[i] + (_on ? -lean : lean));
         }
-        // 形が決まるときは、きびきびと。なりきれない間は、ゆるく
-        (_beads.Pull, _beads.Damp) = _busy ? (10, 0.36f) : turn < 0.9f ? (19, 0.5f) : (13, 0.34f);
+        (_beads.Pull, _beads.Damp) = turn < 0.9f ? (19, 0.5f) : (13, 0.34f);
         _beads.Touch = Touch;
-        var sway = _busy ? 1.5f : _near ? 0.85f : 0;
+        var sway = _near ? 0.85f : 0;
         _beads.Sway += (sway - _beads.Sway) * (1 - MathF.Exp(-passed * (sway > _beads.Sway ? 2.2f : 1.7f)));
         if (sway == 0 && _beads.Sway < 0.02f) _beads.Sway = 0;
         var moving = _beads.Advance(passed);
@@ -188,10 +193,23 @@ public sealed partial class DotMark : Button
         return moving || _busy || _near || turn < 0.3f || lean > 0.002f;
     }
 
-    /// <summary>なりきれない間の、次の形へ進んだ割合: 行きかけては戻るのが、点から点へ伝わっていく。</summary>
-    float Trying(int i)
+    // 待つ間は元の形を保つ。点ごとに揺らさず、先端より後ろ側を強く押し込む。
+    bool StepPower(float passed)
     {
-        var way = 0.6f + 0.36f * MathF.Sin(3.3f * (_time - _turned) - _orders[1][i] * 3.4f - 0.6f);
-        return _on ? way : 1 - way;
+        var pressing = _busy || _time < _pressUntil;
+        var square = _on != pressing;
+        var shape = square ? _to : _from;
+        var direction = square ? -1f : 1f;
+        var press = pressing ? 1f : _near ? 0.32f : 0f;
+        for (var i = 0; i < shape.Length; i++)
+        {
+            var p = shape[i];
+            p.X += press * (direction * 2.8f - (p.X - (float)Side / 2) * 0.13f);
+            _beads.Home[i] = p;
+        }
+        (_beads.Pull, _beads.Damp) = pressing ? (38f, 0.82f) : (29f, 0.74f);
+        var moving = _beads.Advance(passed);
+        Draw();
+        return moving || _time < _pressUntil;
     }
 }

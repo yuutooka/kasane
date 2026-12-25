@@ -58,6 +58,7 @@ fn inline_color_verified_words_to_translated_glyphs() {
         numbers: vec![],
         detail: String::new(),
         r1_down: false,
+        turned: false,
     };
     let mut shaped =
         pipeline::shape_read(vec![], vec![], Some(k2), false, &img.bgra, area, area, "game", &[], &[], &[], &[]);

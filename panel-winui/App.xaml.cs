@@ -9,7 +9,25 @@ public partial class App : Application
 
     public App()
     {
+        Warm();
         InitializeComponent();
+    }
+
+    /// <summary>
+    /// 前に開いたときに使った所の記録（.NET の ProfileOptimization。データの置き場所の cache）を読み、窓を作るのと並べて先に用意する。
+    /// 記録は、はじめの 1 分の分を毎回書き直す（途中で終わったら、そこまで）。無くても、書けなくても、遅いだけで動きは同じ。
+    /// </summary>
+    static void Warm()
+    {
+        try
+        {
+            var folder = KasaneFiles.PathOf("cache");
+            Directory.CreateDirectory(folder);
+            System.Runtime.ProfileOptimization.SetProfileRoot(folder);
+            System.Runtime.ProfileOptimization.StartProfile(Environment.GetCommandLineArgs().Contains("--neo") ? "panel-neo.jit" : "panel.jit");
+            _ = Task.Delay(60_000).ContinueWith(_ => System.Runtime.ProfileOptimization.StartProfile(null));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
@@ -17,6 +35,7 @@ public partial class App : Application
         var given = Environment.GetCommandLineArgs().Skip(1).ToArray();
         // 確かめるときは、ユーザーの入力先を奪わない（窓が手前にあるときの動きを見る --stage-front だけは別）
         if (MainWindow.TestScreenAt() is not null && !given.Contains("--stage-front")) Quiet.Keep();
+        Shortcut.Start(Call);
         // 確かめる用: 試作の窓だけを開く。頁を選んだら、いまのパネルをその頁で開く
         if ((given.Contains("--neo") || given.Contains("--overlay")) && Prefs.Trials)
         {
@@ -44,6 +63,7 @@ public partial class App : Application
     void Tidy()
     {
         if (_window is not null || _neo?.AppWindow.IsVisible == true || _overlay?.AppWindow.IsVisible == true) return;
+        if (_tucked && Shortcut.Ready) return; // キーでしまった窓は、同じキーでまた出てくる
         var (neo, overlay) = (_neo, _overlay);
         (_neo, _overlay) = (null, null);
         neo?.Close();
@@ -64,11 +84,52 @@ public partial class App : Application
                 window.Hide();
                 Tidy();
             };
+            _neo.Activated += (_, e) =>
+            {
+                if (e.WindowActivationState == WindowActivationState.Deactivated) _before = 0; // 自分でほかの窓へ移ったら、もう返さない
+            };
         }
+        _tucked = false;
+        if (_neo.AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter { State: Microsoft.UI.Windowing.OverlappedPresenterState.Minimized } presenter) presenter.Restore(false);
         // 確かめるときは、ユーザーの入力先を奪わないように、前に出さずに見せる
         if (MainWindow.TestScreenAt() is null) _neo.Activate();
         else _neo.AppWindow.Show(false);
     }
+
+    /// <summary>キーでしまってあるか（× で閉じたのとは別。パネルは終わらずに、呼び出しを待つ）。</summary>
+    bool _tucked;
+    /// <summary>呼び出す前に使っていた窓。</summary>
+    nint _before;
+
+    /// <summary>キーで呼び出す・しまう。wide は、中まで開く（手前に出ているときは、中を開く・1 つ手前へ戻る）。</summary>
+    void Call(bool wide)
+    {
+        var testing = MainWindow.TestScreenAt() is not null;
+        var now = GetForegroundWindow();
+        var here = _neo is { AppWindow.IsVisible: true } && (testing || now == WinRT.Interop.WindowNative.GetWindowHandle(_neo));
+        if (here && !wide)
+        {
+            _tucked = true;
+            if (!testing && _before != 0 && IsWindowVisible(_before) && !IsIconic(_before)) SetForegroundWindow(_before); // 前の窓へ、入力先を返す
+            _neo!.AppWindow.Hide();
+            return;
+        }
+        if (!here)
+        {
+            OpenNeo();
+            _before = now;
+        }
+        if (wide && (here || !_neo!.Opened)) _neo!.Turn();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern nint GetForegroundWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetForegroundWindow(nint window);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool IsWindowVisible(nint window);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool IsIconic(nint window);
 
     OverlayWindow? _overlay;
 

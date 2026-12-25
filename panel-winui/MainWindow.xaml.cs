@@ -79,7 +79,13 @@ public sealed partial class MainWindow : Window
         {
             if (Nav.SelectedItem is NavigationViewItem item) item.Focus(FocusState.Programmatic);
         };
-        Closed += (_, _) => { SaveBounds(); DisplayPage.CloseFloat(); };
+        Closed += (_, _) =>
+        {
+            SaveBounds();
+            DisplayPage.CloseFloat();
+            // 黒い窓が残ると、パネルは動き続ける。見えなくなった頁の、記録を読むなどの繰り返しを止める
+            foreach (var page in PageElements) page.Visibility = Visibility.Collapsed;
+        };
 
         if (Arg("--layout-check") is { } output) LayoutCheck.Run(this, output);
         if (Arg("--full-shots") is { } shots) LayoutCheck.FullShots(this, shots);

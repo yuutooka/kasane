@@ -179,8 +179,10 @@ impl Paint {
             });
             Missed::new(Miss::NoFit, "translation_overlap", "ほかの文字と重なるため、その場には描かない", detail)
         };
+        // 置き場所をいくつ試しても、消す処理と書式の見立ては 1 度で済ませる（訳の置き場所では変わらない）
+        let studies = render::Studies::default();
         if i.options.fit.fallback != crate::panel::Fallback::Normal {
-            let r = self.block_at(i, None, i.options.fit.fallback == crate::panel::Fallback::Here)?;
+            let r = self.block_at(i, None, i.options.fit.fallback == crate::panel::Fallback::Here, &studies)?;
             return if i.options.fit.fallback == crate::panel::Fallback::Here || !conflict(r.footprint) {
                 Ok(r)
             } else {
@@ -189,7 +191,7 @@ impl Paint {
         }
 
         // 収まる元位置は一度だけ描く。候補ごとの背景解析・D2D 描画を毎回走らせない。
-        match self.block_at(i, None, false) {
+        match self.block_at(i, None, false, &studies) {
             Ok(r) if !conflict(r.footprint) => return Ok(r),
             Err(e) if e.miss != Miss::NoFit => return Err(e),
             _ => {}
@@ -198,7 +200,7 @@ impl Paint {
         let mut unavailable = None;
         // 距離と前回位置で安い順に試し、最初に収まった所を使う。
         for &layout in &candidates {
-            match self.block_at(i, Some(layout), false) {
+            match self.block_at(i, Some(layout), false, &studies) {
                 Ok(r) if !conflict(r.footprint) => return Ok(r),
                 Err(e) if e.miss == Miss::Later => unavailable = Some(e),
                 _ => {}
@@ -206,7 +208,7 @@ impl Paint {
         }
         // 空き候補を先に縮めて試す。強制組版でも、候補の外や他の文字との重なりは許さない。
         for &layout in &candidates {
-            match self.block_at(i, Some(layout), true) {
+            match self.block_at(i, Some(layout), true, &studies) {
                 Ok(r) if !conflict(r.footprint) => return Ok(r),
                 Err(e) if e.miss == Miss::Later => unavailable = Some(e),
                 _ => {}
@@ -219,12 +221,18 @@ impl Paint {
         }
         // 画面全体に空きがない場合にも訳を消さない、という Normal の最後の手。
         // Here と同じく元位置に出すが、候補探索を尽くした場合だけ。制限は fit の記録に残す。
-        let mut r = self.block_at(i, None, true)?;
+        let mut r = self.block_at(i, None, true, &studies)?;
         r.painted.fit.push_str(" normal_crowded");
         Ok(r)
     }
 
-    fn block_at(&self, i: &Input, target: Option<Rect>, force: bool) -> Result<Rendered, Missed> {
+    fn block_at(
+        &self,
+        i: &Input,
+        target: Option<Rect>,
+        force: bool,
+        studies: &render::Studies,
+    ) -> Result<Rendered, Missed> {
         let (spill, right) =
             if target.is_some() { (0, 0) } else { room(i.block, i.frame, i.scale, i.obstacles, i.options) };
         let left = if target.is_some() { 0 } else { room_left(i.block, i.frame, i.scale, i.obstacles, i.options) };
@@ -383,6 +391,19 @@ impl Paint {
         if let Some(target) = target {
             layout = rel(expand(target, -4));
         }
+        // 訳を横へ広げるのは、先に置いた訳の手前まで（掛かると、その場に置けず離れた所へ移る）。枠を探すために見る広さは
+        // 詰めない（枠が見えなくなり、中央揃えとわからなくなる）
+        let mut between = (0, w);
+        if target.is_none() {
+            let gap = (0.5 * em) as i32;
+            for o in i.occupied.iter().filter(|o| o.y < text_box.y + text_box.h && text_box.y < o.y + o.h) {
+                if o.x + o.w <= text_box.x {
+                    between.0 = between.0.max((o.x + o.w + gap - region.x).max(0) as usize);
+                } else if o.x >= text_box.x + text_box.w {
+                    between.1 = between.1.min((o.x - gap - region.x).max(0) as usize);
+                }
+            }
+        }
         // 文字の行の箱（消す処理は、これに触れる文字の塊だけを消す）。文書の段落と OCR は行の矩形（OCR は消す
         // 範囲と同じく上下に広げる）、部品は画素から決めた文字の箱
         let boxes: Vec<_> = if is_doc {
@@ -475,6 +496,7 @@ impl Paint {
             scale,
             web: i.web,
             keep_out: &keep_out,
+            between,
             shape: i.options.shape,
             seed: crate::trace::fingerprint(&b.text),
             force,
@@ -487,7 +509,7 @@ impl Paint {
                 .inline_color
                 .filter(|_| crate::inline_color::enabled_for(i.options.inline_color))
                 .and_then(|c| c.translation(&b.text, b.role, i.ja));
-            self.painter.paint_with_color(&src, i.ja, accent)
+            self.painter.paint_with_color(&src, i.ja, accent, studies)
         }))
             .unwrap_or_else(|_| {
                 Err(windows::core::Error::new(windows::core::HRESULT(0x8000FFFFu32 as i32), "描画の途中で落ちた"))
@@ -1714,6 +1736,50 @@ mod tests {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&out).unwrap();
+    }
+
+    /// 先に置いた訳（読めている文字ではないので `obstacles` には無い）が横にあれば、そこへは広げず、その場に収める
+    /// （2026-12-25 qview の本: 横へ広げた訳が隣の訳に掛かり、離れた所へ小さく移されていた）
+    #[test]
+    fn a_translation_does_not_spread_over_one_already_placed() {
+        let paint = Paint::new().unwrap();
+        let frame = Rect { x: 0, y: 0, w: 800, h: 240 };
+        // 左右とも広く空いている 1 行
+        let b = line("Centred heading text", Rect { x: 300, y: 80, w: 200, h: 20 });
+        let img = crate::wgc::Frame {
+            w: 800,
+            h: 240,
+            bgra: flat_source(&paint, frame, &b),
+            origin: (0, 0),
+            id: 1,
+            time: 0,
+            dirty: None,
+        };
+        let grab = |r| img.crop(r);
+        let draw = |occupied: &[Rect]| {
+            let input = Input {
+                block: &b,
+                ja: "中央に置いた見出しの長い訳がここに入ります。左右に広く伸びる文です",
+                frame,
+                scale: 1.0,
+                web: false,
+                obstacles: &b.lines,
+                occupied,
+                previous: None,
+                family: None,
+                options: &Options::default(),
+                tries: 0,
+                grab: &grab,
+                visible: &|_| true,
+            };
+            paint.block(&input).unwrap()
+        };
+        let placed = [Rect { x: 640, y: 78, w: 90, h: 24 }];
+        let free = draw(&[]);
+        assert!(intersects(free.footprint, placed[0]), "何も無ければ右へ広がる: {:?}", free.footprint);
+        let r = draw(&placed);
+        assert!(!intersects(r.footprint, placed[0]), "{:?}", r.footprint);
+        assert!(r.painted.fit.contains("placed=false"), "その場に置く: {:?} {}", r.footprint, r.painted.fit);
     }
 
     #[test]

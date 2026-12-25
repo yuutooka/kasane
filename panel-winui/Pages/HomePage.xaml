@@ -19,9 +19,12 @@
       <ScrollViewer x:Name="PageScroller" Grid.Row="1">
        <StackPanel x:Name="Body">
         <!-- 状態: 高さは一定（起動・停止・読み込み・失敗で動かない） -->
-        <Grid x:Name="StateArea" Height="112" Background="{ThemeResource BandBrush}" Padding="36,0,40,0">
-            <!-- ボタンは窓の右端が基準（中身の幅の上限に合わせない）。左の列を開け閉めしても動かない -->
-            <Grid ColumnSpacing="20" VerticalAlignment="Center">
+        <Grid Height="112" Background="{ThemeResource BandBrush}">
+            <!-- 帯の色は幅いっぱい。中身の幅の上限は下の行と同じにして、広い窓でもボタンの右端を下の行にそろえる -->
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" MaxWidth="1000" />
+            </Grid.ColumnDefinitions>
+            <Grid x:Name="StateArea" ColumnSpacing="20" VerticalAlignment="Center" Padding="36,0,40,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />

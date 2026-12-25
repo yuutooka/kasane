@@ -17,6 +17,15 @@
             <SelectorBar x:Name="Part" Margin="-12,10,0,0" SelectionChanged="OnPart">
                 <SelectorBarItem x:Name="KasanePartItem" Text="kasane の動き" />
                 <SelectorBarItem x:Name="PanelPartItem" Text="このパネルの見た目・配置" />
+                <SelectorBarItem x:Name="NeoPartItem" AutomationProperties.Name="黒い窓（新しい項目）">
+                    <!-- 字の右に目印を置くので、字も自分で置く -->
+                    <SelectorBarItem.Child>
+                        <StackPanel Orientation="Horizontal" Spacing="10" Margin="12,10,12,7" Grid.ColumnSpan="2">
+                            <TextBlock Text="黒い窓" />
+                            <c:RowMark Kind="new" Told="新しい項目" IsTabStop="False" />
+                        </StackPanel>
+                    </SelectorBarItem.Child>
+                </SelectorBarItem>
             </SelectorBar>
 
             <StackPanel x:Name="KasanePart">
@@ -199,6 +208,26 @@
                 </c:SettingRow>
                 <c:SettingRow Header="操作が一つだけの行にも線を引く" Description="ふだんは、操作が一つだけの行には引きません（どれの操作か迷わないため）。">
                     <ToggleSwitch x:Name="RowLineAll" />
+                </c:SettingRow>
+            </c:SettingGroup>
+            </StackPanel>
+
+            <!-- 試作の窓（NeoWindow）の設定。「試作中のものを表示」を入れている間だけ -->
+            <StackPanel x:Name="NeoPart" Visibility="Collapsed">
+            <TextBlock Style="{StaticResource Caption}" Margin="0,14,0,10"
+                       Text="試作中の黒い窓の設定です。" />
+            <c:SettingGroup>
+                <c:SettingRow Header="黒い窓" Marks="new">
+                    <Button x:Name="NeoOpen" Content="開く" />
+                </c:SettingRow>
+                <c:SettingRow Header="常に手前に表示" Description="ほかの窓を使っている間も、黒い窓を隠しません。" Marks="new move" MoveTo="黒い窓の設定">
+                    <ToggleSwitch x:Name="NeoTop" />
+                </c:SettingRow>
+                <c:SettingRow Header="キーで呼び出す" Description="パネルが動いている間、どのアプリからでも呼び出せます。キーでしまってもパネルは動き続け、× で閉じると終わります。" Marks="new move" MoveTo="「ショートカット」の頁">
+                    <ToggleSwitch x:Name="NeoCall" />
+                </c:SettingRow>
+                <c:SettingRow x:Name="NeoKeyRow" Header="呼び出すキー" Marks="new move" MoveTo="「ショートカット」の頁">
+                    <Button x:Name="NeoKey" MinWidth="180" />
                 </c:SettingRow>
             </c:SettingGroup>
             </StackPanel>

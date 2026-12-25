@@ -169,6 +169,36 @@ fn measure(layout: &IDWriteTextLayout, n16: usize) -> Result<Measure> {
     }
 }
 
+/// 等倍の `text` の字ごとの幅（`palt` なしとあり）。折り返さずに測るので、組む幅には依らない。訳 1 つを描くあいだに、同じ
+/// 文・同じ書体で幅と高さだけを変えて何十回も組むので（render.rs の幅の候補 x 置き場所の候補）、最後のいくつかを覚えておく。
+fn natural_widths(dw: &IDWriteFactory, text: &str, st: &Style, n16: usize) -> Result<std::rc::Rc<[Measure; 2]>> {
+    type Key = (String, String, String, i32, bool, u32, u32);
+    thread_local! {
+        static LAST: std::cell::RefCell<std::collections::VecDeque<(Key, std::rc::Rc<[Measure; 2]>)>> = Default::default();
+    }
+    const KEEP: usize = 4;
+    let key: Key = (
+        text.to_owned(),
+        st.latin.clone(),
+        st.ja.clone(),
+        st.weight,
+        st.italic,
+        st.em.to_bits(),
+        st.ja_scale.to_bits(),
+    );
+    if let Some(m) = LAST.with(|l| l.borrow().iter().find(|(k, _)| *k == key).map(|(_, m)| m.clone())) {
+        return Ok(m);
+    }
+    let of = |palt: bool| make_layout(dw, text, st, st.em, palt, 10000.0).and_then(|l| measure(&l, n16));
+    let m = std::rc::Rc::new([of(false)?, of(true)?]);
+    LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        l.truncate(KEEP - 1);
+        l.push_front((key, m.clone()));
+    });
+    Ok(m)
+}
+
 /// Allowed break positions (UTF-16 offsets): BudouX boundaries and after spaces, filtered by kinsoku.
 pub fn break_points(text: &str, fill: bool) -> Vec<usize> {
     let chars: Vec<char> = text.chars().collect();
@@ -226,6 +256,20 @@ fn best_breaks(
     let p = pts.len();
     let total = line_width(m, 0, n);
     let target = total / k as f32;
+    // widths[h * p + i] = line_width(m, pts[h], pts[i])（同じ始まりから左へ順に足すので、丸めも同じ）
+    let mut widths = vec![0.0f32; p * p];
+    for h in 0..p {
+        let (mut sum, mut width) = (0.0, 0.0);
+        for i in h + 1..p {
+            for pos in pts[i - 1]..pts[i] {
+                sum += m.adv[pos];
+                if !m.ws[pos] {
+                    width = sum;
+                }
+            }
+            widths[h * p + i] = width;
+        }
+    }
     // dp[j][i]: min cost to set lines 0..j ending at pts[i]
     let inf = f32::INFINITY;
     let mut dp = vec![vec![inf; p]; k + 1];
@@ -237,7 +281,7 @@ fn best_breaks(
                 if dp[j - 1][h] == inf {
                     continue;
                 }
-                let w = line_width(m, pts[h], pts[i]);
+                let w = widths[h * p + i];
                 if w > maxw + 0.5 {
                     continue;
                 }
@@ -464,10 +508,7 @@ fn fit_impl<const PARAGRAPH_DP: bool>(
         .filter(|s| *s > min_scale)
         .chain(std::iter::once(min_scale))
         .collect();
-    let base: Vec<Measure> = [false, true]
-        .iter()
-        .map(|&p| make_layout(dw, text, st, st.em, p, maxw).and_then(|l| measure(&l, n)))
-        .collect::<Result<_>>()?;
+    let base = natural_widths(dw, text, st, n)?;
     for &s in &scales {
         let shrink = weights.shrink * 12.0 * (1.0 - s);
         for palt in [false, true] {
@@ -731,6 +772,42 @@ mod tests {
                 let old = fit_impl::<false>(&dw, text, &st, w, h, 2, 0.47, bounded, &weights).unwrap();
                 let new = fit_weighted(&dw, text, &st, w, h, 2, 0.47, bounded, &weights).unwrap();
                 assert_same_fit(&old, &new);
+            }
+        }
+    }
+
+    /// 覚えておいた字ごとの幅は、書体・大きさ・文を行き来しても、組む幅がいくつでも、測り直した幅と同じ
+    #[test]
+    fn remembered_widths_are_the_measured_ones() {
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let st = Style {
+            latin: "Segoe UI".into(),
+            ja: "Yu Gothic UI".into(),
+            weight: 400,
+            italic: false,
+            em: 23.75,
+            align: Align::Left,
+            pitch: None,
+            ja_scale: 1.0,
+            fill: true,
+        };
+        let styles = [
+            st.clone(),
+            Style { em: 17.0, ..st.clone() },
+            Style { weight: 700, ..st.clone() },
+            Style { italic: true, ..st.clone() },
+            Style { ja_scale: 0.9, ..st.clone() },
+            Style { latin: "Consolas".into(), ja: "BIZ UDGothic".into(), ..st },
+        ];
+        for text in ["A12  あ　いう𠮷野家。か\u{3099}き（3,500円）…  ABC!  ", "短い文", "", "短い文"] {
+            for st in styles.iter().chain(&styles) {
+                let n = utf16(text).len();
+                let kept = natural_widths(&dw, text, st, n).unwrap();
+                for (palt, kept) in [false, true].into_iter().zip(kept.iter()) {
+                    let fresh = measure(&make_layout(&dw, text, st, st.em, palt, 7.0).unwrap(), n).unwrap();
+                    let bits = |m: &Measure| m.adv.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert_eq!((bits(kept), &kept.ws), (bits(&fresh), &fresh.ws), "{text} palt={palt}");
+                }
             }
         }
     }

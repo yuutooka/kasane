@@ -29,6 +29,8 @@
         <SolidColorBrush x:Key="FrameLineBrush" Color="Transparent" />
         <SolidColorBrush x:Key="RingBrush" Color="#99FFFFFF" />
         <SolidColorBrush x:Key="CautionBrush" Color="#E3B27A" />
+        <SolidColorBrush x:Key="MarkNewBrush" Color="#93D66C" />
+        <SolidColorBrush x:Key="MarkMoveBrush" Color="#F0C541" />
         <!-- 行にマウスを乗せたとき、字から離れた操作へ伸びる線の色（RowLink。色は Look） -->
         <SolidColorBrush x:Key="RowLinkBrush" Color="#99E8B070" />
         <!-- 行全体をうっすら照らす形（開発者向けの頁で選ぶ）の色 -->
@@ -138,6 +140,8 @@
         <SolidColorBrush x:Key="FrameLineBrush" Color="Transparent" />
         <SolidColorBrush x:Key="RingBrush" Color="#99FFFFFF" />
         <SolidColorBrush x:Key="CautionBrush" Color="#E3B27A" />
+        <SolidColorBrush x:Key="MarkNewBrush" Color="#93D66C" />
+        <SolidColorBrush x:Key="MarkMoveBrush" Color="#F0C541" />
         <!-- 行にマウスを乗せたとき、字から離れた操作へ伸びる線の色（RowLink。色は Look） -->
         <SolidColorBrush x:Key="RowLinkBrush" Color="#99E8B070" />
         <!-- 行全体をうっすら照らす形（開発者向けの頁で選ぶ）の色 -->
@@ -733,7 +737,14 @@
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <StackPanel VerticalAlignment="Center" Spacing="2">
-                            <TextBlock Text="{TemplateBinding Header}" Foreground="{ThemeResource Text1Brush}" TextWrapping="Wrap" />
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition x:Name="HeaderColumn" Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{TemplateBinding Header}" Foreground="{ThemeResource Text1Brush}" TextWrapping="Wrap" />
+                                <StackPanel x:Name="MarksPart" Grid.Column="1" Orientation="Horizontal" Spacing="12" />
+                            </Grid>
                             <TextBlock x:Name="DescriptionText" Text="{TemplateBinding Description}" FontSize="12"
                                        Foreground="{ThemeResource Text2Brush}" TextWrapping="Wrap" />
                         </StackPanel>

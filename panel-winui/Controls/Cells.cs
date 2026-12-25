@@ -19,7 +19,7 @@ public sealed class Cells
     /// water 水面のように、矢印の動きから輪が広がり、色がその後ろを追いかける（Water）、
     /// first 色が戻るときはぱらぱら広がり、形どうしはその場でぱっと替わる、wave いつもぱらぱら広がる、short 短く控えめに、cut 動かさずにぱっと替わる。
     /// </summary>
-    public static readonly string[] Ways = ["water", "first", "wave", "short", "cut"];
+    public static readonly string[] Ways = ["first", "wave", "short", "cut", "water"];
     public static string Way { get; set; } = Environment.GetEnvironmentVariable("KASANE_STAGE_TURN") is { Length: > 0 } given ? given : Ways[0];
 
     /// <summary>指した所のまわりに出る・窓いっぱいに広がる・形どうしが替わる、それぞれの長さ（ms）。</summary>
@@ -61,18 +61,18 @@ public sealed class Cells
             turn[i] = (byte)Math.Clamp(MathF.Ceiling(Last * MathF.Pow(when, 1 / 1.7f)), 1, Last); // はじめの段ほど、狭い範囲を細かく
         }
         _waves = Stencil(w, h * (Last + 1), (x, y) => turn[y % h * w + x] <= y / h);
-        _sparks = Stencil(w, h * Embers, (x, y) =>
+        _sparks = [.. Enumerable.Range(0, Embers).Select(i => Stencil(w, h, (x, y) =>
         {
-            var (dx, dy) = ((x - _nx) / 62f, (y % h - _ny) / 24f);
-            return Scatter(x + y / h * 611, y) < 0.12f + 0.15f * MathF.Exp(-dx * dx - dy * dy);
-        });
+            var (dx, dy) = ((x - _nx) / 62f, (y - _ny) / 24f);
+            return Scatter(x + i * 611, y + i * h) < 0.12f + 0.15f * MathF.Exp(-dx * dx - dy * dy);
+        }))];
     }
 
     // ---- まばらな升: 止まっている間、眠っている色が所々でともる ----
 
     /// <summary>ともる升の組の数。</summary>
     public const int Embers = 3;
-    readonly LoadedImageSurface _sparks;
+    readonly LoadedImageSurface[] _sparks;
     static readonly (double Cycle, double From)[] Beats = [(7.8, 0), (7.8, 1 / 3.0), (7.8, 2 / 3.0)];
 
     /// <summary>i 組目が、いま光っている強さの式（すっとともって、ゆっくり消える）。</summary>
@@ -81,15 +81,14 @@ public sealed class Cells
     /// <summary>i 組目の型。now の X・Y（字の所）に近いほど多い。ともるたびに、少し違う所へずれる。</summary>
     public CompositionSurfaceBrush Sparks(int i, CompositionPropertySet now, Vector2 box, Vector2 grid, float cell)
     {
-        var rows = _ny * 2 + 1;
-        var brush = Fit(_compositor.CreateSurfaceBrush(_sparks), box, default, new Vector2(_nx * 2 + 1, rows * Embers) * cell, cell);
+        var brush = Fit(_compositor.CreateSurfaceBrush(_sparks[i]), box, default, new Vector2(_nx * 2 + 1, _ny * 2 + 1) * cell, cell);
         string Luck(double by, int wide) => FormattableString.Invariant($"Floor(Mod(Abs(Sin(Floor(beat.S / {Beats[i].Cycle} + {Beats[i].From}) * {by} + {i})) * 43.758, 1) * {wide * 2 + 1}) - {wide}");
         var run = _compositor.CreateExpressionAnimation(
-            $"Vector2(grid.X + (Floor((now.X - grid.X) / cell) - nx + 0.5 + {Luck(12.9898, 9)}) * cell, grid.Y + (Floor((now.Y - grid.Y) / cell) - ny + 0.5 - frame + {Luck(78.233, 3)}) * cell)");
+            $"Vector2(grid.X + (Floor((now.X - grid.X) / cell) - nx + 0.5 + {Luck(12.9898, 9)}) * cell, grid.Y + (Floor((now.Y - grid.Y) / cell) - ny + 0.5 + {Luck(78.233, 3)}) * cell)");
         run.SetReferenceParameter("now", now);
         run.SetReferenceParameter("beat", Pulse.At);
         run.SetVector2Parameter("grid", grid);
-        foreach (var (name, value) in new (string, float)[] { ("cell", cell), ("nx", _nx), ("ny", _ny), ("frame", rows * i) }) run.SetScalarParameter(name, value);
+        foreach (var (name, value) in new (string, float)[] { ("cell", cell), ("nx", _nx), ("ny", _ny) }) run.SetScalarParameter(name, value);
         brush.StartAnimation("Offset", run);
         return brush;
     }

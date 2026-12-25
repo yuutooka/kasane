@@ -116,6 +116,7 @@ public sealed partial class Route : UserControl
                 if (Gone()) return;
                 _words.Turn(0, 1, 160);
                 await Motion.Wait(After * 0.6);
+                if (!Motion.On) return;
                 continue;
             }
             var way = _way(_id);
@@ -133,6 +134,7 @@ public sealed partial class Route : UserControl
                 _words.Turn(1, 0, 260);
             }
             await Motion.Wait(After);
+            if (!Motion.On) return;
         }
     }
 

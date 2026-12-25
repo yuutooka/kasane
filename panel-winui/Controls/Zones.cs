@@ -30,8 +30,8 @@ public enum Board { Quarters, Fours, Columns, Route }
 /// <summary>
 /// 選ぶ場面: 1 枚の画面をいくつかに分け、それぞれに違う設定を当てて見せる。
 /// 仕切りは、画面を作っている点の格子そのもの。選んでいる所だけ点が元の色に変わっていて、縁は升ごとにばらけて点へ戻る。
-/// 矢印が動くと、点の格子が水面のように波立って輪が広がり（Water）、その後ろを元の色が追いかけて、その設定が文の端から端まで効いた姿になる。動かしている間も止まらない。
-/// 押すと、それに決めて閉じる。（ほかの広がり方も見比べている。Cells.Ways）
+/// 指した所と、矢印の通った道から、点に色が戻る（ColourTrail）。手が止まると端まで広がり、離れるとすぐに引く。縦に並ぶ狭い窓では、指した段がすぐに満ちる。
+/// 押すと、それに決まる。閉じないので、見くらべながら選び直せる。選んでいる物をもう一度押すと閉じる。（ほかの広がり方も見比べている。Cells.Ways）
 /// いくつでも入れられる場面（many）では、押すたびにその区切りの色が出たり引いたりして、閉じない。
 /// ふだんは小さな印（Sign）だけで、名前は指したときに浮かび上がり、少し待つと短い説明が開く（Pop）。
 /// </summary>
@@ -62,6 +62,9 @@ public sealed partial class Zones : UserControl
 
     internal static (float Left, float Right)[] PiecesOfEn(StageSet set) => Slices(set.En, set.Cuts);
     internal static (float Left, float Right)[] PiecesOfJa(StageSet set) => set.Ja.Width > 0 && set.JaCuts.Length == Pieces - 1 ? Slices(set.Ja, set.JaCuts) : PiecesOfEn(set);
+
+    /// <summary>絵の端が区切りの中に入って、横が空かないように、絵の原点を寄せる（room は区切りの幅）。</summary>
+    static double Cover(StageSet set, double x, double zoom, double room) => set.Screen.Width * zoom >= room ? Math.Clamp(x, room - set.Screen.Right * zoom, -set.Screen.X * zoom) : x;
 
     /// <summary>窓の大きさから、置き方を決める。1 枚に戻ったときの置き方は、どの区切り方でも同じで、World もここから取る（重ねても、ずれない）。</summary>
     public static Plan Lay(StageSet set, double w, double h, double scale, Board board = Board.Quarters, int count = Pieces)
@@ -109,7 +112,7 @@ public sealed partial class Zones : UserControl
             {
                 var (top, bottom) = (i == 0 ? 0 : Snap(Head + tall * i), i == count - 1 ? h : Snap(Head + tall * (i + 1)));
                 var centre = set.En.X + set.En.Width * (i + 0.5) / count;
-                places.Add(new(new Rect(0, top, w, bottom - top), new((float)Snap(w / 2 - centre * near), (float)Snap(Head + tall * i - top + tall * 0.4 - (set.En.Y + set.En.Height / 2) * near)), near));
+                places.Add(new(new Rect(0, top, w, bottom - top), new((float)Snap(Cover(set, w / 2 - centre * near, near, w)), (float)Snap(Head + tall * i - top + tall * 0.4 - (set.En.Y + set.En.Height / 2) * near)), near));
             }
         }
         else for (var i = 0; i < count; i++) Add(w * i / count, 0, w * (i + 1) / count, h);
@@ -125,7 +128,6 @@ public sealed partial class Zones : UserControl
         double Snap(double v) => Math.Round(v * scale) / scale;
         // 点の間が画面の画素の数で割り切れる拡大にする（半端だと、点の大きさがばらついて見える）
         double Whole(double zoom) => set.Cell > 0 ? Math.Max(1, Math.Floor(set.Cell * zoom * scale + 0.02)) / (set.Cell * scale) : zoom;
-        double Cover(double x, double zoom) => set.Screen.Width * zoom >= w ? Math.Clamp(x, w - set.Screen.Right * zoom, -set.Screen.X * zoom) : x;
 
         if (w >= 640 && w >= h * 0.95)
         {
@@ -133,7 +135,7 @@ public sealed partial class Zones : UserControl
             var air = Math.Clamp(w * 0.013, 12, 26);
             var zoom = Whole(Math.Min((w - air * 2 * Pieces) / wide.Sum(), 1.4));
             air = (w - wide.Sum() * zoom) / 2 / Pieces;
-            var x = Snap(Cover(w / 2 - middle * zoom, zoom));
+            var x = Snap(Cover(set, w / 2 - middle * zoom, zoom, w));
             var y = h - Math.Clamp(h * 0.27, 150, 215) - row * zoom;
             y = Snap(set.Strip ? y : Math.Min(y, -set.Frame.Top * zoom)); // 絵の上の縁は、窓の中に入れない
             var (left, end) = (0.0, 0.0);
@@ -154,13 +156,13 @@ public sealed partial class Zones : UserControl
         for (var i = 0; i < Pieces; i++)
         {
             var (top, bottom) = (i == 0 ? 0 : Snap(Head + tall * i), i == Pieces - 1 ? h : Snap(Head + tall * (i + 1)));
-            var centre = (en[i].Left + en[i].Right) / 2;
+            var centre = (en[i].Left + en[i].Right) / 2; // 文の端の語では、絵の端が段の中に入る（Feet が闇に溶かす）
             places[i] = new(new Rect(0, top, w, bottom - top), new((float)Snap(w / 2 - centre * near), (float)Snap(Head + tall * i - top + tall * 0.33 - row * near)), (float)near, 0, centre - (ja[i].Left + ja[i].Right) / 2);
         }
         var all = Math.Min(w / (set.En.Width + 58), 1.4);
         var (frame, high) = (set.Frame.Top * all, (set.Frame.Bottom - set.Frame.Top) * all);
         var over = high >= h ? Math.Clamp(h * 0.62 - row * all, h - high - frame, -frame) : (h - high) * 0.45 - frame;
-        return new(new((float)Cover(w / 2 - middle * all, all), (float)over), (float)all, places, true);
+        return new(new((float)Cover(set, w / 2 - middle * all, all, w), (float)over), (float)all, places, true);
     }
 
     // ---- 部品 ----
@@ -188,16 +190,19 @@ public sealed partial class Zones : UserControl
         public IReadOnlyList<Point> Gate { get; set; } = [];
         public Button? Unlock { get; set; }
         public Point Mark { get; set; }
+        public (double X, double Y, double Scale)? Destination { get; set; }
         /// <summary>名前と説明と、その置き場所。</summary>
-        public Pop Told { get; } = new();
         public Point Tip { get; set; }
         public Place At { get; set; }
         /// <summary>選んでいる・入れてある（元の色が見えている）。</summary>
         public bool On { get; set; }
+        public bool ShowsTranslation => On || Act is Words { PreviewShape: not null };
         /// <summary>元の色の絵と、その縁でゆっくり出たり引いたりする升（はじめて要るときに作る）。</summary>
         public ContainerVisual? Real { get; set; }
+        public SpriteVisual? Faded { get; set; }
         public SpriteVisual[] Colours { get; set; } = [];
-        public LoadedImageSurface? Patch { get; set; }
+        /// <summary>それぞれの型。読み終わるまで、ここで持っておく（どこからも指されていないと途中で片付けられて、前の形のまま残る）。</summary>
+        public LoadedImageSurface[] Patches { get; set; } = [];
     }
 
     /// <summary>設定が効いた姿の絵 1 枚。Stage に描いた物を 1 枚の絵に写し、点の格子の升ごとに、下の姿と入れ替える。</summary>
@@ -209,6 +214,7 @@ public sealed partial class Zones : UserControl
         public required ContainerVisual Stage { get; init; }
         public required SpriteVisual Base { get; init; }
         public required SpriteVisual Picture { get; init; }
+        public required SpriteVisual Grey { get; init; }
         public required SpriteVisual Foot { get; init; }
         public required CompositionVisualSurface Film { get; init; }
         /// <summary>写した絵と、その少し先を行く、升 1 つずつの色。</summary>
@@ -216,6 +222,11 @@ public sealed partial class Zones : UserControl
         public required SpriteVisual Pixels { get; init; }
         /// <summary>狭い窓で窓いっぱいの 1 枚にするときの、絵の上と下の黒。絵が引くより先に消える。</summary>
         public required SpriteVisual Hem { get; init; }
+        /// <summary>窓いっぱいに広がる 1 枚では、載せる物を絵に写さず、その上に置いて、色とは別に 1 度で替える（Apart）。丸の縁で、訳文と原文が混ざらないように。</summary>
+        public required ContainerVisual Words { get; init; }
+        public bool Apart { get; set; }
+        /// <summary>使い回すたびに増える番号。</summary>
+        public int Turn { get; set; }
         /// <summary>載せる物（選べる物ごとに 1 度だけ作る）と、いま載っている物。</summary>
         public Dictionary<int, Act?> Acts { get; } = [];
         public Act? Act { get; set; }
@@ -225,6 +236,8 @@ public sealed partial class Zones : UserControl
         public float Goal { get; set; }
         /// <summary>水の輪に付いて広がるとき（Wet）の、升ごとの時刻と、広がる中心・広がってよい所。</summary>
         public required Water.Front Front { get; init; }
+        public ColourTrail? Trail { get; set; }
+        public bool Tracing { get; set; }
         public bool Wet { get; set; }
         public Point Centre { get; set; }
         public Rect Within { get; set; }
@@ -262,6 +275,12 @@ public sealed partial class Zones : UserControl
     int _chosen = -1, _over = -1, _top;
     /// <summary>窓いっぱいに広げて見せている所か。</summary>
     bool _spread;
+    bool _parked;
+    bool LanguageColumns => _board == Board.Columns && _plan is { Rows: false };
+    /// <summary>手が止まるまで、端まで広げるのを待つか（待つ間は、通った道だけに色が付く）。縦に並ぶ狭い窓では、段が低くて道が見えるほどの広さが無いので、待たない。</summary>
+    bool WaitForRest => !Flows && _plan is { Rows: false } && (_board == Board.Columns || Cells.Way == "first");
+    /// <summary>通った道から広がるときの、端まで広がる・引く長さ（ms）。区切りの中だけで済む所は、短く。</summary>
+    (double Out, double Back) Trace => Stains ? (Wide ? 1500 : 800, 340) : Wide ? (460, 340) : (300, 220);
     /// <summary>_finger は指で触れている、_keyed はキーボードで指している。</summary>
     bool _open, _finger, _keyed;
     /// <summary>鍵を入れている間（指している所を変えない）。</summary>
@@ -272,9 +291,13 @@ public sealed partial class Zones : UserControl
     double _large = 1;
 
     public event Action<string>? Picked;
+    /// <summary>指しただけでは原文と輪郭を残す。選んだ時にその形で隣へ順に訳を広げる。</summary>
+    public bool SelectionOnly { get; init; }
     /// <summary>いくつでも入れられる場面で、入れた・切った。</summary>
     public event Action<string, bool>? Toggled;
     public event Action? Closed;
+    /// <summary>どれかを指して、名前が出た。</summary>
+    public event Action? Named;
     /// <summary>名前の横に出す、いまの様子と、説明の代わりに出す言葉（どちらも、無ければ null）。</summary>
     public Func<string, (string? State, string? Told)>? Now { get; set; }
     /// <summary>API キーが要る物か（要らなければ null）、要るならまだ無いか。まだ無い物を押すか、錠の印を押すと、選ぶ代わりに Wanted が呼ばれる（場所は、印のすぐ下）。</summary>
@@ -287,6 +310,7 @@ public sealed partial class Zones : UserControl
     public Zones(StageSet set, Cells cells, IReadOnlyList<Choice> choices, Board board = Board.Quarters, bool many = false, Func<Choice, int, Act?>? make = null, Func<string, Route.Way>? way = null)
     {
         (_set, _cells, _board, _many) = (set, cells, board, many);
+        _stain = new Stain(set, cells);
         _apart = make is not null;
         _make = make ?? ((choice, i) => new Words(set, i, choice.Shape));
         IsTabStop = false;
@@ -308,9 +332,10 @@ public sealed partial class Zones : UserControl
             layers[3].Children.InsertAtTop(zone.Box);
             _zones.Add(zone);
             _marks.Children.Add(zone.Spot);
-            _tips.Children.Add(zone.Told);
             _hits.Children.Add(zone.Hit);
         }
+        _tips.Children.Add(_told);
+        layers[1].Children.InsertAtBottom(_stain.All); // 選んでいる所の色の下（道の点が、その上に乗らないように）
         layers[2].Children.InsertAtTop(_seamHost);
         for (var i = 0; i < _sheets.Length; i++) _sheetHost.Children.InsertAtTop((_sheets[i] = MakeSheet()).All);
         _head = _compositor.CreateSpriteVisual();
@@ -319,12 +344,14 @@ public sealed partial class Zones : UserControl
 
         var films = new Canvas { IsHitTestVisible = false };
         foreach (var film in _sheets.Select(s => s.Front.Film).Append(_water.Rings)) films.Children.Add(film.Picture);
+        foreach (var picture in _stain.Pictures) films.Children.Add(picture);
         var root = new Grid { Children = { films, host } };
         if (board == Board.Route) root.Children.Add(_route = new Route(set, way!));
         root.Children.Add(_marks);
         if (_route is not null) root.Children.Add(_route.Air);
         root.Children.Add(_tips);
         root.Children.Add(_hits);
+        _hits.PointerExited += (_, _) => { if ((LanguageColumns || Stains) && !_keyed) Over(-1); };
         _whole = ElementCompositionPreview.GetElementVisual(root);
         _whole.Opacity = 0;
         var under = new Border { IsHitTestVisible = false };
@@ -338,13 +365,13 @@ public sealed partial class Zones : UserControl
         _wait.IsRepeating = false;
         _wait.Tick += (_, _) => Tell();
         _flow = DispatcherQueue.CreateTimer();
-        _flow.Interval = TimeSpan.FromMilliseconds(110); // 通り過ぎるだけの区切りでは、輪だけが走る
         _flow.IsRepeating = false;
         _flow.Tick += (_, _) => Flood();
         SizeChanged += (_, _) =>
         {
             var held = _held ? _over : -1;
             foreach (var sheet in _sheets) Cut(sheet, 0);
+            Fragments(1, 1);
             (_spread, _over, _held) = (false, -1, false);
             Put();
             if (held < 0) return;
@@ -367,25 +394,61 @@ public sealed partial class Zones : UserControl
         film.Children.InsertAtTop(picture);
         dots.Children.InsertAtTop(film);
         if (act is not null) box.Children.InsertAtTop(act.All);
+        if (act is Words words) words.Slow = true;
         var zone = new Zone { Choice = choice, Dots = dots, DotsFilm = film, Foot = _compositor.CreateSpriteVisual(), Box = box, Act = act, Hit = Button(choice, at) };
         Reword(zone);
         return zone;
     }
 
-    /// <summary>区切りの文を、いまの姿に合わせる。訳文になって色が付くのは選んでいる所だけで、点の所は元の文のまま（訳文の出し方を選ぶ場面では、選んだときに出る文）。</summary>
+    /// <summary>
+    /// 区切りの文を、いまの姿に合わせる。訳文になって色が付くのは選んでいる所だけで、ほかは元の文のまま。
+    /// 訳文の出し方を選ぶ場面でも、選んでいる所だけが、その出し方で訳文を見せる（Idle）。
+    /// </summary>
     void Reword(Zone zone)
     {
         if (zone.Act is not Words words) return;
-        (words.Live, words.Told) = (zone.On, zone.Choice.Rest ?? zone.On);
+        words.Play(false);
+        (words.Live, words.Told) = (zone.ShowsTranslation, zone.ShowsTranslation && (zone.Choice.Rest ?? true));
+        words.Points = zone.On && zone.Choice is { Rest: { } usual, Pointed: { } pointed } ? (usual, pointed) : null;
         Lines(words, zone.Choice, 0);
         if (_dress.Shape.Length > 0) words.Wear(_dress); // 設定が届くまでは、まだ姿が決まらない
-        if (_plan is not null) words.Put(zone.At, false);
+        if (_plan is not null) PlaceAct(zone);
     }
+
+    bool Continuous => _board == Board.Quarters && _plan is { Rows: false };
+
+    void PlaceAct(Zone zone)
+    {
+        if (zone.Act is Words words)
+        {
+            words.Continuous = Continuous;
+            // 訳文の出し方は選択中の一文だけを動かす。背景では同じ一文の各区画へ順に訳を通す。
+            if (Continuous && !SelectionOnly)
+            {
+                zone.Box.IsVisible = zone.On;
+                zone.Box.Offset = default;
+                zone.Box.Size = new Vector2((float)ActualWidth, (float)ActualHeight);
+                words.Put(zone.At with { Origin = _plan!.Origin }, false);
+                return;
+            }
+            zone.Box.IsVisible = true;
+        }
+        zone.Act?.Put(zone.At, false);
+    }
+
+    /// <summary>どこも指していない間は、選んでいる所だけが、その出し方をゆっくりくり返して見せる（訳文の出し方を選ぶ場面。指している間は、窓に広がった 1 枚が見せる）。</summary>
+    void Idle(bool on)
+    {
+        if (_chosen >= 0 && _zones[_chosen].Act is Words words) words.Play(on && _open && _over < 0);
+    }
+
+    /// <summary>指したときに、はじめに見せるのは訳文か（指している間だけ、またはふだんだけでも訳文が出る物は、訳文から始める）。</summary>
+    static bool Begins(Choice choice) => choice.Rest is not { } usual || usual || choice.Pointed == true;
 
     /// <summary>背景の形を選ぶ場面では、塗る範囲も囲んで見せる（塗ってある所では、訳文のじゃまをしない濃さで）。</summary>
     static void Lines(Act? act, Choice choice, double ms)
     {
-        if (act is Words words) words.Edge(choice.Shape is null ? 0 : words.Live ? 0.5f : 0.85f, ms);
+        if (act is Words words) words.Edge(choice.Shape is null ? 0 : words.Live ? 0.5f : 0.38f, ms);
     }
 
     Sheet MakeSheet()
@@ -396,7 +459,9 @@ public sealed partial class Zones : UserControl
         var (outer, stage) = (_compositor.CreateContainerVisual(), _compositor.CreateContainerVisual());
         var (ground, foot, picture) = (_compositor.CreateSpriteVisual(), _compositor.CreateSpriteVisual(), Sprite(_set.Brush("bare"), _set.Screen));
         ground.Brush = _compositor.CreateColorBrush(Neo.GroundColor);
-        foreach (var one in new Visual[] { ground, picture, foot }) stage.Children.InsertAtTop(one);
+        var grey = Sprite(_set.Grey(), _set.Screen);
+        grey.Opacity = 0;
+        foreach (var one in new Visual[] { ground, picture, grey, foot }) stage.Children.InsertAtTop(one);
         outer.Children.InsertAtTop(stage);
         var film = _compositor.CreateVisualSurface();
         film.SourceVisual = outer;
@@ -413,11 +478,12 @@ public sealed partial class Zones : UserControl
         shut.SetReferenceParameter("now", now);
         shut.SetScalarParameter("last", Cells.Last);
         hem.StartAnimation("Opacity", shut);
-        foreach (var one in new[] { pixels, show, hem }) all.Children.InsertAtTop(one);
+        var words = _compositor.CreateContainerVisual();
+        foreach (var one in new Visual[] { pixels, show, words, hem }) all.Children.InsertAtTop(one);
         var lit = _compositor.CreateExpressionAnimation("now.T < 0.5 ? 0 : 1");
         lit.SetReferenceParameter("now", now);
         all.StartAnimation("Opacity", lit);
-        return new Sheet { Now = now, All = all, Stage = stage, Base = ground, Picture = picture, Foot = foot, Film = film, Show = show, Pixels = pixels, Hem = hem, Front = _water.Make() };
+        return new Sheet { Now = now, All = all, Stage = stage, Base = ground, Picture = picture, Grey = grey, Foot = foot, Film = film, Show = show, Words = words, Pixels = pixels, Hem = hem, Front = _water.Make() };
     }
 
     static SpriteVisual Sprite(CompositionBrush brush, Rect rect)
@@ -433,9 +499,9 @@ public sealed partial class Zones : UserControl
         (hit.MinWidth, hit.MinHeight, hit.Padding, hit.UseSystemFocusVisuals, hit.FocusVisualMargin) = (0, 0, new Thickness(0), true, new Thickness(5));
         hit.Template = (ControlTemplate)XamlReader.Load($"<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='{hit.GetType().Name}'><Grid Background='#01000000' /></ControlTemplate>");
         hit.Click += (_, _) => Press(at);
-        hit.PointerEntered += (_, e) => Over(at, e.GetCurrentPoint(_hits).Position);
-        hit.PointerMoved += (_, e) => Follow(at, e.GetCurrentPoint(_hits).Position);
-        hit.PointerExited += (_, _) => { if (_over == at) Over(-1); };
+        hit.PointerEntered += (_, e) => { See(e.GetCurrentPoint(_hits).Position); Over(at, _seen); };
+        hit.PointerMoved += (_, e) => { See(e.GetCurrentPoint(_hits).Position); Follow(at, _seen!.Value); };
+        hit.PointerExited += (_, _) => { if (!LanguageColumns && !Stains && _over == at) Over(-1); }; // 横に並ぶ窓では、隣へ移っただけなら離れたことにしない
         hit.GotFocus += (_, _) => { if (_keyed = hit.FocusState == FocusState.Keyboard) Over(at); };
         hit.LostFocus += (_, _) => { if (_keyed && _over == at) Over(-1); };
         return hit;
@@ -459,7 +525,7 @@ public sealed partial class Zones : UserControl
             foreach (var box in new[] { zone.Dots, zone.Box }) (box.Offset, box.Size) = (new Vector3((float)at.X, (float)at.Y, 0), new Vector2((float)at.Width, (float)at.Height));
             (zone.DotsFilm.Offset, zone.DotsFilm.Scale) = (new Vector3(zone.At.Origin, 0), new Vector3(zone.At.Zoom, zone.At.Zoom, 1));
             Feet(zone.Foot, zone.At, h);
-            zone.Act?.Put(zone.At, false);
+            PlaceAct(zone);
             Canvas.SetLeft(zone.Hit, at.X);
             Canvas.SetTop(zone.Hit, at.Y);
             (zone.Hit.Width, zone.Hit.Height) = (at.Width, at.Height);
@@ -469,6 +535,58 @@ public sealed partial class Zones : UserControl
         Marks();
         _route?.Lay(_plan.Origin, _plan.Zoom, new Vector2(w, h));
         Pool(Math.Max(0, _chosen));
+        var (grid, _) = Whole();
+        (_stain.All.Offset, _stain.All.Scale, _stain.All.IsVisible) = (new Vector3(grid, 0), new Vector3(_plan.Zoom, _plan.Zoom, 1), !_plan.Rows);
+        _stain.Clear();
+    }
+
+    // ---- 通った道 ----
+
+    /// <summary>窓に 1 枚だけの、矢印の通った道の色。区切りをまたいでも途切れず、離れたあとも広がって、点に固まりながら乾く。</summary>
+    readonly Stain _stain;
+    (Point At, long When)? _trod;
+
+    /// <summary>道の色を、窓に 1 枚で見せるか（縦に並ぶ狭い窓は、段ごとに絵の寄り方が違うので、段の中だけで広げる）。</summary>
+    bool Stains => Cells.Way == "first" && Motion.On && _plan is { Rows: false };
+
+    /// <summary>1 枚に戻ったときの、点の格子の左上と升の大きさ。</summary>
+    (Vector2 At, float Cell) Whole() => Grid(new Place(new Rect(0, 0, ActualWidth, ActualHeight), _plan!.Origin, _plan.Zoom));
+
+    /// <summary>矢印が通った。</summary>
+    void Tread(Point to)
+    {
+        var (grid, cell) = Whole();
+        Vector2 Cell(Point p) => new(((float)p.X - grid.X) / cell - 0.5f, ((float)p.Y - grid.Y) / cell - 0.5f);
+        var now = Environment.TickCount64;
+        var from = _trod is { } last && now - last.When < 400 ? last.At : to;
+        _trod = (to, now);
+        _stain.Wet(Cell(from), Cell(to), 11);
+    }
+
+    /// <summary>広がっていた 1 枚を、同じ色のまま道の色に渡して、そこから乾かす。文は先に、元の文へ戻す。</summary>
+    void Dry(Sheet sheet, float linger = 1.6f)
+    {
+        if (sheet.Goal <= 0) return;
+        if (sheet != _sheets[_top])
+        {
+            Cut(sheet, 0); // 上の 1 枚に隠れている
+            return;
+        }
+        var (grid, cell) = Whole();
+        _stain.Ebb((x, y) => sheet.Trail!.Covers(grid + new Vector2(x + 0.5f, y + 0.5f) * cell), new Vector2((float)sheet.Centre.X - grid.X, (float)sheet.Centre.Y - grid.Y) / cell, linger);
+        sheet.Goal = 0;
+        sheet.Act?.Play(false);
+        Motion.Slide(sheet.Words, "Opacity", 0, 160);
+        if (sheet.Apart) Fragments(1, 220, 60);
+        var turn = sheet.Turn;
+        Motion.After(60, () => { if (turn == sheet.Turn) sheet.Show.IsVisible = false; }); // 道の色が、確かに出てから外す
+        Motion.After(200, () => { if (turn == sheet.Turn) Cut(sheet, 0); });
+    }
+
+    /// <summary>区切りごとの、元の文。窓いっぱいの 1 枚の文が出ている間は、隠す。</summary>
+    void Fragments(float to, double ms, double delay = 0)
+    {
+        if (!_many) foreach (var zone in _zones) Boxes(zone, to, ms, delay);
     }
 
     /// <summary>水面を、点の格子に合わせる（窓いっぱい。区切りごとに寄り方が違う狭い窓では、その区切りの中だけ）。文と印の行では、波を静かにする。</summary>
@@ -507,6 +625,29 @@ public sealed partial class Zones : UserControl
         var end = Math.Clamp((place.Origin.Y + _set.Frame.Bottom * place.Zoom - top) / tall, 0.4f, 1);
         foot.Brush = Shade([0, 0.35f * end, 0.75f * end, end, 1], [0, 0x68, 0xD4, 0xFF, 0xFF]);
         (foot.Offset, foot.Size) = (new Vector3((float)at.X, (float)at.Y + top, 0), new Vector2((float)at.Width, tall));
+
+        // 絵の横の端が区切りの中に見える所は、端を闇に溶かす
+        foot.Children.RemoveAll();
+        const float soft = 110;
+        var (left, right, wide) = (place.Origin.X + (float)_set.Screen.X * place.Zoom, place.Origin.X + (float)_set.Screen.Right * place.Zoom, (float)at.Width);
+        if (left > 0.5f) Melt(0, left + soft, left, false);
+        if (right < wide - 0.5f) Melt(right - soft, wide - right + soft, wide - right, true);
+
+        void Melt(float x, float length, float shut, bool back)
+        {
+            var (side, dark) = (_compositor.CreateSpriteVisual(), Shade([0, shut / length, (shut + (length - shut) * 0.5f) / length, 1], [0xFF, 0xFF, 0x70, 0]));
+            (dark.StartPoint, dark.EndPoint) = (new Vector2(back ? 1 : 0, 0), new Vector2(back ? 0 : 1, 0));
+            (side.Brush, side.Offset, side.Size) = (dark, new Vector3(x, -top, 0), new Vector2(length, (float)at.Height));
+            foot.Children.InsertAtTop(side);
+        }
+    }
+
+    /// <summary>はじめて入ったときの短い説明（高さ tall）を出してよい高さ（窓の中の、上の縁）。題名の帯のすぐ下は、縦に並ぶ段では 1 段目の文にかかるので、その段の下の縁へ。low は、下の並び（この PC の中）のそば。</summary>
+    public double Spare(double tall, bool low = false)
+    {
+        var rows = _plan is { Rows: true };
+        if (_board == Board.Route) return !low ? 104 - tall / 2 : rows ? _zones[^1].At.At.Y + 10 : ActualHeight - 104 - tall / 2;
+        return rows && _board is Board.Quarters or Board.Columns ? _zones[0].At.At.Bottom - tall - 8 : Head;
     }
 
     /// <summary>狭い窓では、窓いっぱいの絵が、窓を横切る帯になる。その上と下を黒く閉じる（帯の縁も、硬い線にしない）。</summary>
@@ -538,13 +679,22 @@ public sealed partial class Zones : UserControl
         _seams.Clear();
         _seamHost.Children.RemoveAll();
         var faint = (byte)(_board == Board.Route && _plan!.Rows ? 0x52 : 0x8C); // 横の線がいくつも並ぶ狭い窓では、この PC の縁だけがはっきり見えるように
+        var line = _set.En.Height * _plan!.Zoom;
+        var over = _plan.Origin.Y + _set.En.Y * _plan.Zoom - line * 0.6;
+        var under = over + line * 2.2;
         foreach (var zone in _zones)
         {
             var (at, (grid, cell)) = (zone.At.At, Grid(zone.At));
             var dot = Math.Max(1.5f, cell * 0.36f);
             float Snap(float from, double edge) => from + (MathF.Floor(((float)edge - from) / cell) + 0.5f) * cell - dot / 2;
             var (first, last) = (at.X <= 1 ? cell : 0, at.Y <= 1 ? cell : 0);
-            if (at.Right < w - 1) Add(new Point(at.Right + 4, at.Y + at.Height / 2), new Vector2(0, cell), new Vector3(Snap(grid.X, at.Right), Snap(grid.Y, at.Y) - last, 0), new Vector2(dot, (float)at.Height + last * 2), faint);
+            if (at.Right < w - 1)
+            {
+                // 1 つの文が列を通して続く所では、字に重ねない（文の上と下に分けて置く）
+                double[] ends = Continuous ? [at.Y, over, under, at.Bottom] : [at.Y, at.Bottom];
+                for (var i = 0; i < ends.Length; i += 2)
+                    Add(new Point(at.Right + 4, at.Y + at.Height / 2), new Vector2(0, cell), new Vector3(Snap(grid.X, at.Right), Snap(grid.Y, ends[i]) - (i == 0 ? last : 0), 0), new Vector2(dot, (float)(ends[i + 1] - ends[i]) + last * 2), faint);
+            }
             if (at.Bottom < h - 1) Add(new Point(at.X + at.Width / 2, at.Bottom + 4), new Vector2(cell, 0), new Vector3(Snap(grid.X, at.X) - first, Snap(grid.Y, at.Bottom), 0), new Vector2((float)at.Width + first * 2, dot), _board == Board.Route && zone.At.Up != Under(zone) ? (byte)0xE0 : faint);
 
             void Add(Point beyond, Vector2 step, Vector3 from, Vector2 size, byte light)
@@ -572,41 +722,61 @@ public sealed partial class Zones : UserControl
         foreach (var (dots, a, b, always) in _seams) dots.IsVisible = always || a.On == b.On;
     }
 
-    /// <summary>選んでいる所だけ、点を元の色にする。縁は、升ごとにばらけて点へ続く。</summary>
+    /// <summary>選んでいる所だけ、点を元の色にする。縁は、升ごとにばらけて点へ続く（縦に並ぶ狭い窓では、升が大きくて隣の段の字にかかるので、段の四角で切る）。</summary>
     void Paint(Zone zone, Action? done = null)
     {
         if (!zone.On || _plan is null)
         {
-            if (zone.Real is { } old) old.IsVisible = false;
+            if (zone.Real is { IsVisible: true } old && zone.Faded is { } grey)
+            {
+                Motion.Slide(grey, "Opacity", 1, 160, even: true);
+                Motion.Slide(old, "Opacity", 0, 240, 130, even: true);
+                Motion.After(400, () => { if (!zone.On) old.IsVisible = false; });
+            }
             return;
         }
         if (zone.Real is null)
         {
             _realHost.Children.InsertAtTop(zone.Real = _compositor.CreateContainerVisual());
             zone.Colours = [.. Enumerable.Range(0, 4).Select(i => Colour(zone.Real, i))];
+            var mask = _compositor.CreateMaskBrush();
+            mask.Source = _set.Grey();
+            var first = zone.Colours[0];
+            zone.Faded = _compositor.CreateSpriteVisual();
+            (zone.Faded.Brush, zone.Faded.Size, zone.Faded.Offset) = (mask, first.Size, first.Offset);
+            zone.Real.Children.InsertAtTop(zone.Faded);
         }
+        zone.Real.StopAnimation("Opacity");
+        zone.Real.Opacity = 1;
+        zone.Faded!.StopAnimation("Opacity");
+        zone.Faded.Opacity = 0;
         zone.Real.IsVisible = true;
         var (at, (grid, cell)) = (zone.At.At, Grid(zone.At));
         // 窓の縁に届いている側には、縁のばらつきを付けない
         const float beyond = 1000;
-        var left = at.X <= 1 ? -beyond : (float)((at.X - grid.X) / cell);
-        var top = at.Y <= 1 ? -beyond : (float)((at.Y - grid.Y) / cell);
-        var right = at.Right >= ActualWidth - 1 ? beyond * 9 : (float)((at.Right - grid.X) / cell);
-        var bottom = at.Bottom >= ActualHeight - 1 ? beyond * 9 : (float)((at.Bottom - grid.Y) / cell);
+        var rows = _plan.Rows;
+        var left = rows || at.X <= 1 ? -beyond : (float)((at.X - grid.X) / cell);
+        var top = rows || at.Y <= 1 ? -beyond : (float)((at.Y - grid.Y) / cell);
+        var right = rows || at.Right >= ActualWidth - 1 ? beyond * 9 : (float)((at.Right - grid.X) / cell);
+        var bottom = rows || at.Bottom >= ActualHeight - 1 ? beyond * 9 : (float)((at.Bottom - grid.Y) / cell);
         var spill = Math.Clamp((float)Math.Min(at.Width, at.Height) / cell * 0.12f, 1, 5.5f);
         float Inside(float x, float y) => Math.Min(Math.Min(x - left, right - x), Math.Min(y - top, bottom - y));
         (zone.Real.Offset, zone.Real.Scale) = (new Vector3((float)at.X + zone.At.Origin.X, (float)at.Y + zone.At.Origin.Y, 0), new Vector3(zone.At.Zoom, zone.At.Zoom, 1));
-        var patch = zone.Patch = _cells.Patch(Inside, spill);
-        for (var i = 0; i < zone.Colours.Length; i++)
+        var (corner, zoom) = (zone.At.Origin / -zone.At.Zoom, zone.At.Zoom);
+        zone.Real.Clip = rows ? _compositor.CreateRectangleClip(corner.X, corner.Y, corner.X + (float)at.Width / zoom, corner.Y + (float)at.Height / zoom) : null;
+        LoadedImageSurface[] patches = zone.Patches = [.. zone.Colours.Select((_, i) => _cells.Patch(Inside, spill, i))];
+        for (var i = 0; i < patches.Length; i++)
         {
-            var (real, made) = (zone.Colours[i], i == 0 ? patch : _cells.Patch(Inside, spill, i));
+            var (real, made, whole) = (zone.Colours[i], patches[i], i == 0);
+            if (!whole) real.IsVisible = false; // 縁の升は、前の大きさの形のまま見せない
             // 読み終わってから替える（先に替えると、その間だけ色が消える）
             made.LoadCompleted += (_, _) =>
             {
-                if (zone.Patch != patch) return;
+                if (zone.Patches != patches) return;
                 ((CompositionMaskBrush)real.Brush).Mask = Cells.Fit(_compositor.CreateSurfaceBrush(made), real.Size, default, real.Size, _cells.Size);
+                if (whole) ((CompositionMaskBrush)zone.Faded.Brush).Mask = ((CompositionMaskBrush)real.Brush).Mask;
                 real.IsVisible = true;
-                if (made == patch) done?.Invoke();
+                if (whole) done?.Invoke();
             };
         }
     }
@@ -647,11 +817,18 @@ public sealed partial class Zones : UserControl
             sheet.Acts[key] = act = plain ? new Words(_set) : _make(_zones[at].Choice, at);
             if (!plain && act is Words words && _zones[at].Choice is { Rest: { } rest, Pointed: { } pointed }) words.Points = (rest, pointed);
         }
-        if (sheet.Act != act)
+        sheet.Turn++;
+        sheet.Show.IsVisible = true;
+        sheet.Apart = whole && Stains;
+        if (sheet.Act?.All is { } old) old.Parent?.Children.Remove(old);
+        (sheet.Act = act)?.All.Parent?.Children.Remove(act!.All);
+        if (act is not null) Host(sheet).InsertAtTop(act.All);
+        sheet.Words.StopAnimation("Opacity");
+        sheet.Words.Opacity = 0;
+        if (act is Speech fresh)
         {
-            if (sheet.Act is { } old) sheet.Stage.Children.Remove(old.All);
-            if (act is not null) sheet.Stage.Children.InsertAtTop(act.All);
-            sheet.Act = act;
+            fresh.All.StopAnimation("Opacity");
+            fresh.All.Opacity = 1;
         }
         Wear(sheet);
 
@@ -667,6 +844,7 @@ public sealed partial class Zones : UserControl
         (clip.LeftInset, clip.TopInset, clip.RightInset, clip.BottomInset) = ((float)place.At.X, (float)place.At.Y, size.X - (float)place.At.Right, size.Y - (float)place.At.Bottom);
         sheet.Picture.Scale = new Vector3(place.Zoom, place.Zoom, 1);
         sheet.Picture.Offset = corner + new Vector3((float)_set.Screen.X, (float)_set.Screen.Y, 0) * place.Zoom;
+        (sheet.Grey.Offset, sheet.Grey.Scale) = (sheet.Picture.Offset, sheet.Picture.Scale);
         // 載せる物は、区切りの中の位置で置かれる。窓の中の位置に直してから写す
         sheet.Act?.Put(place with { Origin = new Vector2(corner.X, corner.Y) }, whole);
         Lines(sheet.Act, _zones[at].Choice, 0);
@@ -676,6 +854,15 @@ public sealed partial class Zones : UserControl
         if (sheet.Hem.IsVisible = whole && _plan!.Rows) Seal(sheet.Hem, size.X, size.Y);
 
         var (grid, cell) = Grid(place);
+        sheet.Tracing = Cells.Way == "first" && Motion.On;
+        if (sheet.Tracing)
+        {
+            sheet.Wet = false;
+            sheet.Pixels.IsVisible = false;
+            sheet.Trail ??= new ColourTrail(sheet.Front.Film) { Gone = () => { if (sheet.Goal <= 0) Cut(sheet, 0); } };
+            ((CompositionMaskBrush)sheet.Show.Brush).Mask = sheet.Trail.Lay(size, grid, cell, place.At);
+            return sheet;
+        }
         if (sheet.Wet = Flows)
         {
             sheet.Within = place.At;
@@ -691,6 +878,8 @@ public sealed partial class Zones : UserControl
         return sheet;
     }
 
+    static VisualCollection Host(Sheet sheet) => (sheet.Apart ? sheet.Words : sheet.Stage).Children;
+
     void Wear(Sheet sheet)
     {
         if (sheet.Act is Words words) words.Told = sheet.Told;
@@ -702,9 +891,18 @@ public sealed partial class Zones : UserControl
 
     void Cut(Sheet sheet, float to)
     {
+        sheet.Grey.StopAnimation("Opacity");
+        sheet.Grey.Opacity = 0;
         sheet.Now.StopAnimation("T");
         sheet.Now.InsertScalar("T", sheet.Goal = to);
         if (sheet.Wet) _water.Cut(sheet.Front, to > 0);
+        if (sheet.Tracing) sheet.Trail!.Cut(to > 0);
+        if (sheet.Apart)
+        {
+            sheet.Words.StopAnimation("Opacity");
+            sheet.Words.Opacity = to > 0 ? 1 : 0;
+            if (to > 0) Fragments(0, 1);
+        }
         if (to <= 0) sheet.Act?.Play(false);
     }
 
@@ -719,7 +917,24 @@ public sealed partial class Zones : UserControl
     double Grow(Sheet sheet, float to, double ms, double delay = 0)
     {
         sheet.Goal = to;
-        sheet.Act?.Play(to > Near); // まわりだけに出ている間は、まだ動かさない
+        if (to <= Near && sheet.Act is Words words) words.Halt();
+        else sheet.Act?.Play(to > Near); // まわりだけに出ている間は、まだ動かさない
+        if (sheet.Tracing)
+        {
+            // 引くときは、色が先に抜けて灰色になり、点に戻る
+            Motion.Slide(sheet.Grey, "Opacity", to == 0 ? 1 : 0, to == 0 ? ms * 0.46 : 120, even: to == 0);
+            if (ms <= 0) { Cut(sheet, to); return 0; }
+            if (to > 0) sheet.Now.InsertScalar("T", to); // 引くときは、消えきってから 0 にする（先に 0 にすると、途中で絵ごと消える）
+            sheet.Trail!.Start(sheet.Centre, to == Cells.Last, to == 0, ms);
+            if (sheet.Apart)
+            {
+                // 色が広がり始めてから、文が 1 度で替わる
+                var (wait, fade) = (Math.Min(260, ms * 0.17), Math.Min(300, ms * 0.6));
+                Motion.Slide(sheet.Words, "Opacity", 1, fade, wait);
+                Fragments(0, fade * 0.7, wait);
+            }
+            return ms;
+        }
         if (sheet.Wet)
         {
             if (to < Cells.Last) _water.Ebb(sheet.Front, sheet.Centre, ms);
@@ -819,7 +1034,7 @@ public sealed partial class Zones : UserControl
     void Hold(Zone zone)
     {
         _held = true;
-        zone.Told.Hide();
+        _told.Hide();
         _wait.Stop();
         _flow.Stop();
         _route?.Hold();
@@ -860,7 +1075,7 @@ public sealed partial class Zones : UserControl
     {
         if (_plan is null) return;
         Marks();
-        foreach (var zone in _zones) zone.Told.Hide(false);
+        _told.Hide(false);
         if (_over < 0) return;
         Name(_over);
         Wait();
@@ -880,10 +1095,8 @@ public sealed partial class Zones : UserControl
     public void Restate()
     {
         Read();
-        if (_over < 0 || !_open || _held || _plan is null || !_zones[_over].Told.Shown) return;
-        var told = _zones[_over].Told;
-        if (Now?.Invoke(_zones[_over].Choice.Id).State is var state && state == told.Value) return;
-        told.Hide(false);
+        if (_over < 0 || !_open || _held || _plan is null || !Carries(_zones[_over])) return;
+        if (Now?.Invoke(_zones[_over].Choice.Id).State is var state && state == _told.Value) return;
         Name(_over);
         Wait();
     }
@@ -898,14 +1111,16 @@ public sealed partial class Zones : UserControl
         {
             var zone = _zones[i];
             var shut = zone.Lock is not null && Locked?.Invoke(zone.Choice.Id) == true; // 鍵の無い物は、名前のほうがもう暗い
-            Fade.To(zone.Spot, !_open || i == _over && zone.Told.Telling && zone.Covered ? 0 : i == _over || zone.On ? 1 : _spread ? 0.45 : shut ? 1 : _many ? 0.55 : 0.75, 160);
-            if (zone.Choice.Draw is null || _plan!.Rows) continue;
+            Fade.To(zone.Spot, !_open || i == _over && Carries(zone) && _told.Telling && zone.Covered ? 0 : i == _over || zone.On ? 1 : _spread ? 0.45 : shut ? 1 : _many ? 0.55 : 0.75, 160);
+            if (zone.Choice.Draw is null) continue;
             // どれも同じ粗さの点のまま小さくして、真ん中の高さをそろえる。右の端の物は、閉じる印の分だけ左へ
             var (at, sign, small) = (zone.At.At, zone.Sign!, 40 / (_large * Sign.DoorKo.Length));
             var free = at.Right > ActualWidth - 2 ? at.Width - 60 : at.Width;
             ElementCompositionPreview.SetIsTranslationEnabled(zone.Spot, true);
             var spot = ElementCompositionPreview.GetElementVisual(zone.Spot);
-            var (x, y, size) = _open && _spread ? (at.X + (free - sign.Wide * small) / 2 - zone.Mark.X, at.Bottom - 44 - sign.Tall * small / 2 - zone.Mark.Y, small) : (0, 0, 1);
+            var (x, y, size) = _parked && LanguageColumns ? (at.X + (free - sign.Wide * small) / 2 - zone.Mark.X, at.Bottom - 44 - sign.Tall * small / 2 - zone.Mark.Y, small) : (0, 0, 1);
+            if (zone.Destination == (x, y, size)) continue;
+            zone.Destination = (x, y, size);
             foreach (var (name, to) in new[] { ("Translation.X", x), ("Translation.Y", y), ("Scale.X", size), ("Scale.Y", size) }) Motion.Slide(spot, name, (float)to, 260);
         }
     }
@@ -916,22 +1131,36 @@ public sealed partial class Zones : UserControl
         _wait.Start();
     }
 
+    /// <summary>名前の札は 1 枚だけで、指している物の間を移っていく。_named は、いまその札が指している物。</summary>
+    readonly Pop _told = new();
+    Zone? _named;
+
+    bool Carries(Zone zone) => _named == zone && _told.Shown;
+
     /// <summary>名前を浮かび上がらせる: 小さな印では、横に並ぶ窓なら印の上に（説明は、印の所に開く）、縦に並ぶ狭い窓なら印の右に。点の字の名前では、下の段なら印の上、上の段なら印の下に。</summary>
     void Name(int over)
     {
         var (zone, rows) = (_zones[over], _plan!.Rows);
-        var (told, word) = (zone.Told, zone.Choice.Word is not null || zone.Choice.Draw is not null && !rows);
+        var (told, word) = (_told, zone.Choice.Word is not null || zone.Choice.Draw is not null && !rows);
         var (state, instead) = Now?.Invoke(zone.Choice.Id) ?? (null, null);
-        told.Set(zone.Choice.Name, state, instead ?? zone.Choice.Told, big: rows ? 19 : word ? 22 : 25, beside: rows && zone.Choice.Draw is null && !word && !_many);
-        PutTip(zone, false);
-        told.Show(From(zone), rise: zone.At.Up ? -9 : 9);
+        var (big, beside) = (rows ? 19 : word ? 22 : 25, rows && zone.Choice.Draw is null && !word && !_many);
+        _named = zone;
+        if (told.Turn(zone.Choice.Name, state, instead ?? zone.Choice.Told, big, beside: beside)) PutTip(zone, true, 240); // もう出ているので、閉じずに滑って、この物の札になる
+        else
+        {
+            told.Hide(false);
+            told.Set(zone.Choice.Name, state, instead ?? zone.Choice.Told, big, beside: beside);
+            PutTip(zone, false);
+            told.Show(From(zone), rise: zone.At.Up ? -9 : 9);
+        }
+        Named?.Invoke();
     }
 
     /// <summary>ポップアップの場所を決める（glide は、出ている物を滑らせる）。印と、載せた物と、矢印の上には重ねない。</summary>
-    void PutTip(Zone zone, bool glide)
+    void PutTip(Zone zone, bool glide, double ms = 0)
     {
         var rows = _plan!.Rows;
-        var (told, sign, word) = (zone.Told, zone.Sign!, zone.Choice.Word is not null || zone.Choice.Draw is not null && !rows);
+        var (told, sign, word) = (_told, zone.Sign!, zone.Choice.Word is not null || zone.Choice.Draw is not null && !rows);
         var (draw, beside) = (zone.Choice.Draw is not null, rows && !word && !_many);
         var (x, y) = beside ? (zone.Mark.X + sign.Wide + 12, zone.Mark.Y + (draw ? -4 : (sign.Tall - told.Tab.Height) / 2))
             : !word ? (zone.Mark.X, zone.Mark.Y - 10 - told.Height)
@@ -953,9 +1182,9 @@ public sealed partial class Zones : UserControl
         }
         zone.Covered = !beside && x < zone.Mark.X + sign.Wide && y < zone.Mark.Y + sign.Tall && y + told.Height > zone.Mark.Y;
         var to = new Point(Math.Round(x), Math.Round(y));
-        if (glide && to == zone.Tip) return;
+        if (glide && ms == 0 && to == zone.Tip) return;
         zone.Tip = to;
-        told.Move(new Vector2((float)to.X, (float)to.Y), glide);
+        told.Move(new Vector2((float)to.X, (float)to.Y), glide, ms);
     }
 
     /// <summary>印の点の場所（ポップアップの中の位置）。</summary>
@@ -965,54 +1194,113 @@ public sealed partial class Zones : UserControl
     void Tell()
     {
         if (_over < 0 || !_open) return;
-        if (!_zones[_over].Told.Shown) Name(_over);
+        if (!Carries(_zones[_over])) Name(_over);
         else PutTip(_zones[_over], true); // 名前が出たあとに、矢印が上に乗っていれば、よける
-        _zones[_over].Told.Tell(From(_zones[_over]));
-        if (!_many) Spread(null);
+        _told.Tell(From(_zones[_over]));
         Spots();
     }
 
     // ---- 指す ----
 
+    /// <summary>矢印が最後にいた所。</summary>
+    Point? _seen;
+
+    /// <summary>矢印が本当に動いたら、キーボードで指していたことは終わり（中身の側が動いただけの知らせでは、変えない）。</summary>
+    void See(Point at)
+    {
+        if (_keyed && _seen is { } last && Math.Abs(at.X - last.X) + Math.Abs(at.Y - last.Y) > 3) _keyed = false;
+        _seen = at;
+    }
+
     void Over(int at, Point? where = null)
     {
         if (_held || _over == at || at >= 0 && !_open) return;
+        var current = _sheets[_top];
+        var across = LanguageColumns && !Flows && at >= 0 && _over >= 0 &&
+            current.For == _over && current.Act is Speech && current.Goal > 0;
         if (_over >= 0)
         {
-            _zones[_over].Told.Hide();
-            _zones[_over].Act?.Play(false);
+            var previous = _zones[_over];
+            previous.Act?.Play(false);
+            if (SelectionOnly && !Continuous) Lines(previous.Act, previous.Choice, 180);
         }
         _over = at;
+        // 説明は先に閉じる。名前の札は、隣の物へ移るなら閉じない（どこも指さなくなって、少したったら閉じる）
+        var kept = _told.Shown;
+        _told.Hush(90);
+        if (at < 0) Motion.After(120, () => { if (_over < 0 && _open) _told.Hide(); });
+        _wait.Interval = TimeSpan.FromMilliseconds(kept ? 290 : 360);
         _wait.Stop();
         _flow.Stop();
         Run(at < 0 ? _chosen : at, at < 0 ? 900 : 160);
         if (at < 0)
         {
+            if (SelectionOnly && Continuous) Outline(null);
             Settle();
             Spots();
+            Motion.After(900, () => Idle(true));
             return;
         }
+        Idle(false);
         _still = where ?? default;
         if (_keyed) Name(at);
-        else Motion.After(120, () => { if (_over == at && _open && !_held && !_zones[at].Told.Shown) Name(at); }); // 通り過ぎるだけでは、出さない
-        _zones[at].Act?.Play(true);
-        if (Flows)
+        else Motion.After(kept ? 60 : 120, () => { if (_over == at && _open && !_held && !Carries(_zones[at])) Name(at); }); // 通り過ぎるだけでは、出さない
+        if (SelectionOnly)
         {
+            if (Continuous) Outline(_zones[at].Choice.Shape);
+            else if (!_zones[at].ShowsTranslation && _zones[at].Act is Words words) words.Edge(1, 120);
+            if (Stains) Tread(where ?? Middle(at));
+            Spots();
+            Wait();
+            return;
+        }
+        if (_zones[at].Act is not Words) _zones[at].Act?.Play(true); // 画面の文は、広がった 1 枚のほうが動いて見せる
+        if (across)
+        {
+            // 隣の言語も下絵は同じ。広がりと光の中心はそのままに、読む文だけ替える。
+            current.Act!.Play(false);
+            Host(current).Remove(current.Act.All);
+            if (!current.Acts.TryGetValue(at, out var next))
+                current.Acts[at] = next = _make(_zones[at].Choice, at);
+            current.For = at;
+            current.Act = next!;
+            Host(current).InsertAtTop(next!.All);
+            next.Put(new Place(new Rect(0, 0, ActualWidth, ActualHeight), _plan!.Origin, _plan.Zoom), true);
+            next.Play(_spread);
+            _aim = where ?? Middle(at);
+            if (Tracking(current)) Frames.Run(TrackCentre);
+        }
+        else if (Flows)
+        {
+            if (!_many)
+                foreach (var sheet in _sheets)
+                {
+                    if (!sheet.Wet || sheet.For == at || sheet.Goal != Cells.Last) continue;
+                    _water.Halt(sheet.Front); // 通り過ぎた物の色は、もう広がらない
+                    if (sheet.Act is Speech old) Motion.Slide(old.All, "Opacity", 0, 160); // 読む言語の場面は、物ごとに文が違う。前の文が、次の文と混ざって見えないように
+                }
             if (_plan!.Rows) Pool(at);
             Drip(where ?? Middle(at), 1.4f, 3.2f, 0.2f);
-            if (!_many) _flow.Start();
         }
         else if (_spread) Spread(where); // もう窓いっぱいに見せているので、そのまま次の物へ
+        else if (Stains) Dry(_sheets[_top]); // 通っている間は、道に色が付くだけ。手が止まったら、そこから広がって、文が替わる
         else
         {
             Shrink(_sheets[_top]);
             // 色が付いている所は、指しても姿が変わらない（指すと変わる設定を除く）
-            if (!_zones[at].On || _zones[at].Choice.Pointed is not null)
+            if (LanguageColumns || !_zones[at].On || _zones[at].Choice.Pointed is not null)
             {
-                var sheet = Take(at, Wide, _zones[at].Choice.Pointed ?? true);
-                Centre(sheet, where ?? Middle(at));
+                var sheet = Take(at, Wide, Begins(_zones[at].Choice));
+                Centre(sheet, _aim = where ?? Middle(at));
                 Grow(sheet, Near, Cells.Pace.Near);
             }
+        }
+        if (Stains) Tread(where ?? Middle(at));
+        // 手が動いている間は道だけを延ばす。説明を少し先に出し、ひと呼吸おいて広げる。
+        if (!_many && (Flows || !_spread))
+        {
+            _flow.Interval = TimeSpan.FromMilliseconds(WaitForRest ? Stains ? 520 : 240 : Flows || _plan!.Rows ? 110 : 160);
+            _flow.Start();
         }
         Spots();
         Wait();
@@ -1031,11 +1319,42 @@ public sealed partial class Zones : UserControl
             return;
         }
         var sheet = _sheets[_top];
+        if (Stains && sheet.Goal != Cells.Last) Tread(where);
         if (Flows) Stir(where);
-        else if (sheet.For == at && sheet.Goal == Near) Centre(sheet, where);
+        else if (sheet.For == at && Tracking(sheet))
+        {
+            _aim = where;
+            if (Motion.On) Frames.Run(TrackCentre);
+            else Centre(sheet, where);
+        }
         if (Math.Abs(where.X - _still.X) + Math.Abs(where.Y - _still.Y) < 12) return;
         _still = where;
-        if (!_zones[at].Told.Telling) Wait(); // 動かしている間は、まだ説明を出さない
+        if (WaitForRest && _flow.IsRunning)
+        {
+            _flow.Stop();
+            _flow.Start();
+        }
+        if (!_told.Telling) Wait(); // 動かしている間は、まだ説明を出さない
+    }
+
+    Point _aim;
+
+    static bool Tracking(Sheet sheet) => sheet.Goal == Near ||
+        sheet.Tracing && sheet.Trail!.Spreading;
+
+    /// <summary>広がりきるまで、画面が更新されるたびに、いまの矢印の位置へ寄せる。</summary>
+    bool TrackCentre(float seconds)
+    {
+        var sheet = _sheets[_top];
+        if (!_open || _held || _over < 0 || sheet.For != _over || !Tracking(sheet) || sheet.Wet) return false;
+        var dx = _aim.X - sheet.Centre.X;
+        var dy = _aim.Y - sheet.Centre.Y;
+        var moving = dx * dx + dy * dy > 0.25;
+        var k = 1 - Math.Exp(-seconds / 0.045);
+        var next = moving ? new Point(sheet.Centre.X + dx * k, sheet.Centre.Y + dy * k) : _aim;
+        if (sheet.Tracing) sheet.Trail!.Stroke(sheet.Centre, next);
+        Centre(sheet, next);
+        return moving;
     }
 
     /// <summary>水面に、しずくを落とす。</summary>
@@ -1058,8 +1377,9 @@ public sealed partial class Zones : UserControl
     /// <summary>輪の後ろを、指している物の姿が追いかける。</summary>
     void Flood()
     {
-        if (_over < 0 || !_open || _held || _many) return;
+        if (_over < 0 || !_open || _held || _many || SelectionOnly) return;
         Spread(null);
+        if (LanguageColumns) _parked = true;
         Spots();
     }
 
@@ -1067,19 +1387,26 @@ public sealed partial class Zones : UserControl
     void Spread(Point? from)
     {
         var (sheet, swap) = (_sheets[_top], _spread);
-        if (Flows && sheet.For == _over && sheet.Goal == Cells.Last) return; // もう広がっている
+        if (Flows && sheet.For == _over && sheet.Goal == Cells.Last)
+        {
+            if (sheet.Front.Halted) _water.Flow(sheet.Front, _drip, sheet.Within, false); // 途中で止めてあったら、続きから
+            if (sheet.Act is Speech again) Motion.Slide(again.All, "Opacity", 1, 160);
+            _spread = Wide;
+            return;
+        }
         if (sheet.For != _over || sheet.Goal <= 0)
         {
-            sheet = Take(_over, Wide, _zones[_over].Choice.Pointed ?? true);
+            sheet = Take(_over, Wide, Begins(_zones[_over].Choice));
             Centre(sheet, from ?? (Flows ? _drip : _still != default ? _still : Middle(_over)));
         }
-        Grow(sheet, Cells.Last, sheet.Wet ? double.PositiveInfinity : swap ? Cells.Pace.Swap : Cells.Pace.Wide);
+        Grow(sheet, Cells.Last, sheet.Wet ? double.PositiveInfinity : swap ? Cells.Pace.Swap : sheet.Tracing ? Trace.Out : Cells.Pace.Wide);
         _spread = Wide;
     }
 
     void Shrink(Sheet sheet)
     {
-        if (sheet.Goal > 0) Grow(sheet, 0, sheet.Goal > Near ? Cells.Pace.Wide * 0.72 : Cells.Pace.Near * 1.3);
+        if (sheet.Tracing && Stains) Dry(sheet);
+        else if (sheet.Goal > 0) Grow(sheet, 0, sheet.Tracing ? Trace.Back : sheet.Goal > Near ? Cells.Pace.Wide * 0.72 : Cells.Pace.Near * 1.3);
     }
 
     /// <summary>指が離れた: 元の色が引いて、点に戻る。</summary>
@@ -1089,16 +1416,35 @@ public sealed partial class Zones : UserControl
         foreach (var sheet in _sheets)
         {
             if (sheet.Wet && _drip != default) Centre(sheet, _drip); // 水面のときは、最後に矢印があった所へ引く
-            else if (_spread && sheet != _sheets[_top]) Cut(sheet, 0);
+            else if (_spread && sheet != _sheets[_top] && !sheet.Tracing) Cut(sheet, 0);
             Shrink(sheet);
         }
         _spread = false;
     }
 
+    /// <summary>本当に、いま窓を訳しているか（文が行って戻る場面だけで使う）。訳していない間は、エンジンを指すまで、文は止まったまま。</summary>
+    public bool Busy
+    {
+        get => _busy;
+        set
+        {
+            if (_busy == value) return;
+            _busy = value;
+            if (_over < 0 && !_held) Run(_chosen, 200);
+        }
+    }
+
+    bool _busy;
+
     /// <summary>文が、その翻訳エンジンまで行って戻ってくる。</summary>
     void Run(int at, double delay)
     {
         if (_route is null || at < 0 || !_open || _plan is null) return;
+        if (_over < 0 && !_busy)
+        {
+            _route.Rest(Told);
+            return;
+        }
         var zone = _zones[at];
         if (Locked?.Invoke(zone.Choice.Id) == true)
         {
@@ -1120,7 +1466,7 @@ public sealed partial class Zones : UserControl
         {
             Switch(at, !zone.On, _still != default && _over == at ? _still : Middle(at));
             Toggled?.Invoke(zone.Choice.Id, zone.On);
-            if (Now?.Invoke(zone.Choice.Id).State is { } state) zone.Told.Restate(state);
+            if (Now?.Invoke(zone.Choice.Id).State is { } state && Carries(zone)) _told.Restate(state);
             return;
         }
         if (Locked?.Invoke(zone.Choice.Id) == true)
@@ -1129,21 +1475,28 @@ public sealed partial class Zones : UserControl
             Want(zone);
             return;
         }
-        var fresh = at != _chosen;
-        if (fresh)
+        // 一つだけ選ぶ場面では、その場で何度でも選び直せる。選択中の物を押すと戻る。
+        if (at == _chosen)
         {
-            Pick(at);
-            Picked?.Invoke(zone.Choice.Id);
+            Closed?.Invoke();
+            return;
         }
-        if (_finger && fresh)
+        Pick(at);
+        Picked?.Invoke(zone.Choice.Id);
+        _decided = at;
+        if (SelectionOnly) SpreadChoice(at);
+        foreach (var one in zone.Sign?.Lit ?? []) Fade.To(one, 1, 80);
+        if (_finger)
         {
-            // 指で触れたときは、先に見せて、もう一度触れたら閉じる
             _over = at;
             Run(at, 160);
             Tell();
-            return;
         }
-        Closed?.Invoke();
+        if (_over == at && _flow.IsRunning)
+        {
+            _flow.Stop();
+            Flood();
+        }
     }
 
     /// <summary>いくつでも入れられる場面: その区切りを、押した所から色を広げて入れる・色を引いて切る。</summary>
@@ -1174,6 +1527,12 @@ public sealed partial class Zones : UserControl
         else
         {
             Cut(sheet, Cells.Last);
+            if (Stains)
+            {
+                if (zone.Real is { } real) real.IsVisible = false;
+                Dry(sheet, 0.6f); // 切ったことが、すぐ見て分かるように
+                return;
+            }
             Paint(zone);
             Grow(sheet, _over == at ? Near : 0, Cells.Pace.Wide * 0.72);
         }
@@ -1190,22 +1549,60 @@ public sealed partial class Zones : UserControl
         if (_zones.FindIndex(z => z.Choice.Id == id) is >= 0 and var at) Switch(at, on);
     }
 
+    int _previewTurn;
+
+    void ResetPreview()
+    {
+        _previewTurn++;
+        foreach (var zone in _zones)
+        {
+            if (zone.Act is not Words { PreviewShape: not null } words) continue;
+            words.PreviewShape = null;
+            Reword(zone);
+        }
+    }
+
+    /// <summary>1 つの文を通して見せる所: 指した形の輪郭だけを、文のまわりに出す（訳と塗りが替わるのは、選んだとき）。</summary>
+    void Outline(string? shape)
+    {
+        foreach (var zone in _zones) (zone.Act as Words)?.Outline(shape);
+    }
+
+    void SpreadChoice(int at)
+    {
+        var turn = ++_previewTurn;
+        var shape = _zones[at].Choice.Shape;
+        for (var i = 0; i < _zones.Count; i++)
+        {
+            var zone = _zones[i];
+            if (i == at || zone.Act is not Words words) continue;
+            Motion.After(Math.Abs(i - at) * 260, () =>
+            {
+                if (!_open || turn != _previewTurn || at != _chosen) return;
+                words.PreviewShape = shape;
+                Reword(zone);
+                words.RevealTranslation();
+            });
+        }
+    }
+
     void Pick(int at)
     {
         _zones[at].Hit.IsChecked = true;
         if (at == _chosen) return;
+        if (SelectionOnly) ResetPreview();
         var last = _chosen;
         _chosen = at;
         if (last >= 0)
         {
             _zones[last].On = false;
             Light(_zones[last]);
-            Paint(_zones[last]);
             Reword(_zones[last]);
         }
         _zones[at].On = true;
         Light(_zones[at]);
-        Paint(_zones[at]);
+        // 前の区切りの色は、次の色が出てから落とす（先に落とすと、どこにも色の無い間ができる）
+        Paint(_zones[at], () => { if (last >= 0 && !_zones[last].On) Paint(_zones[last]); });
         Reword(_zones[at]);
         Seams();
     }
@@ -1232,6 +1629,9 @@ public sealed partial class Zones : UserControl
         return true;
     }
 
+    /// <summary>キーボードで使っているか。</summary>
+    public bool Keyboard => _zones.Any(z => z.Hit.FocusState == FocusState.Keyboard);
+
     public void Enter(FocusState how) => _zones[Math.Max(0, _chosen)].Hit.Focus(how);
 
     /// <summary>いまの背景の形と、札の色・濃さ。</summary>
@@ -1257,22 +1657,42 @@ public sealed partial class Zones : UserControl
     /// <summary>1 枚の画面の端から、元の色が点に戻っていき、選んでいる所にだけ色が残る。</summary>
     public void Open(double delay)
     {
+        if (SelectionOnly) ResetPreview();
         _wait.Stop();
         _flow.Stop();
         _drip = default;
+        _told.Hide(false);
         foreach (var one in _zones)
         {
-            one.Told.Hide(false);
             Fade.To(one.Spot, 0, 1);
             if (_many) Boxes(one, 0, 1);
         }
         (_over, _spread, _still) = (-1, false, default);
+        _parked = false;
         Put();
         _route?.Rest(Told);
         var at = Math.Max(0, _chosen);
-        var sheet = Take(at, true, true, true);
-        Centre(sheet, Middle(at));
-        Cut(sheet, Cells.Last);
+        var sheet = SelectionOnly ? _sheets[_top] : Take(at, true, true, true);
+        if (SelectionOnly)
+        {
+            if (Continuous && _chosen >= 0)
+            {
+                foreach (var zone in _zones)
+                {
+                    if (zone.On || zone.Act is not Words words) continue;
+                    words.PreviewShape = _zones[_chosen].Choice.Shape;
+                    Reword(zone);
+                }
+            }
+            Cut(sheet, 0);
+            Fragments(1, 1);
+            _trod = null;
+        }
+        else
+        {
+            Centre(sheet, Middle(at));
+            Cut(sheet, Cells.Last);
+        }
         foreach (var other in _sheets) if (other != sheet) Cut(other, 0);
         var pace = Cells.Pace.Wide;
         _dim.StopAnimation("Opacity");
@@ -1282,45 +1702,72 @@ public sealed partial class Zones : UserControl
         _whole.Opacity = 0;
         Motion.Slide(_whole, "Opacity", 1, delay > 0 ? 90 : 1, delay);
         _open = true;
-        _below.IsVisible = false;
+        _below.IsVisible = SelectionOnly;
         Motion.After(delay + 100, () => { if (_open) _below.IsVisible = true; });
-        Motion.After(delay + 90 + pace * 0.3, () => { if (_open && _over < 0 && sheet.Goal == Cells.Last) Shrink(sheet); });
+        Motion.After(delay + 90 + pace * 0.3, () =>
+        {
+            if (!_open) return;
+            if (_over < 0 && sheet.Goal == Cells.Last) Shrink(sheet);
+            if (_many) foreach (var one in _zones) Boxes(one, 1, 220, 150); // 1 枚の文が消えてから
+        });
         Motion.After(delay + 90 + pace * 0.6, Spots);
-        if (_many) foreach (var one in _zones) Boxes(one, 1, 220, delay + 90 + pace * 0.55);
         Motion.After(delay + 90 + pace, () => { if (_open && _over < 0) Run(_chosen, 500); });
+        Motion.After(delay + 90 + pace, () => Idle(true));
     }
 
-    /// <summary>決めた設定が効いた姿が窓いっぱいに広がり、1 枚の画面に戻る。返すのは、後ろの場面が動き出してよくなるまでの長さ（ms）。</summary>
+    /// <summary>選び直したばかりの物（無ければ -1）。閉じるときに、決まったことが見て分かるようにする。</summary>
+    int _decided = -1;
+
+    /// <summary>
+    /// 決めた設定が効いた姿が窓いっぱいに広がり、1 枚の画面に戻る。返すのは、後ろの場面が動き出してよくなるまでの長さ（ms）。
+    /// 選び直したときは、決めた物の印（詰まった升に替わる）と名前だけが、一拍残る（指しただけのときとの違い）。
+    /// </summary>
     public double Close(bool animate)
     {
+        _previewTurn++;
         var ((over, still), at) = ((_over, _still), Math.Max(0, _chosen));
+        var kept = animate && Motion.On && _decided == at ? _zones[at] : null;
+        _decided = -1;
         _wait.Stop();
         _flow.Stop();
         (_open, _over) = (false, -1);
+        if (LanguageColumns) _parked = true;
         _route?.Rest(Told);
+        if (kept is not null && Carries(kept)) _told.Hush();
+        else _told.Hide(animate);
         foreach (var one in _zones)
         {
-            one.Told.Hide(animate);
             one.Act?.Play(false);
             if (_many) Boxes(one, 0, animate ? 110 : 1);
         }
         Spots();
+        if (kept is not null)
+        {
+            Fade.To(kept.Spot, 1, 60);
+            if (Flows) Drip(new Point(kept.Mark.X + kept.Sign!.Wide / 2, kept.Mark.Y + kept.Sign.Tall / 2), 2.4f, 3.6f, 0.2f);
+        }
         var (sheet, ms) = (_sheets[_top], 0.0);
         if (!animate) ms = 0;
         else if (!_spread || sheet.For != at || !sheet.Told || _apart)
         {
             sheet = Take(at, true, true, true);
-            var from = over >= 0 && still != default ? still : Middle(at);
+            var from = SelectionOnly ? Middle(at) : over >= 0 && still != default ? still : Middle(at);
             Centre(sheet, from);
             if (Flows) Drip(from, 1.8f, 3.4f, 0.2f);
-            ms = Grow(sheet, Cells.Last, sheet.Wet ? 430 : Cells.Pace.Wide * 0.6);
+            ms = Grow(sheet, Cells.Last, SelectionOnly && sheet.Tracing ? 260 : sheet.Wet ? 430 : Cells.Pace.Wide * 0.6);
         }
         else if (sheet.Wet) _water.Hurry(sheet.Front, ms = 240); // まだ広がっている途中なら、急いで広げきる
         _spread = false;
         _below.IsVisible = true;
         sheet.Act?.Play(false);
         if (animate) (sheet.Act as Words)?.Edge(0, 140);
-        var wait = animate ? Math.Max(ms, 130) : 0;
+        var wait = animate ? Math.Max(ms, kept is null ? 130 : 460) : 0;
+        if (kept is not null) Motion.After(wait, () =>
+        {
+            if (_open) return;
+            _told.Hide();
+            Fade.To(kept.Spot, 0, 120);
+        });
         Motion.Slide(_whole, "Opacity", 0, animate ? 80 : 1, wait);
         Motion.Slide(_dim, "Opacity", 0, animate ? 260 : 1, animate ? wait + 60 : 0);
         Motion.After(wait, () => { if (!_open) _below.IsVisible = false; });

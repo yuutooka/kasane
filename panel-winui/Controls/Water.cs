@@ -90,6 +90,8 @@ sealed class Water
         internal byte[] Alpha = [];
         internal float Until = -1;
         internal bool Dirty;
+        /// <summary>広がっている途中で止めてあるか。</summary>
+        public bool Halted { get; internal set; }
     }
 
     readonly List<Front> _fronts = [];
@@ -171,11 +173,19 @@ sealed class Water
             front.Come[i] = Math.Min(front.Come[i], _now + away / Chase * (1 + away / Late));
             end = Math.Max(end, front.Come[i]);
         }
-        front.Until = end + 0.05f;
+        (front.Until, front.Halted) = (end + 0.05f, false);
         return (end - _now) * 1000;
     }
 
     static float Luck(int x, int y) => Cells.Scatter(x + 40, y + 60);
+
+    /// <summary>広がっている途中なら、いま届いている所で止める（Flow の fresh でないほうで、続きから広がる）。</summary>
+    public void Halt(Front front)
+    {
+        if (front.Halted || front.Until <= _now) return;
+        for (var i = 0; i < front.Come.Length; i++) if (front.Come[i] > _now) front.Come[i] = float.PositiveInfinity;
+        (front.Until, front.Halted) = (_now + 0.05f, true);
+    }
 
     /// <summary>残りを、ms のうちに広げきる。</summary>
     public void Hurry(Front front, double ms)
@@ -209,7 +219,7 @@ sealed class Water
         if (front.Come.Length == 0) return;
         Array.Fill(front.Come, full ? float.NegativeInfinity : float.PositiveInfinity);
         Array.Fill(front.Gone, float.PositiveInfinity);
-        (front.Until, front.Dirty) = (-1, false);
+        (front.Until, front.Dirty, front.Halted) = (-1, false, false);
         Write(front, false);
     }
 

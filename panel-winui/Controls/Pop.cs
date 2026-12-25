@@ -35,13 +35,20 @@ public sealed partial class Pop : Canvas
     readonly Canvas _sheet = new(), _words = new();
     readonly Border _host = new();
     readonly Dust _dust = new();
-    readonly ContainerVisual _faces;
+    /// <summary>升の型で開く面と、ほかの言葉へ替わったあとの名前の札（1 行ずつの帯）。</summary>
+    readonly ContainerVisual _faces, _rows;
     readonly SpriteVisual _shade;
-    /// <summary>F は名前の札、G は説明の面が開いた段。</summary>
+    /// <summary>F は名前の札、G・H は説明の面が開いた段（替わるときは、前の説明が閉じる間に次の面を用意するので、2 つを交互に使う）。W は名前の札の幅、A は値までの幅（升）。</summary>
     readonly CompositionPropertySet _now;
     readonly Visual _lift, _whole;
     readonly List<LoadedImageSurface> _made = [];
     readonly List<Letter> _name = [], _told = [];
+    /// <summary>いまの、名前の札の面と、説明の面。</summary>
+    readonly List<SpriteVisual> _tab = [], _body = [];
+    string _tells = "G";
+    bool _turned;
+    /// <summary>前の説明の面を片付ける。</summary>
+    Action? _sweep;
     readonly DispatcherTimer _decide = new() { Interval = TimeSpan.FromMilliseconds(25) };
     readonly List<(Letter Letter, double From, double To)> _deciding = [];
     readonly System.Diagnostics.Stopwatch _clock = new();
@@ -66,7 +73,7 @@ public sealed partial class Pop : Canvas
         Children.Add(_sheet);
         var compositor = Tilt.Compositor;
         _now = compositor.CreatePropertySet();
-        foreach (var name in new[] { "F", "G" }) _now.InsertScalar(name, 0);
+        foreach (var name in new[] { "F", "G", "H", "W", "A" }) _now.InsertScalar(name, 0);
         var stack = compositor.CreateContainerVisual();
         ElementCompositionPreview.SetElementChildVisual(_host, stack);
         _shade = compositor.CreateSpriteVisual();
@@ -76,6 +83,7 @@ public sealed partial class Pop : Canvas
         _shade.Opacity = 0;
         stack.Children.InsertAtTop(_shade);
         stack.Children.InsertAtTop(_faces = compositor.CreateContainerVisual());
+        stack.Children.InsertAtTop(_rows = compositor.CreateContainerVisual());
         foreach (var one in new UIElement[] { this, _sheet }) ElementCompositionPreview.SetIsTranslationEnabled(one, true);
         (_lift, _whole) = (ElementCompositionPreview.GetElementVisual(_sheet), ElementCompositionPreview.GetElementVisual(this));
         _whole.IsVisible = false;
@@ -93,8 +101,116 @@ public sealed partial class Pop : Canvas
         var scale = XamlRoot?.RasterizationScale ?? 1;
         var key = (name, value, told, big, right, stem, beside, Way, scale);
         if (_key == key) return;
-        _key = key;
         Clear();
+        Build(key);
+        (_shade.Size, _shade.Offset) = (new Vector2((float)Tab.Width, (float)Tab.Height), new Vector3((float)(right ? Width - Tab.Width : 0), 0, 0));
+    }
+
+    /// <summary>
+    /// 出したまま、ほかの物の札になる: 白い面は閉じずに、幅が升ごとに変わり、字は 1 字ずつ入れ替わる。開いていた説明は先に閉じる（次の説明は、Tell で開く）。
+    /// まだ出ていないときと、右から開く札・字が降りてくる出方では、何もしないで false を返す（Set と Show で出す）。場所は、続けて Move で移す。
+    /// </summary>
+    public bool Turn(string name, string? value = null, string? told = null, double big = 25, bool stem = false, bool beside = false)
+    {
+        if (!Shown || !Motion.On || Way is not ("cells" or "thread") || name.Length == 0 || _key.Item1.Length == 0 || _key.Item5) return false;
+        var key = (name, value, told, big, false, stem, beside, Way, XamlRoot?.RasterizationScale ?? 1);
+        if (_key == key) return true;
+        if (_key.Item9 != key.Item9) return false;
+        _sweep?.Invoke();
+        _decide.Stop();
+        _deciding.Clear();
+        var ((tab, high), across, tells) = ((_wide, Tab.Height), (float)Math.Round(Tab.Width / Cell), _tells);
+        var (old, faces, made) = (_name.Concat(_told).ToArray(), _body.ToArray(), _made.ToArray());
+        for (var i = 0; i < _name.Count; i++)
+        {
+            Run(_name[i].Visual, "Opacity", 0, 70, Math.Min(i, 8) * 12);
+            Run(_name[i].Visual, "Translation.Y", -6, 90, Math.Min(i, 8) * 12);
+        }
+        foreach (var one in _told) Run(one.Visual, "Opacity", 0, 60);
+        Run(_now, tells, 0, 90);
+        foreach (var one in _tab) _faces.Children.Remove(one);
+        foreach (var list in new[] { _tab, _body }) list.Clear();
+        foreach (var list in new[] { _name, _told }) list.Clear();
+        _made.Clear();
+        (Telling, _tells) = (false, tells == "G" ? "H" : "G");
+        foreach (var one in new[] { "F", _tells }) _now.StopAnimation(one);
+        _now.InsertScalar("F", Steps);
+        _now.InsertScalar(_tells, 0);
+        _sweep = () =>
+        {
+            _sweep = null;
+            foreach (var one in old) _words.Children.Remove(one.Block);
+            foreach (var one in faces) _faces.Children.Remove(one);
+            foreach (var one in made) one.Dispose();
+        };
+        var sweep = _sweep;
+        Motion.After(260, () => { if (_sweep == sweep) sweep(); });
+
+        Build(key);
+        foreach (var one in _tab) one.IsVisible = false; // 引っ込めるときに、また使う
+        if (!_turned)
+        {
+            _now.InsertScalar("W", tab);
+            _now.InsertScalar("A", across);
+        }
+        _turned = true;
+        Bands(stem, (float)(high / Tab.Height));
+        var glide = Glide;
+        Run(_now, "W", _wide, 200, 0, glide);
+        Run(_now, "A", (float)Math.Round(Tab.Width / Cell), 200, 0, glide);
+        Run(_shade, "Size.X", (float)Tab.Width, 200, 0, glide);
+        Run(_shade, "Size.Y", (float)Tab.Height, 200, 0, glide);
+        for (var i = 0; i < _name.Count; i++)
+        {
+            _name[i].Block.Text = _name[i].Text;
+            Come(_name[i], 50 + Math.Min(i, 9) * 22, 110, 6);
+        }
+        return true;
+    }
+
+    CompositionEasingFunction? _glide;
+    CompositionEasingFunction Glide => _glide ??= Tilt.Compositor.CreateCubicBezierEasingFunction(new Vector2(0.2f, 0.8f), new Vector2(0.2f, 1));
+
+    /// <summary>幅の変わる名前の札を、升 1 つの高さの帯を重ねて作る。右の縁は、行ごとに少しずれて動く。</summary>
+    void Bands(bool stem, float from)
+    {
+        _rows.Children.RemoveAll();
+        var (compositor, cell, down) = (Tilt.Compositor, (float)Cell, (int)Math.Round(Tab.Height / Cell));
+        var (white, dark) = (compositor.CreateColorBrush(Neo.InkColor), compositor.CreateColorBrush(Color.FromArgb(0xFF, 0x2B, 0x2B, 0x2F)));
+        void Band(int row, CompositionBrush brush, string wide)
+        {
+            var (one, run) = (compositor.CreateSpriteVisual(), compositor.CreateExpressionAnimation($"Max(0, {wide}) * cell"));
+            var over = row > 0 ? 1 : 0; // 滑っている間、行と行の間に筋が見えないように、上の行へ少し重ねる
+            (one.Brush, one.Size, one.Offset) = (brush, new Vector2(0, cell + over), new Vector3(0, row * cell - over, 0));
+            run.SetReferenceParameter("now", _now);
+            run.SetScalarParameter("cell", cell);
+            run.SetScalarParameter("luck", 0.04f + 0.9f * Controls.Cells.Scatter(row * 7 + 3, row * 5 + 2));
+            run.SetScalarParameter("cut", Math.Max(0, 2 - (down - 1 - row))); // 下の角の欠け
+            one.StartAnimation("Size.X", run);
+            _rows.Children.InsertAtTop(one);
+        }
+        for (var row = 0; row < down; row++) Band(row, dark, "Floor(now.A + luck) - cut");
+        for (var row = 0; row < down; row++) Band(row, white, "Min(Floor(now.W + luck), Floor(now.A + luck) - cut)");
+        if (stem)
+            for (var row = 0; row < Math.Max(1, (int)Math.Round(Body.Height / Cell)); row += 2)
+            {
+                var dot = compositor.CreateSpriteVisual();
+                (dot.Brush, dot.Size, dot.Offset) = (white, new Vector2(cell), new Vector3(0, (down + row) * cell, 0));
+                _rows.Children.InsertAtTop(dot);
+            }
+        _rows.IsVisible = true;
+        _rows.StopAnimation("Scale.Y");
+        _rows.Scale = new Vector3(1, from, 1);
+        if (from != 1) Run(_rows, "Scale.Y", 1, 200, 0, Glide);
+    }
+
+    /// <summary>名前の札の幅（升。値は含まない）。</summary>
+    int _wide;
+
+    void Build((string, string?, string?, double, bool, bool, bool, string, double) key)
+    {
+        _key = key;
+        var (name, value, told, big, right, stem, beside, _, scale) = key;
         var cell = Cell = Math.Round(6 * scale) / scale;
         var white = Way is "cells" or "thread";
         int Cells(double v) => (int)Math.Ceiling(v / cell - 0.01);
@@ -107,6 +223,7 @@ public sealed partial class Pop : Canvas
         var (pad, edge) = (cell * 2, cell * 1.5);
         var tab = name.Length == 0 ? 0 : Cells(Wide(names) + pad * 2);
         var tile = value is null ? 0 : Cells(Wide(values) + edge * 2);
+        _wide = tab;
         var body = lines.Count == 0 ? (0, 0) : (Cells(lines.Max(Wide) + pad + (stem ? pad : edge)), Cells(lines.Count * line + cell * 1.6));
         var high = down * cell; // 字を置く高さ（札が高くなっても、字は真ん中に）
         if (beside && lines.Count > 0) down = body.Item2 = Math.Max(down, body.Item2); // 横に開くときは、札と説明の高さをそろえて 1 本の帯にする
@@ -132,13 +249,12 @@ public sealed partial class Pop : Canvas
         {
             var (bx, by) = beside ? (Tab.Width, 0.0) : (right ? full - Body.Width : 0, Tab.Height);
             float Late(int cx, int cy) => Reach(right ? body.Item1 - 1 - cx : cx, beside ? cy : cy * 2, body.Item1, body.Item2);
-            Face("G", bx, by, body.Item1, body.Item2, black, (_, _) => true, Late, false);
+            Face(_tells, bx, by, body.Item1, body.Item2, black, (_, _) => true, Late, false);
             for (var i = 0; i < lines.Count; i++)
                 Place(lines[i], _told, right ? full - pad - Wide(lines[i]) : bx + pad, by + (Body.Height - lines.Count * line) / 2 + i * line, line, small, p => Late((int)((p.X - bx) / cell), 0));
         }
         // 糸: 指している物の所から、升 1 つおきの点が立つ
         if (stem) Face("F", 0, Tab.Height, 1, Math.Max(1, body.Item2), Neo.InkColor, (_, cy) => cy % 2 == 0, (_, cy) => 0.3f * (1 - cy / (float)Math.Max(1, body.Item2)), false);
-        (_shade.Size, _shade.Offset) = (new Vector2((float)Tab.Width, (float)Tab.Height), new Vector3((float)x, 0, 0));
 
         static double Wide(List<(TextBlock, double)> row) => row.Sum(one => one.Item2);
     }
@@ -210,17 +326,22 @@ public sealed partial class Pop : Canvas
         var face = compositor.CreateSpriteVisual();
         (face.Brush, face.Size, face.Offset) = (brush, box, new Vector3((float)(x - Spill * Cell), (float)(y - Spill * Cell), 0));
         _faces.Children.InsertAtTop(face);
+        (frame == "F" ? _tab : _body).Add(face);
     }
 
     void Clear()
     {
+        _sweep?.Invoke();
         _decide.Stop();
         _deciding.Clear();
-        foreach (var name in new[] { "F", "G" })
+        foreach (var name in new[] { "F", "G", "H" })
         {
             _now.StopAnimation(name);
             _now.InsertScalar(name, 0);
         }
+        foreach (var name in new[] { "Size.X", "Size.Y" }) _shade.StopAnimation(name);
+        foreach (var list in new[] { _tab, _body }) list.Clear();
+        Whole();
         _faces.Children.RemoveAll();
         _words.Children.Clear();
         _name.Clear();
@@ -228,6 +349,15 @@ public sealed partial class Pop : Canvas
         foreach (var one in _made) one.Dispose();
         _made.Clear();
         (Shown, Telling, _whole.IsVisible) = (false, false, false);
+    }
+
+    /// <summary>幅の変わる帯から、升の型で開く・閉じる面に戻す。</summary>
+    void Whole()
+    {
+        if (!_turned) return;
+        _turned = _rows.IsVisible = false;
+        foreach (var name in new[] { "W", "A" }) _now.StopAnimation(name);
+        foreach (var one in _tab) one.IsVisible = true;
     }
 
     // ---- 出す・引っ込める ----
@@ -266,19 +396,30 @@ public sealed partial class Pop : Canvas
     {
         if (!Shown || Telling || _told.Count == 0) return;
         Telling = true;
-        Run(_now, "G", Steps, Open + 40);
+        Run(_now, _tells, Steps, Open + 40);
         Say(_told, from, 40);
+    }
+
+    /// <summary>説明の面だけを閉じる（名前の札は残す）。</summary>
+    public void Hush(double ms = Shut)
+    {
+        if (!Telling) return;
+        Telling = false;
+        _deciding.RemoveAll(one => _told.Contains(one.Letter));
+        foreach (var one in _told) Run(one.Visual, "Opacity", 0, 60);
+        Run(_now, _tells, 0, ms);
     }
 
     public void Hide(bool animate = true)
     {
         if (!Shown) return;
         (Shown, Telling) = (false, false);
+        Whole();
         _decide.Stop();
         _deciding.Clear();
         if (!animate || !Motion.On)
         {
-            foreach (var name in new[] { "F", "G" })
+            foreach (var name in new[] { "F", "G", "H" })
             {
                 _now.StopAnimation(name);
                 _now.InsertScalar(name, 0);
@@ -290,13 +431,21 @@ public sealed partial class Pop : Canvas
         }
         foreach (var one in _name.Concat(_told)) Run(one.Visual, "Opacity", 0, 80);
         Run(_shade, "Opacity", 0, 100);
-        foreach (var name in new[] { "F", "G" }) Run(_now, name, 0, Shut);
+        foreach (var name in new[] { "F", _tells }) Run(_now, name, 0, Shut);
         Motion.After(Shut + 80, () => { if (!Shown) _whole.IsVisible = false; });
     }
 
-    /// <summary>場所を移す。glide なら、滑って移る（出たあとに、上に乗った矢印をよけるとき）。</summary>
-    public void Move(Vector2 to, bool glide)
+    /// <summary>場所を移す。glide なら、滑って移る（出たあとに、上に乗った矢印をよけるとき）。ms を決めると、その長さで（ほかの物の札になるとき）。</summary>
+    public void Move(Vector2 to, bool glide, double ms = 0)
     {
+        if (glide && ms > 0 && Motion.On)
+        {
+            var slide = Tilt.Compositor.CreateVector3KeyFrameAnimation();
+            slide.InsertKeyFrame(1, new Vector3(to, 0), Glide);
+            slide.Duration = TimeSpan.FromMilliseconds(ms);
+            _whole.StartAnimation("Translation", slide);
+            return;
+        }
         if (!glide || !Motion.On)
         {
             _whole.StopAnimation("Translation");

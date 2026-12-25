@@ -3,7 +3,7 @@
 //!
 //! 窓の絵は原寸のタイルに切る（重ね 64 px。右端・下端は窓の端に合わせた最後のタイルを足す。
 //! docs/handoff/model/decode/tiles.py と同じ切り方）。タイルごとに復号し、継ぎ目の行を `stitch` でつなぐ。
-//! タイルの大きさは 640x352 と 1280x704（同じ重み）から、窓を速く覆えるほうを選ぶ（開いたときに 1 回の時間を測る）。
+//! タイルの大きさは 640x352 と 1280x704（同じ重み）から、窓を速く覆えるほうを選ぶ（時間の比は決めてある。`pick`）。
 //! 同じ環境に R1（行を読むモデル。reader.rs）と W1（見る係。watcher.rs）も載せる。
 
 pub mod choose;
@@ -213,7 +213,7 @@ pub fn can_read_now() -> Option<bool> {
 
 /// 1 回で鍵を持ったまま R1 に流す行の数（設計 wave3 §3 の R-b と同じ 8 本）。間で鍵を放すので、行の多い画面を
 /// 読んでいる間も、見張りのスレッドの W1（`watch`。待たない）が割り込める
-const READ_CHUNK: usize = 8;
+pub const READ_CHUNK: usize = 8;
 
 /// `read` と同じだが、ほかが使っている間は待つ（OCR を読む係のスレッド用）。行を正面に直すのは鍵の外で（CPU。
 /// 1 行 1 ms ほど）、R1 に流すのは `READ_CHUNK` 本ずつ鍵を取って。途中で検出器が使えなくなれば None。
@@ -283,10 +283,23 @@ pub fn model_paths() -> Vec<PathBuf> {
         .collect()
 }
 
+/// 1280x704 のタイル 1 回は、640x352 の何回分の時間か（AMD の NPU。モデル側の測定 3.30 ms と 11.6 ms、起動 51 回の中央値
+/// 3.5・9 割が 3.2〜3.8）
+const LARGE_PER_SMALL: f32 = 3.5;
+
 /// 窓（幅 `w`・高さ `h`）をいちばん速く覆えるモデルの番号（タイルの数 × 1 回の時間。同じなら前の物）。
+/// 1 回の時間は、知っている大きさなら決まった比で見る。起動のときに測った時間で選ぶと、NPU がほかで少し混んでいただけで
+/// 選ぶタイルが変わり、行の切れ目も変わって、同じ画面が起動のたびに違って読めた（小さいタイルがちょうど 3 倍要る窓は多い）
 fn pick(models: &[(Shape, f32)], w: usize, h: usize) -> usize {
-    let cost = |(s, ms): &(Shape, f32)| (starts(w, s.w).len() * starts(h, s.h).len()) as f32 * ms;
-    (0..models.len()).fold(0, |best, i| if cost(&models[i]) < cost(&models[best]) { i } else { best })
+    let known = |s: &Shape| match (s.w, s.h) {
+        (640, 352) => Some(1.0),
+        (1280, 704) => Some(LARGE_PER_SMALL),
+        _ => None,
+    };
+    let known: Option<Vec<f32>> = models.iter().map(|(s, _)| known(s)).collect();
+    let time = |i: usize| known.as_ref().map_or(models[i].1, |k| k[i]);
+    let cost = |i: usize| (starts(w, models[i].0.w).len() * starts(h, models[i].0.h).len()) as f32 * time(i);
+    (0..models.len()).fold(0, |best, i| if cost(i) < cost(best) { i } else { best })
 }
 
 /// 1 回の検出の時間の内訳（ms）と、使ったタイルの大きさ。
@@ -667,5 +680,19 @@ mod tests {
         assert_eq!(pick(&models, 500, 300), 0);
         // モデルが 1 つなら、それ
         assert_eq!(pick(&models[1..], 500, 300), 0);
+    }
+
+    #[test]
+    fn the_tile_size_does_not_depend_on_the_times_measured_at_start() {
+        // 起動のときに測れた 1 回の時間（ms。小さいタイル・大きいタイル）: ふだん、NPU がほかで混んでいた回
+        for (a, b) in [(3.3, 12.0), (3.7, 11.8), (4.8, 12.0), (8.8, 12.3), (3.3, 22.0)] {
+            let models = [(Shape { c: 3, w: 640, h: 352, u8: true }, a), (Shape { c: 3, w: 1280, h: 704, u8: true }, b)];
+            // 12 枚と 4 枚・6 枚と 2 枚・3 枚と 1 枚 → 小さい。16 枚と 4 枚 → 大きい
+            let picked = [(1349, 1139), (1366, 600), (600, 700), (1920, 1140)].map(|(w, h)| pick(&models, w, h));
+            assert_eq!(picked, [0, 0, 0, 1], "{a} ms・{b} ms");
+        }
+        // 知らない大きさのタイルは、測った時間で選ぶ
+        let other = |ms| [(Shape { c: 3, w: 640, h: 352, u8: true }, 3.3), (Shape { c: 3, w: 960, h: 704, u8: true }, ms)];
+        assert_eq!((pick(&other(5.0), 900, 700), pick(&other(30.0), 900, 700)), (1, 0));
     }
 }

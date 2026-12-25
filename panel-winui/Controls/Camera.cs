@@ -101,15 +101,18 @@ public sealed class Camera
 public static class Motion
 {
     static readonly Windows.UI.ViewManagement.UISettings System = new();
-    public static bool On => System.AnimationsEnabled;
+    /// <summary>確かめる用: Windows の設定は変えずに、動きを切ったときの見え方にする。</summary>
+    static readonly bool Off = Environment.GetEnvironmentVariable("KASANE_STAGE_MOTION") == "off";
+    public static bool On => !Off && System.AnimationsEnabled;
 
     static readonly HashSet<DispatcherQueueTimer> Waiting = [];
 
-    /// <summary>少し待ってから、1 度だけ行う。鳴るまでの間は時計をここで持っておく（どこからも指されていない時計は、途中で片付けられて鳴らないことがある）。</summary>
-    public static void After(double ms, Action then)
+    /// <summary>少し待ってから、1 度だけ行う。鳴るまでの間は時計をここで持っておく（どこからも指されていない時計は、途中で片付けられて鳴らないことがある）。
+    /// whole は、動きではなく、読むため・様子を見るための長さ（Windows で動きを切っていても縮めない）。</summary>
+    public static void After(double ms, Action then, bool whole = false)
     {
         var timer = DispatcherQueue.GetForCurrentThread().CreateTimer();
-        (timer.Interval, timer.IsRepeating) = (TimeSpan.FromMilliseconds(On ? Math.Max(1, ms) : 1), false);
+        (timer.Interval, timer.IsRepeating) = (TimeSpan.FromMilliseconds(On || whole ? Math.Max(1, ms) : 1), false);
         timer.Tick += (_, _) =>
         {
             if (Waiting.Remove(timer)) then();
@@ -119,10 +122,10 @@ public static class Motion
     }
 
     /// <summary>同じ時計で待つ。</summary>
-    public static Task Wait(double ms)
+    public static Task Wait(double ms, bool whole = false)
     {
         var done = new TaskCompletionSource();
-        After(ms, done.SetResult);
+        After(ms, done.SetResult, whole);
         return done.Task;
     }
 

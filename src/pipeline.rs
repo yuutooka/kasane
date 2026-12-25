@@ -1073,20 +1073,37 @@ impl OcrWorker {
                     let ink = (k2_on && reading::enabled() && lifted.is_empty())
                         .then(|| reading::isolate(&mut job.px, w as usize));
                     // 低遅延: K2 の行の検出（NPU。画素だけを見る）を、OCR（CPU）と同時に回す（続けて回すと、1 回の読みが
-                    // 検出の 50 ms ほど長い）。R1 の読みは OCR の語と突き合わせるので、OCR のあと
+                    // 検出の 50 ms ほど長い）。検出が先に終われば、OCR を待つ間に R1 で英語の行を読みはじめる（`read_ahead`。
+                    // 英語の行は OCR の結果によらず読む。OCR の語と突き合わせるのは、OCR のあと）
+                    let ocr_done = std::sync::atomic::AtomicBool::new(false);
                     let ((read, ocr_ms), detected) = std::thread::scope(|s| {
-                        let detect = (k2_on && crate::lag::low_latency())
-                            .then(|| s.spawn(|| crate::k2::detect_wait(&job.px, w as usize, h as usize)));
-                        let read = engine.read_words(&job.px, w, h).map_err(|e| e.to_string());
+                        let detect = (k2_on && crate::lag::low_latency()).then(|| {
+                            s.spawn(|| {
+                                let found = crate::k2::detect_wait(&job.px, w as usize, h as usize);
+                                let ahead = match &found {
+                                    Some(Ok((lines, _))) => read_ahead(&job.px, w as usize, lines, &memo, &ocr_done),
+                                    _ => Vec::new(),
+                                };
+                                (found, ahead)
+                            })
+                        });
+                        let read = engine.read_turned(&job.px, w, h).map_err(|e| e.to_string());
                         let ocr_ms = started.elapsed().as_secs_f64() * 1000.0;
-                        ((read, ocr_ms), detect.map(|d| d.join().ok().flatten()))
+                        ocr_done.store(true, std::sync::atomic::Ordering::Release);
+                        ((read, ocr_ms), detect.map(|d| d.join().unwrap_or_default()))
                     });
-                    let (lines, words) = match read {
-                        Ok((l, w)) => (Ok(l), w),
-                        Err(e) => (Err(e), Vec::new()),
+                    let detected = detected.map(|(found, ahead)| {
+                        memo.ahead = ahead.len();
+                        memo.cache.extend(ahead);
+                        found
+                    });
+                    let (lines, words, turned) = match read {
+                        Ok((l, w, turned)) => (Ok(l), w, turned),
+                        Err(e) => (Err(e), Vec::new(), false),
                     };
                     let k2 = match (&lines, k2_on) {
-                        (Ok(l), true) => k2_reread_with(engine, &job.px, job.area, l, &words, &mut memo, detected),
+                        (Ok(l), true) => k2_reread_with(engine, &job.px, job.area, l, &words, &mut memo, detected)
+                            .map(|k| K2Read { turned, ..k }),
                         _ => None,
                     };
                     let k2_loading = k2_on && k2.is_none() && crate::k2::loading();
@@ -1412,6 +1429,13 @@ struct Ticket {
     asked: Instant,
     /// 追跡を失った新規の行だけ、表示直前にも OCR 入力と同じ位置を確かめる。
     read_patch: Option<ReadPatch>,
+}
+
+/// 新しく出す訳を描いているあいだに、置く入れ物がずれた量。入れ物がもう無ければ（読み直しで中身が無くなった）、どれだけ
+/// 動いたかは分からないので 0: 読んだ所のまま、いまの絵で確かめる（`catch_up`。字がそこに無ければ出さない）。
+fn moved_since_asked(map: &Map, t: &Ticket) -> (i32, i32) {
+    let now = map.containers.iter().find(|c| c.id == t.container).map(|c| c.offset);
+    now.map_or((0, 0), |now| (now.0 - t.offset.0, now.1 - t.offset.1))
 }
 
 impl Ticket {
@@ -3379,7 +3403,7 @@ impl Reader {
         let budget = crate::lag::pick(SEARCH_BUDGET, SEARCH_BUDGET_FAST);
         let mut lost = Duration::ZERO;
         let bounds = img.bounds();
-        let shifts: Vec<Option<(i32, i32)>> = changed
+        let mut shifts: Vec<Option<(i32, i32)>> = changed
             .iter()
             .map(|&i| {
                 let s = &self.map.placements[i];
@@ -3456,13 +3480,24 @@ impl Reader {
                 d
             })
             .collect();
+        let areas: Vec<Rect> = changed.iter().map(|&i| area_of(&self.map.placements[i], frame)).collect();
+        retry_with_found(&areas, &mut shifts, |k, d| {
+            let s = &self.map.placements[changed[k]];
+            let core = clip(s.rel, s.region);
+            let sample = sub_image(&s.sample, s.region, core);
+            let d = find_shift(img, abs_of(core, frame), &sample, areas[k], Some(d), false)?;
+            let kept = stays(changed[k], d);
+            if !kept {
+                refused_shift.push((changed[k], d));
+            }
+            kept.then_some(d)
+        });
         if std::env::var_os("KASANE_DEBUG").is_some() {
             for (&i, d) in changed.iter().zip(&shifts) {
                 eprintln!("    ずれ {:?}: {}", d, self.map.placements[i].text.chars().take(30).collect::<String>());
             }
         }
         // 3. 入れ物（いまは見えている範囲: ページの表示域か窓）ごとの多数決で、ずらすか隠すかを決める
-        let areas: Vec<Rect> = changed.iter().map(|&i| area_of(&self.map.placements[i], frame)).collect();
         edges.changed = areas.clone();
         // 見えている範囲の端から出ていく訳（ずれが見つからず、同じ範囲のほかの訳のずれでずらすと半分以上が範囲の外）は、
         // 見えないから見つからないだけなので、票に数えない（訳が 2 つのとき、1 つが端から出ていくと、残りの 1 つは
@@ -5497,10 +5532,7 @@ impl Reader {
         };
         let moved = match at {
             Some((_, d)) => d,
-            None => {
-                let now = self.map.containers.iter().find(|c| c.id == t.container).map_or((0, 0), |c| c.offset);
-                (now.0 - t.offset.0, now.1 - t.offset.1)
-            }
+            None => moved_since_asked(&self.map, &t),
         };
         let shift_all = |d: (i32, i32), rects: [&mut Rect; 3], block: &mut UiaBlock| {
             for r in rects {
@@ -6587,8 +6619,10 @@ pub(crate) fn shape_read(
     // 数の突き合わせ（設計 wave3 §2）。K2 を開いている途中の回は、R1 が読めなかった回と同じに扱う
     let (mut checks, mut r1_down) = (Vec::new(), k2_loading);
     let mut k2_detail = None;
+    let mut turned = false;
     if let Some(r) = k2 {
         k2_detail = Some(r.detail);
+        turned = r.turned;
         // 突き合わせ（設計 wave3 §1）で直した行と語（語ごとの「確か」も）
         if let Some((l, w)) = r.revised {
             (lines, words) = (l, w);
@@ -6651,11 +6685,7 @@ pub(crate) fn shape_read(
         })
         .map(|(l, _)| l)
         .collect();
-    // 1 行が 2 つに分かれた所をつなぐ: 同じ K2 の行に乗る切れ端と、小文字で続く切れ端
-    let apart = |a: &ocr::Line, b: &ocr::Line| faces_apart(px, area, a, b);
-    let (lines, joined_k2) = join_on_k2_lines(lines, &seen, &apart);
-    let (lines, joined_px) = join_by_pixels(lines, px, area);
-    let (lines, joined_case) = ocr::join_row_continuations(lines, &apart);
+    let (lines, joined) = join_rows(lines, &seen, px, area);
     // K2 が日本語と言った所・字を見なかった所の行は、つないでから捨てる。字の間の広い書体では 1 行が切れ端に分かれ、
     // 切れ端の一部だけを K2 が日本語と見ることがある（Z.A.T.O. の「Did you know that our Sun is a very unusual
     // star?」の「is a」）。先に捨てると、残りがつながらずに別々に訳され、捨てた所は英語のまま残る
@@ -6666,7 +6696,7 @@ pub(crate) fn shape_read(
             // 続く 1 行を、K2 が行ごと日本語と見た: チャットの「… in its own session: 技術資料の…」2026-11-16）
             let reason = if on_japanese(&seen, l.rect) && !clearly_english(&l.text) {
                 Some(6)
-            } else if support.as_deref().is_some_and(|s| without_text(s, l)) {
+            } else if support.as_deref().is_some_and(|s| without_text(s, l, turned)) {
                 Some(7)
             } else {
                 None
@@ -6677,7 +6707,6 @@ pub(crate) fn shape_read(
             reason.is_none()
         })
         .collect();
-    let joined = joined_k2 + joined_px + joined_case;
     let client = relative(area, frame);
     // 語と数の突き合わせを、段落の行と同じ座標（窓の中）にする
     let to_rel = |r: Rect| relative(Rect { x: r.x + area.x, y: r.y + area.y, ..r }, frame);
@@ -6860,6 +6889,8 @@ pub struct K2Read {
     /// 突き合わせ（設計 wave3 §1）で直した OCR の行と語（渡した物と同じ数・同じ順。捨てた語は除き、語が無くなった行は
     /// 文が空）。語ごとに、2 人の読みが合ったか（`Word::sure`）。突き合わせた行が無ければ None
     pub revised: Option<(Vec<ocr::Line>, Vec<Vec<ocr::Word>>)>,
+    /// 渡した OCR の行の箱が、字の位置からずれている（`Ocr::read_turned`。読んだ側が入れる。初めは false）
+    pub turned: bool,
 }
 
 /// 数の突き合わせの結果（設計 wave3 §2）。
@@ -7270,11 +7301,27 @@ fn hint_index(seen: &[K2Seen], r: Rect) -> Option<usize> {
     use crate::k2::decode::Script;
     seen.iter()
         .enumerate()
-        .filter(|(_, s)| s.script == Script::Latin)
+        .filter(|(_, s)| s.script == Script::Latin && on_tilted_line(s, r))
         .map(|(i, s)| (rect_area(clip(s.rect, r)), i))
         .filter(|(a, _)| *a > 0 && a * 2 >= rect_area(r))
         .max_by_key(|(a, _)| *a)
         .map(|(_, i)| i)
+}
+
+/// 傾いた K2 の行（6 度以上）なら、その字の面。傾いていない行・四隅の無い行は None
+fn tilted_plane(s: &K2Seen) -> Option<(crate::geom::LineGeometry, crate::geom::TextPlane)> {
+    let g = s.geometry?;
+    g.plane().filter(|p| p.along[1].abs() >= 0.1).map(|p| (g, p))
+}
+
+/// 傾いた K2 の行の字の帯の上に、`r` の真ん中があるか。傾いた長い行の外接矩形は広く、行から離れた別の札も
+/// 中に入る（図の斜めの線に沿った字と、まわりの札が 728×275 の 1 つの文になった）。傾いていない行・四隅の無い行は true
+fn on_tilted_line(s: &K2Seen, r: Rect) -> bool {
+    let Some((g, plane)) = tilted_plane(s) else { return true };
+    let across = |p: [f32; 2]| plane.to_local(p)[1];
+    let y = across([r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0]);
+    let edges = g.quad.0.map(across);
+    y >= edges.iter().copied().fold(f32::INFINITY, f32::min) && y <= edges.iter().copied().fold(f32::NEG_INFINITY, f32::max)
 }
 
 /// 同じ K2 の英語の行に乗っている OCR の行を、左から 1 つにつなぐ。Windows の OCR は、引用符のあとの空白などで 1 行を
@@ -7286,8 +7333,19 @@ pub fn join_on_k2_lines(
     seen: &[K2Seen],
     apart: &dyn Fn(&ocr::Line, &ocr::Line) -> bool,
 ) -> (Vec<ocr::Line>, usize) {
+    let (lines, joined) = pieces_on_k2_lines(lines, seen, apart);
+    (lines.into_iter().map(|(_, l)| l).collect(), joined)
+}
+
+/// `join_on_k2_lines` と同じ。行ごとに、乗っている K2 の行の番号も返す
+#[allow(clippy::type_complexity)]
+fn pieces_on_k2_lines(
+    lines: Vec<ocr::Line>,
+    seen: &[K2Seen],
+    apart: &dyn Fn(&ocr::Line, &ocr::Line) -> bool,
+) -> (Vec<(Option<usize>, ocr::Line)>, usize) {
     if seen.is_empty() {
-        return (lines, 0);
+        return (lines.into_iter().map(|l| (None, l)).collect(), 0);
     }
     let mut out: Vec<(Option<usize>, ocr::Line)> = Vec::new();
     let mut sorted: Vec<(Option<usize>, ocr::Line)> =
@@ -7305,7 +7363,26 @@ pub fn join_on_k2_lines(
             None => out.push((k, l)),
         }
     }
-    (out.into_iter().map(|(_, l)| l).collect(), joined)
+    (out, joined)
+}
+
+/// 1 行が 2 つに分かれた所をつなぐ: 同じ K2 の行に乗る切れ端・画素で続く切れ端・小文字で続く切れ端。戻り値はつないだ数も
+fn join_rows(lines: Vec<ocr::Line>, seen: &[K2Seen], px: &[u8], area: Rect) -> (Vec<ocr::Line>, usize) {
+    let apart = |a: &ocr::Line, b: &ocr::Line| faces_apart(px, area, a, b);
+    let (lines, on_k2) = pieces_on_k2_lines(lines, seen, &apart);
+    // あとの 2 つは水平の行の決まり（同じ高さに並ぶか、隙間が行の高さの何倍か）。傾いた行の切れ端を囲む箱は行の
+    // 何倍も高く、遠くの札まで続きに見えるので、傾いた K2 の行に乗る物は入れない
+    // （つなぐ前の切れ端で決めた行の番号で見る。つないだ箱の真ん中は、行の帯から外れることがある）
+    let (tilted, lines): (Vec<_>, Vec<_>) =
+        lines.into_iter().partition(|(k, _)| k.is_some_and(|k| tilted_plane(&seen[k]).is_some()));
+    let lines = lines.into_iter().map(|(_, l)| l).collect();
+    let (lines, by_px) = join_by_pixels(lines, px, area);
+    let (mut lines, by_case) = ocr::join_row_continuations(lines, &apart);
+    if !tilted.is_empty() {
+        lines.extend(tilted.into_iter().map(|(_, l)| l));
+        lines.sort_by_key(|l| (l.rect.y + l.rect.h / 2, l.rect.x));
+    }
+    (lines, on_k2 + by_px + by_case)
 }
 
 /// 字の列とみなす、地（帯の明るさの中央値）からの明るさの差
@@ -7503,11 +7580,27 @@ pub fn join_by_pixels(lines: Vec<ocr::Line>, px: &[u8], area: Rect) -> (Vec<ocr:
     (out, joined)
 }
 
+/// OCR の行の文が英語の語として読めるか: 英字 2 字以上の語の半分以上が綴りの辞書の語で、その英字が合わせて 4 字以上あり、
+/// 3 字以上の語を含む（模様を字に読んだ物は、辞書に無い並びか 2 字までの切れ端になる）。辞書が使えなければ false。
+/// `clearly_english` より緩い: あちらは K2 が日本語と言った行を覆す物、こちらは K2 が何も言わない行を残す物
+fn reads_as_words(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphabetic() || c == '\''))
+        .map(|w| w.trim_matches('\''))
+        .filter(|w| w.len() >= 2)
+        .collect();
+    let known: Vec<&str> = words.iter().copied().filter(|w| crate::spell::known(w) == Some(true)).collect();
+    known.len() * 2 >= words.len()
+        && known.iter().any(|w| w.len() >= 3)
+        && known.iter().map(|w| w.len()).sum::<usize>() >= 4
+}
+
 /// K2 が字を見なかった所の OCR の行か（K2 を使えた回だけ。`support` は K2 が字を見た所）。英語・日本語の行と重ならず、
 /// ほかの書きの行と重なっても英字が字の半分に満たない物（ゲージ・模様を字に読んだ: 「I —•••VVØØØC—U••」）。
 /// K2 が受け持つ字の大きさ（x 高さ 4〜24 px）の外の行は、K2 が見落としうるので捨てない: 行の高さが 8〜24 px の行だけを見る
 /// （高 DPI の大きな見出し・とても小さい字は、OCR の行のまま残す）。
-pub fn without_text(support: &[K2Seen], l: &ocr::Line) -> bool {
+/// `turned` は、OCR の箱が字の位置からずれている回か（`Ocr::read_turned`）
+pub fn without_text(support: &[K2Seen], l: &ocr::Line, turned: bool) -> bool {
     use crate::k2::decode::Script;
     if !(K2_SURE_LINE_H.0..=K2_SURE_LINE_H.1).contains(&l.rect.h) {
         return false;
@@ -7527,7 +7620,9 @@ pub fn without_text(support: &[K2Seen], l: &ocr::Line) -> bool {
     }
     let shown: Vec<char> = l.text.chars().filter(|c| !c.is_whitespace()).collect();
     let letters = shown.iter().filter(|c| c.is_ascii_alphabetic()).count();
-    !other || letters * 2 < shown.len()
+    // K2 が黙っていても、OCR が英語の語として読めた行は本物の字（K2 の見落とし）。ただし OCR の箱がずれている回は、K2 が
+    // 正しい所で同じ字を読んでいて、箱の所には字が無い（RimWorld の題のメニュー: 残すと訳が 27 px 下にもう 1 つ出た）
+    (!other || letters * 2 < shown.len()) && (turned || !reads_as_words(&l.text))
 }
 
 // A shifted OCR box may still touch a few pixels of the original line.
@@ -7569,6 +7664,75 @@ pub struct ReadMemo {
     /// 前の回に、OCR の語が全部 R1 と合った行の読み（行のだいたいの位置と OCR の語の文 → 読みと、ベースラインの左端の x）。
     /// 少し揺れる画面（画素は変わるが字は同じ）で、OCR が同じ語を同じ所に読めば、R1 で読み直さない
     agreed_lines: HashMap<u64, (crate::k2::Reading, f32)>,
+    /// `agreed_lines` の行のだいたいの位置だけの指紋（`soft_key` に語を渡さない物）
+    agreed_at: HashSet<u64>,
+    /// この回に、OCR を待つ間に R1 で読んで `cache` に入れた行の数（`read_ahead`）
+    ahead: usize,
+}
+
+/// OCR を待つ間に R1 で先に読んでよい行（位置と画素の指紋つき。点数の高い順）: K2 の英語の行は、OCR の結果によらず
+/// どれも R1 で読む（`k2_reread_with`）。前の回の読みを使える行（画素が同じ・OCR が同じ語を読めば使い回す所）は除く
+fn ahead_lines(
+    px: &[u8],
+    pw: usize,
+    found: &[crate::k2::decode::Line],
+    memo: &ReadMemo,
+    choose: bool,
+) -> Vec<(u64, crate::k2::ReadLine)> {
+    use crate::k2::decode::Script;
+    let mut lines: Vec<_> = found
+        .iter()
+        .filter(|l| l.score >= crate::k2::MIN_SCORE && l.script != Script::Japanese)
+        .map(|l| (l, quad_bounds(&l.quad_window)))
+        .filter(|(_, r)| r.w > 0 && r.h > 0)
+        .collect();
+    lines.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+    let mut taken: Vec<Rect> = Vec::new();
+    let mut out = Vec::new();
+    for (l, core) in lines {
+        if taken.iter().any(|t| rect_area(clip(*t, core)) * 2 >= rect_area(core).min(rect_area(*t))) {
+            continue; // 同じ行を 2 度見つけた
+        }
+        taken.push(core);
+        if l.script != Script::Latin {
+            continue; // ほかの書きの行は、OCR が数を読んだときだけ読む
+        }
+        let rl = crate::k2::ReadLine::of(l);
+        let key = line_key(px, pw, &rl);
+        if memo.cache.get(&key).and_then(|r| swap::kept(r, choose)).is_none() && !memo.agreed_at.contains(&soft_key(&rl, &[])) {
+            out.push((key, rl));
+        }
+    }
+    out.truncate(K2_MAX_R1);
+    out
+}
+
+/// K2 の英語の行を、OCR が終わる（`ocr_done`）まで R1 で読む。1 回に `k2::READ_CHUNK` 行ずつで、OCR が終わったら次へ
+/// 進まない: 残りは、数の行を先にするいつもの順で読む（`k2_reread_with`）。読めなければ空
+fn read_ahead(
+    px: &[u8],
+    pw: usize,
+    found: &[crate::k2::decode::Line],
+    memo: &ReadMemo,
+    ocr_done: &std::sync::atomic::AtomicBool,
+) -> Vec<(u64, crate::k2::Reading)> {
+    let over = || ocr_done.load(std::sync::atomic::Ordering::Acquire);
+    if over() {
+        return Vec::new();
+    }
+    let ornament = |l: &&crate::k2::decode::Line| reading::enabled() && glyph::ornament(px, pw, quad_bounds(&l.quad_window));
+    let found: Vec<_> = found.iter().filter(|l| !ornament(l)).cloned().collect();
+    let ph = px.len() / 4 / pw.max(1);
+    let mut out = Vec::new();
+    for part in ahead_lines(px, pw, &found, memo, crate::panel::choose_reading()).chunks(crate::k2::READ_CHUNK) {
+        if over() {
+            break;
+        }
+        let ask: Vec<crate::k2::ReadLine> = part.iter().map(|(_, l)| l.clone()).collect();
+        let Some(Ok(read)) = crate::k2::read_wait(px, pw, ph, &ask) else { break };
+        out.extend(part.iter().map(|(k, _)| *k).zip(read));
+    }
+    out
 }
 
 /// 行のだいたいの位置（8 px 刻み）と、乗っている OCR の語の文の指紋（`ReadMemo::agreed_lines` の鍵）。
@@ -8149,6 +8313,7 @@ pub fn k2_reread_with(
                 numbers: Vec::new(),
                 r1_down: true,
                 revised: None,
+                turned: false,
             })
         }
     };
@@ -8285,7 +8450,8 @@ pub fn k2_reread_with(
             ask_idx.push(i);
         }
     }
-    let cached = todo.iter().filter(|d| d.reading.is_some()).count();
+    let ahead = std::mem::take(&mut memo.ahead);
+    let cached = todo.iter().filter(|d| d.reading.is_some()).count().saturating_sub(ahead);
     let ask: Vec<crate::k2::ReadLine> = ask_idx.iter().map(|&i| crate::k2::ReadLine::of(todo[i].line)).collect();
     let r1_started = Instant::now();
     let mut r1_ms = 0.0;
@@ -8381,13 +8547,14 @@ pub fn k2_reread_with(
         })
         .collect();
     let debug = std::env::var_os("KASANE_ALIGN_DEBUG").is_some();
-    let mut agreed_lines = HashMap::new();
+    let (mut agreed_lines, mut agreed_at) = (HashMap::new(), HashSet::new());
     let previous_digits = std::mem::take(&mut memo.edited_digits);
     for (d, call) in todo.iter().zip(calls) {
         let Some((calls, mut holes)) = call else { continue };
         if !calls.is_empty() && holes.is_empty() && calls.iter().all(|c| *c == WordCall::Agreed) {
             let r = d.reading.clone().expect("aligned lines have a reading");
             agreed_lines.insert(d.soft, (r, d.line.baseline_window[0][0]));
+            agreed_at.insert(soft_key(&crate::k2::ReadLine::of(d.line), &[]));
         }
         if debug {
             let r = d.reading.as_ref().expect("aligned lines have a reading");
@@ -8544,7 +8711,7 @@ pub fn k2_reread_with(
             }));
         }
     }
-    memo.agreed_lines = agreed_lines;
+    (memo.agreed_lines, memo.agreed_at) = (agreed_lines, agreed_at);
     in_reading_order(words, &mut revised);
     // 位置合わせ: 片寄り（R1 の字の真ん中 − OCR の箱の真ん中の中央値。CTC は字の左寄りで字を出すので、ふつう負）と、
     // そこからのばらつきの 9 割の点（R1 の列）
@@ -8618,7 +8785,7 @@ pub fn k2_reread_with(
     let c = count_align;
     let detail = format!(
         "tiles={} tile={}x{} npu_ms={:.0} decode_ms={:.1} lines={} latin={} japanese={} other={} missed={missed} r1={by_r1} \
-         r1_lines={} r1_cached={cached} r1_ms={r1_ms:.1} reread={} aligned={} agreed={} differed={} took_r1={} by_dict={} \
+         r1_lines={} r1_ahead={ahead} r1_cached={cached} r1_ms={r1_ms:.1} reread={} aligned={} agreed={} differed={} took_r1={} by_dict={} \
          ja_r1={} no_r1={} dropped={} filled={} chosen={} number_missed={number_missed} pos_bias={:.2} pos_out90={:.2} pos_out_max={out_max:.2} dict={} numbers={} sure={} unsure={} unread={} ms={:.0}",
         t.tiles,
         t.tile.0,
@@ -8677,7 +8844,7 @@ pub fn k2_reread_with(
             .collect();
         (ls, ws)
     });
-    Some(K2Read { extra, seen, support: Some(support), detail, numbers, r1_down, revised })
+    Some(K2Read { extra, seen, support: Some(support), detail, numbers, r1_down, revised, turned: false })
 }
 
 /// K2 の行 `core`（絵 `px`、幅 `pw` の中の座標）のうち、読めた区間 `covered`（x の [始め, 終わり)）に入っておらず、
@@ -9594,6 +9761,8 @@ const FULL_SEARCHES: usize = 3;
 /// 0.4〜2 秒かかり、その間すべての訳が止まっていた（docs/follow-cost-2026-12-11.md）
 const SEARCH_BUDGET: Duration = Duration::from_millis(12);
 const SEARCH_BUDGET_FAST: Duration = Duration::from_millis(15);
+/// 見つからなかった訳 1 つを、ほかの訳で見つかったずれで試し直す数（`retry_with_found`）
+const RETRY_SHIFTS: usize = 3;
 /// 速い道で、目印の点で当たりを付ける（`probe::probe_shift`）訳の数の上限（見張り 1 回）。外れたときも 1 つ数 ms
 const PROBES: usize = 4;
 /// 文字の画素（いちばん多い色から離れた画素）の割合がこれより少ない絵は、ずれを決められない（地だけ）
@@ -10523,6 +10692,26 @@ fn leaves_view(at: Rect, (dx, dy): (i32, i32), area: Rect, bounds: Rect) -> bool
 /// 1 px 違うずれで見つかる。前は別の票に数え、1 票になった訳を隠していた）。
 fn near_shift(a: (i32, i32), b: (i32, i32)) -> bool {
     (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1
+}
+
+fn retry_with_found(
+    areas: &[Rect],
+    shifts: &mut [Option<(i32, i32)>],
+    mut fit: impl FnMut(usize, (i32, i32)) -> Option<(i32, i32)>,
+) {
+    let found = shifts.to_vec();
+    for k in (0..found.len()).filter(|&k| found[k].is_none()) {
+        let same = |j: &usize| areas[*j] == areas[k];
+        let ds: Vec<(i32, i32)> = (0..found.len()).filter(same).filter_map(|j| found[j]).collect();
+        let mut tries: Vec<(usize, (i32, i32))> = Vec::new();
+        for &d in &ds {
+            if !tries.iter().any(|&(_, e)| near_shift(e, d)) {
+                tries.push((ds.iter().filter(|&&e| near_shift(e, d)).count(), d));
+            }
+        }
+        tries.sort_by_key(|&(votes, _)| std::cmp::Reverse(votes));
+        shifts[k] = tries.into_iter().take(RETRY_SHIFTS).find_map(|(_, d)| fit(k, d));
+    }
 }
 
 /// 変わった訳ごとに、ずらすずれを決める（None なら隠す）。
@@ -11689,6 +11878,39 @@ mod tests {
     }
 
     #[test]
+    fn a_label_searched_before_the_shift_was_known_is_tried_again_with_it() {
+        let (area, window) = (Rect { x: 0, y: 0, w: 800, h: 600 }, Rect { x: 0, y: 0, w: 900, h: 700 });
+        let gone = 0;
+        let mut shifts = [None, None, Some((0, 570)), None, Some((0, -30)), Some((0, -31)), None];
+        let areas = [area, area, area, area, area, area, window];
+        let mut tried = Vec::new();
+        retry_with_found(&areas, &mut shifts, |k, d| {
+            tried.push((k, d));
+            // 動いた先に本当に字があるのは -30 だけ。字の無くなった訳には、合う所が無い
+            (k != gone && d == (0, -30)).then_some(d)
+        });
+        let up = Some((0, -30));
+        assert_eq!(shifts, [None, up, Some((0, 570)), up, up, Some((0, -31)), None]);
+        // 票の多いずれから試す（1 つだけ遠くへ跳んだ訳のずれは後）。ほかの範囲の訳には試さない
+        assert_eq!(tried.iter().find(|t| t.0 == 1), Some(&(1, (0, -30))));
+        assert!(tried.iter().all(|t| t.0 != 6 && shifts[t.0].is_none_or(|d| d == (0, -30))), "{tried:?}");
+        assert_eq!(tried.iter().filter(|t| t.0 == gone).count(), 2, "{tried:?}");
+    }
+
+    #[test]
+    fn labels_that_all_move_apart_are_not_tried_with_every_shift() {
+        // 項目が別々に揺れるメニュー: 見つかったずれがばらばらでも、試す数は RETRY_SHIFTS まで
+        let area = Rect { x: 0, y: 0, w: 800, h: 600 };
+        let mut shifts: Vec<_> = (0..20).map(|i| (i > 0).then_some((i * 4, i * 3))).collect();
+        let mut n = 0;
+        retry_with_found(&[area; 20], &mut shifts, |_, _| {
+            n += 1;
+            None
+        });
+        assert_eq!((n, shifts[0]), (RETRY_SHIFTS, None));
+    }
+
+    #[test]
     fn full_search_order_rotates_between_frames() {
         let changed = [0, 1, 2, 3, 4];
         let first: Vec<usize> = (0..changed.len())
@@ -11794,6 +12016,66 @@ mod tests {
         // K2 の行に乗らない行はそのまま
         let (lines, n) = join_on_k2_lines(vec![piece("Give up", 640, 70)], &[], &|_, _| false);
         assert_eq!((lines.len(), n), (1, 0));
+    }
+
+    #[test]
+    fn labels_off_a_tilted_k2_line_are_not_joined_by_its_enclosing_box() {
+        // 図の斜めの線に沿った長い字（右上がり）。外接矩形は広く、離れた高さの別の札も中に入る（2026-12-25 の Web の図）
+        let geometry = crate::geom::LineGeometry {
+            quad: crate::geom::Quad([[984.0, 584.0], [1384.0, 304.0], [1402.0, 330.0], [1002.0, 610.0]]),
+            baseline: [[1000.0, 606.0], [1400.0, 326.0]],
+        };
+        assert!(geometry.plane().is_some());
+        let k2 = K2Seen {
+            rect: Rect { x: 984, y: 304, w: 418, h: 306 },
+            script: crate::k2::decode::Script::Latin,
+            x_height: 14.0,
+            geometry: Some(geometry),
+        };
+        let piece = |text: &str, x: i32, y: i32| ocr::Line { text: text.into(), rect: Rect { x, y, w: 60, h: 30 } };
+        // 線の上の切れ端 2 つは 1 本に、線から外れた札は別のまま
+        let (on, off) = ([piece("has former", 1010, 550), piece("location", 1310, 340)], piece("Move", 1320, 560));
+        let (lines, n) = join_on_k2_lines(on.iter().cloned().chain([off]).collect(), &[k2], &|_, _| false);
+        let mut texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        texts.sort();
+        assert_eq!((texts, n), (vec!["Move", "has former location"], 1));
+    }
+
+    #[test]
+    fn a_level_label_is_not_joined_to_pieces_of_a_tilted_line() {
+        // 斜めの行の切れ端 2 つを囲む箱は高さ 207 px になり、「隙間は行の高さの 3 倍まで」が 621 px を許して、150 px 右の
+        // 水平の札「(moved by)」までつないだ（2026-12-25 の Web の図。箱は実際の値）
+        let at = |x, y, w, h| Rect { x, y, w, h };
+        let line = |quad: [[f32; 2]; 4]| K2Seen {
+            rect: quad_bounds(&quad),
+            script: crate::k2::decode::Script::Latin,
+            x_height: 14.0,
+            geometry: Some(crate::geom::LineGeometry { quad: crate::geom::Quad(quad), baseline: [quad[3], quad[2]] }),
+        };
+        let seen = [
+            line([[981.0, 316.0], [1446.0, 659.0], [1428.0, 685.0], [963.0, 342.0]]),
+            line([[1470.0, 416.0], [1670.0, 416.0], [1670.0, 454.0], [1470.0, 454.0]]),
+        ];
+        assert!(seen.iter().all(|s| s.geometry.unwrap().plane().is_some()));
+        let area = at(0, 0, 1700, 700);
+        let mut px = ocr::tests::page(1700, 700, [255, 255, 255]);
+        let pieces = [
+            ("3 has form", at(965, 374, 174, 33)),
+            (".36", at(1257, 533, 69, 48)),
+            ("(moved", at(1476, 418, 121, 34)),
+            ("by)", at(1608, 418, 52, 34)),
+        ];
+        for (_, r) in pieces {
+            for y in r.y..r.y + r.h {
+                for x in (r.x..r.x + r.w).filter(|x| x / 4 % 2 == 0) {
+                    px[((y * 1700 + x) * 4) as usize..][..3].fill(0);
+                }
+            }
+        }
+        let lines = pieces.map(|(t, r)| ocr::Line { text: t.into(), rect: r }).to_vec();
+        let (lines, _) = join_rows(lines, &seen, &px, area);
+        assert!(lines.iter().any(|l| l.text == "(moved by)" && l.rect == at(1476, 418, 184, 34)), "{lines:?}");
+        assert!(lines.iter().all(|l| l.rect.h < 50 || !l.text.contains("moved")), "{lines:?}");
     }
 
     /// R1 の読み（字ごとの x は `x0` から `pitch` おき、確からしさは `conf`）
@@ -12069,23 +12351,93 @@ mod tests {
     }
 
     #[test]
+    fn english_lines_are_read_ahead_of_the_ocr() {
+        use crate::k2::decode::{Line, Polarity, Script};
+        let (w, h) = (400usize, 200usize);
+        let px: Vec<u8> = (0..w * h * 4).map(|i| (i / 7 % 251) as u8).collect();
+        let line = |y: f32, script, score| {
+            let (quad, baseline) = ([[10.0, y], [210.0, y], [210.0, y + 16.0], [10.0, y + 16.0]], [[12.0, y + 12.0], [208.0, y + 12.0]]);
+            Line {
+                quad, baseline, x_height: 8.0, angle_deg: 0.0, script, polarity: Polarity::DarkOnLight, polarity_p: 1.0, score,
+                touches: 0, cells: 20, script_counts: [20, 0, 0], quad_window: quad, baseline_window: baseline,
+                x_height_window: 8.0, stitched: false,
+            }
+        };
+        // 英語の行だけを点数の高い順に。日本語・ほかの書き・点数の低い行・同じ行の 2 本目は読まない
+        let found = [
+            line(20.0, Script::Latin, 0.80),
+            line(50.0, Script::Latin, 0.95),
+            line(52.0, Script::Latin, 0.90),
+            line(80.0, Script::Japanese, 0.95),
+            line(110.0, Script::Other, 0.95),
+            line(140.0, Script::Latin, crate::k2::MIN_SCORE - 0.05),
+        ];
+        let mut memo = ReadMemo::default();
+        let ys = |memo: &ReadMemo| -> Vec<f32> {
+            ahead_lines(&px, w, &found, memo, false).iter().map(|(_, l)| l.baseline[0][1] - 12.0).collect()
+        };
+        assert_eq!(ys(&memo), [50.0, 20.0]);
+        // 前の回の読みを使える行は、先に読まない: 画素が同じ行と、OCR の語が全部合っていた所の行
+        let first = crate::k2::ReadLine::of(&found[1]);
+        memo.cache.insert(line_key(&px, w, &first), reading_at("Hello", 12.0, 8.0, 0.9));
+        assert_eq!(ys(&memo), [20.0]);
+        memo.agreed_at.insert(soft_key(&crate::k2::ReadLine::of(&found[0]), &[]));
+        assert_eq!(ys(&memo), [0.0; 0]);
+        // OCR が先に終わっていれば読まない
+        let done = std::sync::atomic::AtomicBool::new(true);
+        assert!(read_ahead(&px, w, &found, &ReadMemo::default(), &done).is_empty());
+    }
+
+    #[test]
     fn ocr_lines_where_k2_sees_no_text_are_dropped() {
         use crate::k2::decode::Script;
         let line = |text: &str| ocr::Line { text: text.into(), rect: Rect { x: 50, y: 260, w: 220, h: 14 } };
         let at = |script| K2Seen { rect: Rect { x: 48, y: 256, w: 230, h: 20 }, script, x_height: 7.0, geometry: None };
         // ゲージを字に読んだ物: K2 は何も見ていないか、ほかの書きの物を見た
-        assert!(without_text(&[], &line("I —••••••••VVØØØC—U••")));
-        assert!(without_text(&[at(Script::Other)], &line("I —••••••••VVØØØC—U••")));
+        assert!(without_text(&[], &line("I —••••••••VVØØØC—U••"), false));
+        assert!(without_text(&[at(Script::Other)], &line("I —••••••••VVØØØC—U••"), false));
         // K2 の受け持つ大きさの外（高 DPI の大きな見出し・小さすぎる字）は、K2 が見なくても残す
         let big = ocr::Line { text: "Settings".into(), rect: Rect { x: 50, y: 200, w: 300, h: 48 } };
         let tiny = ocr::Line { text: "Version 1.2".into(), rect: Rect { x: 50, y: 200, w: 60, h: 6 } };
-        assert!(!without_text(&[], &big) && !without_text(&[], &tiny));
+        assert!(!without_text(&[], &big, false) && !without_text(&[], &tiny, false));
         // 短い語（英字 3 字以下）は K2 が見なくても残す
-        assert!(!without_text(&[], &line("› PC ›")));
+        assert!(!without_text(&[], &line("› PC ›"), false));
         // 英語の行・日本語の行の上なら残す。ほかの書きでも、英字が多ければ残す
-        assert!(!without_text(&[at(Script::Latin)], &line("You will gain Money faster")));
-        assert!(!without_text(&[at(Script::Japanese)], &line("Config")));
-        assert!(!without_text(&[at(Script::Other)], &line("Money faster")));
+        assert!(!without_text(&[at(Script::Latin)], &line("You will gain Money faster"), false));
+        assert!(!without_text(&[at(Script::Japanese)], &line("Config"), false));
+        assert!(!without_text(&[at(Script::Other)], &line("Money faster"), false));
+    }
+
+    #[test]
+    fn ocr_words_are_kept_where_k2_sees_no_text() {
+        use crate::k2::decode::Script;
+        if crate::spell::known("hello").is_none() {
+            return; // 英語の綴りの辞書が無い PC では、前と同じく捨てる
+        }
+        let line = |text: &str| ocr::Line { text: text.into(), rect: Rect { x: 50, y: 260, w: 220, h: 14 } };
+        let at_line = K2Seen { rect: Rect { x: 48, y: 256, w: 230, h: 20 }, script: Script::Latin, x_height: 7.0, geometry: None };
+        let other = K2Seen { rect: Rect { x: 48, y: 256, w: 230, h: 20 }, script: Script::Other, x_height: 7.0, geometry: None };
+        // K2 が字を見落とした所の、本物の文（画面の題のメニュー・段落の終わりの 1 語・数の付いた札・1 字読み違えた文）
+        for text in [
+            "New colony",
+            "Load game",
+            "Options",
+            "spots.",
+            "counter-",
+            "+1 Food",
+            "E to use",
+            "to the garden. The new model launched recentl is a ma\u{2022}or",
+        ] {
+            assert!(!without_text(&[], &line(text), false), "{text}");
+        }
+        assert!(!without_text(&[other], &line("+1 5 0 0 0 0 Gold"), false));
+        // 模様・ゲージ・ほかの書きの字を英字に読んだ物は、今までどおり捨てる
+        for text in ["I \u{2014}\u{2022}\u{2022}VV\u{d8}\u{d8}\u{d8}C\u{2014}U", "fJt3#fi-Z", "lIl Ul ON) lll", "BIIBHKOC", "vvv nnn uuu"] {
+            assert!(without_text(&[], &line(text), false), "{text}");
+        }
+        // OCR が絵を回して読み、箱がずれている回は、K2 の沈黙が正しい（同じ字を K2 が正しい所で読んでいる）
+        assert!(without_text(&[], &line("New colony"), true));
+        assert!(!without_text(&[at_line], &line("New colony"), true));
     }
 
     #[test]
@@ -12387,6 +12739,49 @@ mod tests {
             follow_support(&mut support, drift, |at| since_read(&px, area, &f, at, drift));
             assert_eq!(support[0].y, r.y + 23);
         }
+    }
+
+    /// 描いているあいだの読み直しで文が 1 つも読めず、訳も片付いて、置く入れ物が無くなった。入れ物のずれを 0 とみなすと、
+    /// それまでにスクロールした量だけ逆へ飛ぶ（録画 real-pan: y=758 で読んだ訳を、窓の外の y=2618 に出した）。
+    #[test]
+    fn a_translation_does_not_jump_when_its_container_is_gone() {
+        let frame = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+        let mut b = placed(vec![], vec![]).block;
+        (b.lines, b.clip) = (vec![Rect { x: 978, y: 758, w: 800, h: 275 }], Some(frame));
+        let mut map = Map::new();
+        map.read(vec![b.clone()], frame, 1.0);
+        let (key, container) = (map.pieces[0].id, map.pieces[0].container);
+        assert_ne!(container, ROOT);
+        map.container_mut(container).unwrap().offset = (0, -1860);
+        let t = Ticket {
+            seq: 1,
+            epoch: 0,
+            want: Want::Show,
+            key,
+            role: b.role,
+            text: b.text.clone(),
+            ja: "体力".into(),
+            frame,
+            scale: 1.0,
+            bounds: b.bounds(),
+            target: None,
+            container,
+            offset: (0, -1860),
+            newer: None,
+            again: 0,
+            asked: Instant::now(),
+            read_patch: None,
+        };
+        // 入れ物があるあいだは、頼んでからずれた分だけ動かす
+        map.container_mut(container).unwrap().offset = (0, -2020);
+        assert_eq!(moved_since_asked(&map, &t), (0, -160));
+        map.read(Vec::new(), frame, 1.0);
+        assert!(map.container(container).is_none());
+        assert_eq!(moved_since_asked(&map, &t), (0, 0), "読んだ所のまま、いまの絵で確かめる");
+        // 同じ範囲をまた読めても、入れ物は新しい物（前のずれは引き継がない）
+        map.read(vec![b], frame, 1.0);
+        assert_ne!(map.pieces[0].container, container);
+        assert_eq!(moved_since_asked(&map, &t), (0, 0));
     }
 
     #[test]

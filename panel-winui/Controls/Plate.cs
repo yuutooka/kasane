@@ -15,8 +15,8 @@ namespace Kasane.Panel.Controls;
 /// </summary>
 public sealed partial class Plate : Canvas
 {
-    /// <summary>試作の窓の書体。かなの幅を詰めていない物（入っていない PC では後ろの書体）。</summary>
-    public static readonly FontFamily Face = new("Noto Sans JP, BIZ UDPGothic, Yu Gothic UI");
+    /// <summary>試作の窓の小さな説明と設定値。</summary>
+    public static FontFamily Face => Neo.Detail;
 
     sealed record Side(Canvas Sheet, TextBlock Name, TextBlock Note);
 

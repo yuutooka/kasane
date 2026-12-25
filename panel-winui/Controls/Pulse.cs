@@ -35,7 +35,7 @@ public static class Pulse
 
     public static void Run(bool on)
     {
-        if (!Motion.On || _on == on) return;
+        if (_on == on) return;
         _on = on;
         Kick();
         if (on) Woke?.Invoke();
@@ -49,11 +49,18 @@ public static class Pulse
         Kick();
     }
 
-    static bool Moving => _on && !_saving;
+    /// <summary>窓を閉じた: ゆっくり止めずに、すぐ止める（続けて鳴ると、もう無い絵を動かそうとして落ちる）。</summary>
+    public static void Halt()
+    {
+        (_on, _rate) = (false, 0);
+        _turn?.Stop();
+    }
+
+    static bool Moving => _on && !_saving && Motion.On;
 
     static void Kick()
     {
-        if (!Moving || !Motion.On) return;
+        if (!Moving) return;
         if (_turn is null)
         {
             _turn = DispatcherQueue.GetForCurrentThread().CreateTimer();

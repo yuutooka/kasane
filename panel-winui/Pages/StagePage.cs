@@ -33,7 +33,7 @@ public sealed partial class StagePage : UserControl
     readonly DotMark _power = DotMark.Power(), _layers = DotMark.Layers();
     readonly Pop _powerTip = new(), _layersTip = new();
     /// <summary>段の名前。隣の段へ移ると、もう 1 枚と入れ替わる。</summary>
-    readonly Pop[] _laneTips = [new(), new()];
+    readonly Pop _laneTip = new();
     readonly Dictionary<Lane, string> _values = [];
     readonly Button _look;
     /// <summary>印の左右の余白と、印の並ぶ帯の高さ。</summary>
@@ -62,12 +62,20 @@ public sealed partial class StagePage : UserControl
         _look = Clear<Button>("kasane の中を見る");
         _look.HorizontalAlignment = HorizontalAlignment.Stretch;
         _look.VerticalAlignment = VerticalAlignment.Stretch;
-        _look.Click += (_, _) => Go(Scene.Inside);
-        _look.PointerEntered += (_, _) => Glow(true);
-        _look.PointerExited += (_, _) => Glow(false);
+        _look.Click += (_, _) => ClickHome();
+        _stage.SizeChanged += (_, _) => { if (_stoppedTip.Shown) PlaceStoppedTip(); };
+        _look.PointerEntered += (_, e) => Look(e.GetCurrentPoint(_stage).Position);
+        _look.PointerMoved += (_, e) => Look(e.GetCurrentPoint(_stage).Position);
+        _look.PointerExited += (_, _) => Look(null);
+        _look.PointerCanceled += (_, _) => Look(null);
         var keyed = false;
         _look.GotFocus += (_, _) => { if (keyed = _look.FocusState == FocusState.Keyboard) Glow(true); };
-        _look.LostFocus += (_, _) => { if (keyed) Glow(false); };
+        _look.LostFocus += (_, _) =>
+        {
+            if (!keyed) return;
+            Glow(false);
+            if (_scene == Scene.Home) _layers.Point(false);
+        };
 
         // 段の外を押すと、元の 1 枚に戻る。段は窓の端まで続くので、名前だけでなく帯のどこを押してもよい
         var around = new Field { Background = new SolidColorBrush(Windows.UI.Color.FromArgb(1, 0, 0, 0)) };
@@ -108,20 +116,20 @@ public sealed partial class StagePage : UserControl
         _power.Click += (_, _) => Toggle();
         _power.Near += near =>
         {
-            if (_scene == Scene.Home) _world.Peek(near);
+            Speak();
             PowerTip(near);
         };
         // 矢印が印のそばを通ると、点が引きずられる（速いほど大きく揺れる）
         AddHandler(PointerMovedEvent, new PointerEventHandler((_, e) => Pass(e.GetCurrentPoint(this) is var p ? p.Position : default, p.Timestamp / 1000.0)), true);
         // 右の印は、画面を押すのと同じ（閉じている間は、画面そのものが押せる所）。いくつでも入れられる場面でも、これで 1 つ戻る
         _layers.Click += (_, _) => Back();
-        _layers.Near += near => Tip(_layersTip, near, _scene == Scene.Home ? "中を見る" : "閉じる", true);
+        _layers.Near += near => { if (_scene != Scene.Home) Tip(_layersTip, near, "閉じる", true); }; // いちばん手前では、Look が決める
         _wait = DispatcherQueue.CreateTimer();
         (_wait.Interval, _wait.IsRepeating) = (TimeSpan.FromMilliseconds(520), false);
-        _wait.Tick += (_, _) => _laneTips[_tip].Tell();
+        _wait.Tick += (_, _) => _laneTip.Tell();
 
-        foreach (var one in new UIElement[] { _layers, _layersTip, _cornerTip }) Canvas.SetZIndex(one, 1); // 選ぶ場面より上
-        foreach (var one in new UIElement[] { _world, _above, _below, _around, _look, _targets, _hand, _layers, _power, _cue, _laneTips[0], _laneTips[1], _powerTip, _layersTip, _cornerTip, _cueTip, _note }) _stage.Children.Add(one);
+        foreach (var one in (UIElement[])[_layers, _layersTip, _cornerTip, _badgeTip, .. _notes]) Canvas.SetZIndex(one, 1); // 選ぶ場面より上
+        foreach (var one in (UIElement[])[_world, _above, _below, _around, _look, _targets, _hand, _layers, _power, _cue, _laneTip, _powerTip, _layersTip, _cornerTip, _badgeTip, _cueTip, _stoppedTip, .. _notes, _note]) _stage.Children.Add(one);
         Closable(false);
         AutomationProperties.SetAccessibilityView(_note, AccessibilityView.Raw);
         _around.Visibility = Visibility.Collapsed;
@@ -131,13 +139,14 @@ public sealed partial class StagePage : UserControl
         // 右クリック（指では長押し）で、どこからでも 1 つ手前へ
         RightTapped += (_, e) =>
         {
-            if (_scene == Scene.Home) return;
+            if (_scene == Scene.Home || _keys?.For is not null && Within(e.OriginalSource as DependencyObject, _keys)) return; // 鍵の欄の右クリックは、貼り付けのため
             e.Handled = true;
             Back();
         };
         Begin();
         Live.Changed += Say;
         Say();
+        Engines.RefreshVariables(DispatcherQueue, Say); // 起動できない訳が「API キーが要る」なのかを、いちばん手前でも言えるように
         Loaded += (_, _) =>
         {
             Titled?.Invoke("kasane", false);
@@ -145,6 +154,12 @@ public sealed partial class StagePage : UserControl
             Hello();
         };
         Try();
+    }
+
+    static bool Within(DependencyObject? one, DependencyObject whole)
+    {
+        while (one is not null && one != whole) one = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(one);
+        return one is not null;
     }
 
     readonly Grid _around;
@@ -177,13 +192,34 @@ public sealed partial class StagePage : UserControl
         return control;
     }
 
+    /// <summary>
+    /// いちばん手前の画面の、どこを指しているか（null は、離れた）。文の上なら、その場で訳になる。右下の印の上なら、絵が少し傾いて、押すと段に分かれることのさわりを見せる。
+    /// 停止中の文では警告を出す。文以外を押せば中を見られる。
+    /// </summary>
+    void Look(Point? at)
+    {
+        if (_scene != Scene.Home || _folding) at = null;
+        Glow(at is { } p && OnLayers(p));
+        if (_scene == Scene.Home) _layers.Point(at is not null);
+        Over(at is not null);
+        Read(at is { } q && _world.Has(q));
+    }
+
+    /// <summary>「中を見る」の印を指した・離れた。</summary>
     void Glow(bool on)
     {
         if (_scene != Scene.Home || _folding) on = false;
         _world.Glow(on);
-        Over(on);
-        if (_scene == Scene.Home) _layers.Point(on);
+        if (_glow == on) return;
+        _glow = on;
+        if (_scene != Scene.Home) return;
+        if (on) _layers.Point(true);
+        Tip(_layersTip, on, "中を見る", true);
     }
+
+    bool _glow;
+
+    bool OnLayers(Point p) => p.Y > _stage.ActualHeight - Foot && p.X > _stage.ActualWidth - _layers.ActualWidth;
 
     /// <summary>右の印は、開いている間だけ「閉じる」として押せる（閉じている間は、画面のどこを押しても開く）。</summary>
     void Closable(bool on)
@@ -194,7 +230,6 @@ public sealed partial class StagePage : UserControl
 
     // ---- 浮かび上がる言葉 ----
 
-    /// <summary>下の印の横に、名前を出す・引っ込める。</summary>
     /// <summary>印の点の、左上の場所。</summary>
     Point Seat(bool right) => new(right ? _stage.ActualWidth - Edge - DotMark.Side : Edge, _stage.ActualHeight - (Foot + DotMark.Side) / 2);
 
@@ -261,12 +296,11 @@ public sealed partial class StagePage : UserControl
         {
             if (_scene != Scene.Home || Running) return;
             _power.Point(true);
-            Motion.After(2200, () => _power.Point(false));
+            Motion.After(2200, () => _power.Point(false), true);
         });
     }
 
     readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _wait;
-    int _tip;
     Lane? _pointed;
     bool _toured, _touring;
     Point? _since;
@@ -278,14 +312,24 @@ public sealed partial class StagePage : UserControl
         _pointed = lane;
         _world.Mark(lane);
         _wait.Stop();
-        _laneTips[_tip].Hide();
-        if (lane is not { } fresh) return;
-        var tip = _laneTips[_tip = 1 - _tip];
+        var tip = _laneTip;
+        tip.Hush(90);
+        if (lane is not { } fresh)
+        {
+            Motion.After(120, () => { if (_pointed is null) tip.Hide(); }); // すぐ隣の段へ移るだけなら、閉じない
+            return;
+        }
+        var (value, told) = (brief ? null : _values.GetValueOrDefault(fresh), brief ? null : Telling(fresh));
+        _wait.Start();
+        if (tip.Turn(What(fresh), value, told, 22, !Low(fresh)))
+        {
+            tip.Move(Over(fresh, tip), true, 240);
+            return;
+        }
         tip.Hide(false);
-        tip.Set(What(fresh), brief ? null : _values.GetValueOrDefault(fresh), brief ? null : Telling(fresh), big: 22, stem: !Low(fresh));
+        tip.Set(What(fresh), value, told, big: 22, stem: !Low(fresh));
         tip.Move(Over(fresh, tip), false);
         tip.Show([.. Enumerable.Range(0, 6).Select(i => new Point(tip.Cell / 2, tip.Tab.Height + i * tip.Cell))], 40, Low(fresh) ? -9 : 9);
-        _wait.Start();
     }
 
     /// <summary>段の名前を出す横の位置: 文の始まりから、少し入った所。</summary>
@@ -335,21 +379,22 @@ public sealed partial class StagePage : UserControl
     void Go(Scene to, bool animate = true)
     {
         if (_scene == to) return;
+        var keyboard = _look.FocusState == FocusState.Keyboard || _lanes.Values.Any(b => b.FocusState == FocusState.Keyboard) || _choices.TryGetValue(_scene, out var used) && used.Keyboard;
         _keys?.Hide();
         var from = _scene;
         _scene = to;
-        var keyboard = _look.FocusState == FocusState.Keyboard || _lanes.Values.Any(b => b.FocusState == FocusState.Keyboard);
+        HideStoppedTip();
         var how = keyboard ? FocusState.Keyboard : FocusState.Pointer;
         _look.Visibility = to == Scene.Home ? Visibility.Visible : Visibility.Collapsed;
         _around.Visibility = _targets.Visibility = to == Scene.Inside ? Visibility.Visible : Visibility.Collapsed;
         _touring = false;
         _pointed = null;
         _wait.Stop();
-        foreach (var tip in new[] { _laneTips[0], _laneTips[1], _powerTip, _layersTip, _cornerTip, _cueTip }) tip.Hide(animate && to != Scene.Home && from != Scene.Home); // 窓の大きさが変わるときは、置いてきぼりにならないように、すぐ消す
+        foreach (var tip in new[] { _laneTip, _powerTip, _layersTip, _cornerTip, _badgeTip, _cueTip }) tip.Hide(animate && to != Scene.Home && from != Scene.Home); // 窓の大きさが変わるときは、置いてきぼりにならないように、すぐ消す
         _cue.Show(false, false); // 窓が広がる前に消す（広がると、真ん中の場所が変わる）
         Teach(false);
         if (to == Scene.Home || from == Scene.Home) Folded?.Invoke(to != Scene.Home, animate); // 窓の大きさを先に決めてから、カメラを動かす
-        Glow(false);
+        Look(null);
         Titled?.Invoke(LaneOf.TryGetValue(to, out var named) ? What(named) : "kasane", to != Scene.Home);
 
         // 選ぶ場面では、絵を窓の下まで使う（起動の印は引っ込める。右下の閉じる印は、どこでも同じ所に残る）
@@ -366,12 +411,13 @@ public sealed partial class StagePage : UserControl
             var choices = _choices[from];
             choices.Told = from != Scene.Turn || _world.Told;
             var wait = choices.Close(animate);
-            _world.Leave(left, animate, Motion.On ? wait : 0);
+            _world.Leave(left, animate, Motion.On && to != Scene.Home ? wait : 0); // いちばん手前へ直接行くときは、すぐ後の Split が続きを決める
             Motion.After(animate ? wait + 120 : 1, () => { if (_scene != from) choices.Visibility = Visibility.Collapsed; });
         }
         if (LaneOf.TryGetValue(to, out var lane))
         {
             var choices = ChoicesOf(to);
+            Check(to, choices);
             choices.Visibility = Visibility.Visible;
             choices.UpdateLayout();
             choices.Told = to != Scene.Turn || _world.Told;
@@ -379,8 +425,10 @@ public sealed partial class StagePage : UserControl
             choices.Open(animate ? 430 : 0); // カメラが正面に着いてから、同じ絵の上で点に戻っていく
             DispatcherQueue.TryEnqueue(() => choices.Enter(how));
         }
-        else if (!LaneOf.ContainsKey(from)) _world.Split(to == Scene.Inside, animate);
+        else if (!LaneOf.ContainsKey(from) || to == Scene.Home) _world.Split(to == Scene.Inside, animate);
         if (to == Scene.Inside && from == Scene.Home && animate) Tour();
+        // はじめて入った場面では、何を選ぶ所かを。2 度目からの翻訳の場面では、訳がいま動いているかを知らせる
+        if (!Meet(to) && to == Scene.Turn) Motion.After(animate ? 900 : 300, () => { if (_scene == Scene.Turn) BadgeTip(true, brief: true); });
         if (to == Scene.Inside) DispatcherQueue.TryEnqueue(() => _lanes[LaneOf.GetValueOrDefault(from, Lane.Text)].Focus(how));
         if (to == Scene.Home) DispatcherQueue.TryEnqueue(() => _look.Focus(how));
         Say();
@@ -392,7 +440,7 @@ public sealed partial class StagePage : UserControl
         _folding = home is not null;
         _world.Fold(home);
         if (!_folding) Rim(0, 0);
-        Glow(false);
+        Look(null);
         if (!_folding) Guide();
     }
 
@@ -413,22 +461,33 @@ public sealed partial class StagePage : UserControl
 
     void Key(object sender, KeyRoutedEventArgs e)
     {
-        if (_keys?.For is not null) return; // 欄に打っている間は、場面を動かさない
+        if (_keys?.For is not null)
+        {
+            // 欄に打っている間は、場面を動かさない。Tab で欄の外へ出たあとも、Esc で閉じられる
+            if (e.Key == VirtualKey.Escape) _keys.Hide();
+            e.Handled |= e.Key == VirtualKey.Escape;
+            return;
+        }
         if (e.Key is VirtualKey.Control or VirtualKey.Menu) Feel();
         if (Down(0x11) || Down(0x12)) return; // 訳しはじめるキーの並びの途中（T だけを、見比べるキーと取り違えない）
         if (e.Key == VirtualKey.Escape && _scene != Scene.Home) Back();
         else if (_choices.TryGetValue(_scene, out var choices) && e.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)
             choices!.Step(e.Key == VirtualKey.Left ? -1 : e.Key == VirtualKey.Right ? 1 : 0, e.Key == VirtualKey.Up ? -1 : e.Key == VirtualKey.Down ? 1 : 0);
         else if (e.Key == VirtualKey.Enter && choices?.Commit() == true) { }
-        else if (e.Key is VirtualKey.M or VirtualKey.T or VirtualKey.L or VirtualKey.F or VirtualKey.D or VirtualKey.K) Compare(e.Key);
+        else if (e.Key is VirtualKey.M or VirtualKey.T or VirtualKey.L or VirtualKey.F or VirtualKey.D or VirtualKey.K or VirtualKey.O) Compare(e.Key);
         else return;
         e.Handled = true;
     }
 
-    /// <summary>見比べる: M で印、T で説明の出方、L で点の替わり方、F で中を見るときの字のまわりの外、D で翻訳の段の点の大きさ、K で起動の印の点が当たるかを替える（形が決まるまで）。</summary>
+    /// <summary>見比べる: M で印、T で説明の出方、L で点の替わり方、F で中を見るときの字のまわりの外、D で翻訳の段の点の大きさ、K で起動の印の点が当たるか、O で止まっているときの左上の印を替える（形が決まるまで）。</summary>
     void Compare(VirtualKey key)
     {
-        if (key == VirtualKey.L) Cells.Way = Next(Cells.Ways, Cells.Way);
+        if (key == VirtualKey.O)
+        {
+            One = !One;
+            Woken?.Invoke(Running || Starting);
+        }
+        else if (key == VirtualKey.L) Cells.Way = Next(Cells.Ways, Cells.Way);
         else if (key == VirtualKey.F) _world.Ground(Next(World.Floors, World.Floor));
         else if (key == VirtualKey.K) DotMark.Touch = !DotMark.Touch;
         else if (key == VirtualKey.D)
@@ -458,18 +517,22 @@ public sealed partial class StagePage : UserControl
             VirtualKey.L => Cells.Way switch { "water" => "替わり方: 水の輪", "wave" => "替わり方: いつもぱらぱら", "short" => "替わり方: 短く控えめ", "cut" => "替わり方: 動かさずにぱっと", _ => "替わり方: はじめだけぱらぱら" },
             VirtualKey.F => World.Floor switch { "melt" => "字のまわりの外: 溶かして無くす", "dots" => "字のまわりの外: 点の絵", _ => "字のまわりの外: 輪郭の線だけ" },
             VirtualKey.D => Turning.Dot switch { "small" => "翻訳の点: 小さめ", "fine" => "翻訳の点: もっと小さめ", _ => "翻訳の点: はじめの大きさ" },
+            VirtualKey.O => One ? "止まっているときの印: 四角 1 枚" : "止まっているときの印: 2 枚のまま",
             VirtualKey.K => DotMark.Touch ? "印の点: ぶつかって押し合う" : "印の点: すり抜ける",
             VirtualKey.M => Sign.Kind switch { "letters" => "印: 点の A〜D", "lines" => "印: 線の A〜D", "serif" => "印: 大きな A〜D", _ => "印: 点の形" },
             _ => Pop.Way switch { "thread" => "言葉: 細い糸から面が開く", "fall" => "言葉: 1 字ずつ降りてくる", "dust" => "言葉: 点がほどけて字になる", _ => "言葉: 升が灯って札になる" },
         };
         Fade.To(_note, 1, 80);
         var said = ++_said;
-        Motion.After(1500, () => { if (_said == said) Fade.To(_note, 0, 400); });
+        Motion.After(1500, () => { if (_said == said) Fade.To(_note, 0, 400); }, true);
 
         static string Next(string[] all, string now) => all[(Array.IndexOf(all, now) + 1) % all.Length];
     }
 
     int _said;
+
+    /// <summary>止まっている間の左上の印を、四角 1 枚にするか（動くと、もう 1 枚が重なる）。</summary>
+    public static bool One { get; private set; } = Environment.GetEnvironmentVariable("KASANE_STAGE_OFF") != "two";
 
     void Place()
     {
@@ -512,7 +575,7 @@ public sealed partial class StagePage : UserControl
 
     /// <summary>
     /// 手順を順に行う。1 つは「待つミリ秒:動作:引数」で、, で続ける。
-    /// move:横:縦:ミリ秒（矢印をそこまで動かす。位置は絵の面の中の割合）、click（矢印の所を押す）、out（矢印が外へ出る）、go:場面、back、key:M|T|L|F|Left|Right|Up|Down、power、
+    /// move:横:縦:ミリ秒（矢印をそこまで動かす。位置は絵の面の中の割合）、click（矢印の所を押す）、out（矢印が外へ出る）、go:場面、back、rest、key:M|T|L|F|Left|Right|Up|Down、power、
     /// chord:ミリ秒（訳しはじめるキーを本当に押したことにして、その間押し続ける）、
     /// 本体の様子を替える windows:数・load:翻訳エンジン・trouble:知らせ、cue（下の真ん中の物を押す）、鍵の欄に type:字数・save・ask（どれも、書き込まない試しの間だけ）。
     /// </summary>
@@ -547,7 +610,7 @@ public sealed partial class StagePage : UserControl
                     if (OnCue(at)) Answer();
                     else if (_scene is Scene.Home or Scene.Inside && OnPower(at))
                         Toggle();
-                    else if (_scene == Scene.Home) Go(Scene.Inside);
+                    else if (_scene == Scene.Home) ClickHome();
                     else if (OnLayers(at)) Back();
                     else if (_scene == Scene.Inside) { if (_world.At(at) is { } lane) Open(lane); else Go(Scene.Home); }
                     else _choices[_scene].PressUnder(at);
@@ -558,6 +621,7 @@ public sealed partial class StagePage : UserControl
                     break;
                 case "go": Go(Enum.Parse<Scene>(part[2], true)); break;
                 case "back": Back(); break;
+                case "rest": Rest(); break; // 窓をしまうときと同じ戻り方
                 case "power": Toggle(); break;
                 case "windows": _pretend = Pretend(int.Parse(part[2])); Say(); break;
                 case "load": _pretend = Pretend(0, "loading", part[2]); Say(); break;
@@ -581,8 +645,6 @@ public sealed partial class StagePage : UserControl
 
         bool OnPower(Point p) => p.Y > _stage.ActualHeight - Foot && p.X < _power.Width;
         bool OnCue(Point p) => _scene == Scene.Home && _cue.IsHitTestVisible && new Rect(_cue.Margin.Left, _cue.Margin.Top, _cue.Width, _cue.Height).Contains(p);
-        bool OnLayers(Point p) => p.Y > _stage.ActualHeight - Foot && p.X > _stage.ActualWidth - _layers.ActualWidth;
-
         void Hover(Point? p)
         {
             if (p is { } passed) Pass(passed, Environment.TickCount64);
@@ -598,7 +660,7 @@ public sealed partial class StagePage : UserControl
                 var (power, layers) = (!cue && p is { } a && OnPower(a), _scene == Scene.Inside && p is { } b && OnLayers(b));
                 _power.Point(power);
                 _cue.Point(cue);
-                if (_scene == Scene.Home) Glow(p is not null && !power && !cue);
+                if (_scene == Scene.Home) Look(power || cue ? null : p);
                 else
                 {
                     _layers.Point(layers);

@@ -75,7 +75,7 @@ public abstract class Toggling : Act
         {
             await Once(Gone);
             if (Gone() || !Motion.On) return;
-            while (!Gone() && !Pulse.Awake) await Motion.Wait(400);
+            while (!Gone() && !Pulse.Awake) await Motion.Wait(400, true);
         }
     }
 

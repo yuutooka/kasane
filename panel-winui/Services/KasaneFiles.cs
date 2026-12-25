@@ -53,10 +53,30 @@ public static class KasaneFiles
     /// <summary>配った形の本体（panel\ の 1 つ上の kasane.exe）。無ければ null。</summary>
     public static string? BundledExe => AppRoot is { } root ? Path.Combine(root, "kasane.exe") : null;
 
+    /// <summary>
+    /// 開発の組み立て（リポジトリの panel-winui\bin\…）なら、同じリポジトリで組んだ本体（target\release\kasane.exe）の場所。まだ組んでいなくても返す。
+    /// </summary>
+    static readonly string? _built = FindBuilt();
+
+    static string? FindBuilt()
+    {
+        for (var at = new DirectoryInfo(AppContext.BaseDirectory); at?.Parent is { } up; at = up)
+            if (at.Name.Equals("bin", StringComparison.OrdinalIgnoreCase) && up.Name.Equals("panel-winui", StringComparison.OrdinalIgnoreCase) && up.Parent is { } root)
+                return Path.Combine(root.FullName, "target", "release", "kasane.exe");
+        return null;
+    }
+
+    /// <summary>
+    /// このパネルと組になっている本体: 環境変数 KASANE_EXE、配った形の本体、同じリポジトリで組んだ本体の順。無ければ null。
+    /// status.json の exe より先に見る（最後に動かした本体の場所なので、試しに動かした古い版を指していることがある）。
+    /// </summary>
+    public static string? OwnExe => new[] { Environment.GetEnvironmentVariable("KASANE_EXE"), BundledExe, _built }.FirstOrDefault(File.Exists);
+
     public static string PathOf(string name) => Path.Combine(Dir, name);
 
     public static JsonObject? ReadObject(string name)
     {
+        if (!File.Exists(PathOf(name))) return null; // 0.5 秒ごとに見る物もあるので、無いことを例外で知らない
         try
         {
             using var stream = new FileStream(PathOf(name), FileMode.Open, FileAccess.Read,
@@ -65,19 +85,6 @@ public static class KasaneFiles
             return JsonNode.Parse(reader.ReadToEnd()) as JsonObject;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return null;
-        }
-    }
-
-    public static DateTime? Modified(string name)
-    {
-        try
-        {
-            var info = new FileInfo(PathOf(name));
-            return info.Exists ? info.LastWriteTimeUtc : null;
-        }
-        catch (IOException)
         {
             return null;
         }

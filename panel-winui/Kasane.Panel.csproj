@@ -18,6 +18,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
+    <!-- 長く計算し続ける所は無いので、速い版へ作り直すための計測を入れない（開くのが少し速くなる） -->
+    <TieredPGO>false</TieredPGO>
     <SatelliteResourceLanguages>ja;en</SatelliteResourceLanguages>
   </PropertyGroup>
 
@@ -31,7 +33,7 @@
     <Content Include="Assets\**\*.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\fonts\*" CopyToOutputDirectory="PreserveNewest" />
     <!-- 見本を焼き直すときの元の絵（design/tools/make_scene.py が読む）。アプリは読まないので、いっしょに配らない -->
-    <Content Remove="Assets\city\screen-*.png;Assets\city\area-*.png;Assets\city\line-soft.png;Assets\city\line-rect.png;Assets\city\line-brush.png;Assets\city\bloom.png" />
+    <Content Remove="Assets\scene\screen-*.png;Assets\scene\area-*.png;Assets\scene\line-soft.png;Assets\scene\line-rect.png;Assets\scene\line-brush.png;Assets\scene\turn-*.png" />
     <None Remove="design\**" />
     <Compile Remove="design\**" />
     <Content Remove="design\**" />

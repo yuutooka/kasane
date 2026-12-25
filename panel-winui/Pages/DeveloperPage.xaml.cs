@@ -83,7 +83,8 @@ public sealed partial class DeveloperPage : UserControl
         {
             if (RowLineDelay.SelectedIndex >= 0) Prefs.RowLineDelay = delays[RowLineDelay.SelectedIndex];
         };
-        Part.SelectedItem = Prefs.DevPart == "panel" ? PanelPartItem : KasanePartItem;
+        StartNeo();
+        ShowPart(Prefs.DevPart);
         string[] froms = ["both", "near", "text", "fade"];
         RowLineFrom.SelectedIndex = Math.Max(0, Array.IndexOf(froms, Prefs.RowLineFrom));
         RowLineFrom.SelectionChanged += (_, _) =>
@@ -649,15 +650,15 @@ public sealed partial class DeveloperPage : UserControl
     void OnOpenFolder(object sender, RoutedEventArgs e) => Launcher.Open(KasaneFiles.Dir);
 
     /// <summary>タブを開く（"kasane" kasane の動き・"panel" このパネルの見た目・配置）。--full-shots から使う。</summary>
-    public void ShowPart(string part) => Part.SelectedItem = part == "panel" ? PanelPartItem : KasanePartItem;
+    public void ShowPart(string part) => Part.SelectedItem = part switch { "panel" => PanelPartItem, "neo" when Prefs.Trials => NeoPartItem, _ => KasanePartItem };
 
     /// <summary>「kasane の動き」と「このパネルの見た目・配置」を切り替える（選んだ方は次に開いたときも同じ）。</summary>
     void OnPart(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
-        var panel = sender.SelectedItem == PanelPartItem;
-        KasanePart.Visibility = panel ? Visibility.Collapsed : Visibility.Visible;
-        PanelPart.Visibility = panel ? Visibility.Visible : Visibility.Collapsed;
-        if (Prefs.DevPart != (panel ? "panel" : "kasane")) Prefs.DevPart = panel ? "panel" : "kasane";
+        var part = sender.SelectedItem == NeoPartItem ? "neo" : sender.SelectedItem == PanelPartItem ? "panel" : "kasane";
+        foreach (var (name, body) in new[] { ("kasane", KasanePart), ("panel", PanelPart), ("neo", NeoPart) })
+            body.Visibility = part == name ? Visibility.Visible : Visibility.Collapsed;
+        if (Prefs.DevPart != part) Prefs.DevPart = part;
     }
 
     void OnOpenLog(object sender, RoutedEventArgs e) => Launcher.Open(KasaneFiles.PathOf("kasane.log"));

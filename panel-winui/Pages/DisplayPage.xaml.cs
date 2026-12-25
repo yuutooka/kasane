@@ -525,7 +525,7 @@ public sealed partial class DisplayPage : UserControl
     /// <summary>見本の絵の中の訳: 字・左端と中心の高さ・大きさ（絵の横幅・縦幅に対する比）・太さ。</summary>
     (string Text, double Left, double Middle, double Em, bool Bold) Line => _samples.Real
         ? ("私たちはこの新しい街で生活を始めるのです。", 0.011, 0.47, 0.0515, false)
-        : ("E キーで次へ進む", 0.083, 0.713, 0.049, true);
+        : ("港湾地区、午前2時40分", 0.133, 0.51, 0.065, false);
 
     readonly List<TextBlock> _edges = [];
     TextBlock _ink = null!;

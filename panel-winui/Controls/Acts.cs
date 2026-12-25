@@ -45,7 +45,12 @@ public sealed class Words : Act
     readonly ContainerVisual _after = Tilt.Compositor.CreateContainerVisual(), _before = Tilt.Compositor.CreateContainerVisual();
     readonly int _piece;
     readonly string? _shape;
+    /// <summary>選んだ形で、隣の列の文も訳して見せる間の、その形（null は、この列の形）。</summary>
+    public string? PreviewShape { get; set; }
+    /// <summary>1 つの文が、全部の列を通して続いているか。</summary>
+    public bool Continuous { get; set; }
     string _form = "soft";
+    bool _whole;
 
     /// <summary>訳文が出ているか。</summary>
     public bool Told { get; set; } = true;
@@ -70,20 +75,31 @@ public sealed class Words : Act
 
     public override void Wear(Dress dress)
     {
-        _form = _shape ?? dress.Shape;
+        _form = PreviewShape ?? _shape ?? dress.Shape;
+        _hint = null;
         var slip = _form == "slip";
         _ground.Brush = _set.Brush("ground-" + _form);
         _line.Brush = _set.Brush(slip && !Live ? "line-slip" : "trace-" + _form);
         ((CompositionColorBrush)((CompositionMaskBrush)_plate.Brush).Source).Color = World.PlateColor(dress.Light);
-        (_plate.Opacity, _plate.IsVisible, _ground.IsVisible) = (dress.Strength, slip && Live, Live);
+        (_plate.Opacity, _plate.IsVisible) = (dress.Strength, slip && Live);
+        Lay();
         _ja.Brush = _set.Ink(_set.Of("ja", _form), slip && Live && dress.Light ? World.DarkInk : Neo.InkColor);
-        (_after.IsVisible, _before.IsVisible) = (Told, !Told);
+        foreach (var (side, seen) in new[] { (_after, Told), (_before, !Told) })
+        {
+            side.StopAnimation("Opacity");
+            (side.IsVisible, side.Opacity) = (seen, seen ? 1 : 0);
+        }
     }
 
-    // ---- 訳文の出し方を選ぶ場面: 指すと替わる様子 ----
+    /// <summary>塗った地は、窓いっぱいに見せるときだけ。区切りの中の絵にはもう字が無く、重ねると、下の縁の影の上に明るく浮いてしまう。</summary>
+    void Lay() => _ground.IsVisible = Live && _whole;
+
+    // ---- 訳文の出し方を選ぶ場面: その出し方で、訳文が出たり引いたりする様子 ----
 
     /// <summary>ふだんと、指したときに出ているのは訳文か。決まっていれば、見せている間、升の矢印が文に乗って外れるたびに替わる（替わらない設定では、乗っても替わらない）。</summary>
     public (bool Usual, bool Pointed)? Points { get; set; }
+    /// <summary>指していない間に、選んでいる所がひとりで見せるときの姿: ふだんの姿から始めて、間を長くとる（乗っても替わらない設定では、動かさない）。</summary>
+    public bool Slow { get; set; }
     ContainerVisual? _arrow;
     Vector2 _spot;
     /// <summary>奇数の間だけ動いている。</summary>
@@ -91,7 +107,7 @@ public sealed class Words : Act
 
     public override void Play(bool on)
     {
-        if (Points is null || on == (_turn % 2 == 1)) return;
+        if (on == (_turn % 2 == 1) || on && (Points is not var (usual, pointed) || Slow && usual == pointed)) return;
         _turn++;
         if (on)
         {
@@ -102,41 +118,72 @@ public sealed class Words : Act
         Turn(Told ? 1 : 0, Told ? 0 : 1, 100);
     }
 
+    /// <summary>いま出ている文のまま、止める（絵ごと引くときに、消えぎわに文が入れ替わって見えないように）。</summary>
+    public void Halt()
+    {
+        if (_turn % 2 == 0) return;
+        _turn++;
+        if (_arrow is not null) Motion.Slide(_arrow, "Opacity", 0, 80);
+    }
+
     async void Point(int turn)
     {
-        var (rest, pointed) = Points!.Value;
-        if (_arrow is null) All.Children.InsertAtTop(_arrow = Rub.Pointer());
-        // 指したときの姿から始まる（矢印は、もう文の上にある）
-        Hand(default, 0, 1, 140);
+        var (usual, pointed) = Points!.Value;
+        if (_arrow is null)
+        {
+            All.Children.InsertAtTop(_arrow = Rub.Pointer());
+            _arrow.Opacity = 0;
+        }
+        // いま出ている姿から始まる（指したときの姿なら、矢印はもう文の上にある）
+        var (on, wait) = (!Slow && (usual == pointed || Told == pointed), Slow ? 1500 : 1300);
+        Hand(0, 140);
         while (true)
         {
-            await Motion.Wait(1300);
-            while (turn == _turn && !Pulse.Awake) await Motion.Wait(400);
+            await Motion.Wait(wait);
+            while (turn == _turn && !Pulse.Awake) await Motion.Wait(400, true);
+            if (turn != _turn || !Motion.On) return;
+            on = !on;
+            Hand(300, on ? 160 : 260);
+            await Motion.Wait(on ? 230 : 150);
             if (turn != _turn) return;
-            Hand(new Vector2(54, 40), 300, 0, 260);
-            await Motion.Wait(150);
-            if (turn != _turn) return;
-            if (rest != pointed) Turn(rest ? 1 : 0, rest ? 0 : 1, 160);
-            await Motion.Wait(1100);
-            if (turn != _turn) return;
-            Hand(default, 300, 1, 160);
-            await Motion.Wait(230);
-            if (turn != _turn) return;
-            if (rest != pointed) Turn(pointed ? 1 : 0, pointed ? 0 : 1, 160);
+            var told = on ? pointed : usual;
+            if (usual != pointed) Turn(told ? 1 : 0, told ? 0 : 1, 160);
+            wait = Slow ? on ? 1700 : 3000 : on ? 1300 : 1100;
         }
 
-        void Hand(Vector2 away, double ms, float light, double fade)
+        void Hand(double ms, double fade)
         {
             var one = 1 / All.Scale.X;
             _arrow.Scale = new Vector3(one, one, 1);
-            var to = _spot + away * one;
+            var to = _spot + (on ? default : new Vector2(54, 40)) * one;
             foreach (var (name, at) in new[] { ("Offset.X", to.X), ("Offset.Y", to.Y) }) Motion.Slide(_arrow, name, at, Math.Max(1, ms));
-            Motion.Slide(_arrow, "Opacity", light, fade);
+            Motion.Slide(_arrow, "Opacity", on ? 1 : 0, fade);
         }
     }
 
     /// <summary>塗った範囲を囲む点の濃さ。</summary>
     public void Edge(float to, double ms) => Motion.Slide(_line, "Opacity", to, ms);
+
+    string? _hint;
+
+    /// <summary>塗った範囲を囲む点だけを、その形に替えて見せる（null で、元の形に戻す）。文と塗りは替えない。</summary>
+    public void Outline(string? shape)
+    {
+        if (shape == _form) shape = null;
+        if (_hint == shape || _form.Length == 0) return;
+        _hint = shape;
+        _line.Brush = _set.Brush(shape is null && _form == "slip" && !Live ? "line-slip" : "trace-" + (shape ?? _form));
+        _line.StopAnimation("Opacity");
+        _line.Opacity = 0;
+        Edge(shape is null ? 0.5f : 0.9f, 260);
+    }
+
+    /// <summary>原文から訳文へ、すっと替わる。</summary>
+    public void RevealTranslation()
+    {
+        (_after.Opacity, _before.Opacity) = (0, 1);
+        Turn(1, 0, 210);
+    }
 
     /// <summary>原文と訳文を、混ぜながら替える（told は訳文の濃さ）。</summary>
     public void Turn(float told, float before, double ms)
@@ -149,6 +196,9 @@ public sealed class Words : Act
     public override void Put(Zones.Place place, bool whole)
     {
         (All.Offset, All.Scale) = (new Vector3(place.Origin, 0), new Vector3(place.Zoom, place.Zoom, 1));
+        _whole = whole;
+        Lay();
+        whole |= Continuous;
         var word = whole ? ((float)_set.En.X, (float)_set.En.Right, 0) : Zones.PiecesOfEn(_set)[_piece] is var held ? (held.Left, held.Right, place.En) : default;
         _spot = new Vector2(word.Item1 + (word.Item2 - word.Item1) * 0.6f + word.Item3, (float)(_set.En.Y + _set.En.Height * 0.55));
         if (whole)
@@ -197,7 +247,7 @@ public sealed class Speech : Act
 
     static Dictionary<string, (Vector2, float, float, float[])> Read()
     {
-        using var file = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Assets", "city", "say.json")));
+        using var file = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Assets", "scene", "say.json")));
         static float[] Numbers(System.Text.Json.JsonElement one, string name) => [.. one.GetProperty(name).EnumerateArray().Select(v => v.GetSingle())];
         return file.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => (new Vector2(Numbers(p.Value, "size")[0], Numbers(p.Value, "size")[1]), Numbers(p.Value, "rows")[0], Numbers(p.Value, "rows")[1], Numbers(p.Value, "words")));
     }
@@ -315,7 +365,7 @@ public sealed class Speech : Act
             }
             Motion.Slide(_ja, "Opacity", 1, 180);
             await Motion.Wait(2600);
-            while (turn == _turn && !Pulse.Awake) await Motion.Wait(400);
+            while (turn == _turn && !Pulse.Awake) await Motion.Wait(400, true);
             if (!Motion.On) return;
         }
     }

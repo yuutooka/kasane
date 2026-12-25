@@ -18,8 +18,17 @@ public static class Neo
     /// <summary>細い線。</summary>
     public static SolidColorBrush Thin { get; } = new(White(0x57));
 
-    /// <summary>名前と、押す言葉の書体。印刷に使われてきたアンチック体で、重ね刷りの感じを出す。小さな字は Plate.Face。</summary>
-    public static FontFamily Word { get; } = new(Environment.GetEnvironmentVariable("KASANE_STAGE_FACE") == "gothic" ? "BIZ UDGothic" : "ms-appx:///Assets/fonts/ZenAntique.ttf#Zen Antique, Yu Mincho");
+    // 書体の見くらべ: 何も無ければ、アンチック体の見出しと小さなゴシック。mincho は游明朝と BIZ UDP明朝、gothic はどちらもゴシック。
+    static readonly string? Face = Environment.GetEnvironmentVariable("KASANE_STAGE_FACE");
+    public static FontFamily Word { get; } = new(Face switch
+    {
+        "gothic" => "BIZ UDGothic",
+        "mincho" => "Yu Mincho, BIZ UDPMincho, MS PMincho",
+        _ => "ms-appx:///Assets/fonts/ZenAntique.ttf#Zen Antique, Yu Mincho"
+    });
+    public static FontFamily Detail { get; } = new(Face == "mincho"
+        ? "BIZ UDPMincho, BIZ UDPMincho Medium, Yu Mincho, MS PMincho"
+        : "Noto Sans JP, BIZ UDPGothic, Yu Gothic UI");
 
     public static Color White(byte alpha) => Color.FromArgb(alpha, 255, 255, 255);
 }

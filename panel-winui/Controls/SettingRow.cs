@@ -35,6 +35,22 @@ public sealed partial class SettingRow : ContentControl
         set => SetValue(DescriptionProperty, value);
     }
 
+    /// <summary>見出しの右の目印: "new"（新しい項目）・"move"（ほかの頁へ移す予定の項目）。両方なら "new move"。見た目は RowMark。</summary>
+    public string Marks { get; set; } = "";
+
+    /// <summary>"move" の行き先（「〜へ移す予定」の〜）。</summary>
+    public string MoveTo { get; set; } = "";
+
+    void ShowMarks()
+    {
+        if (Marks.Length == 0 || GetTemplateChild("MarksPart") is not StackPanel part || GetTemplateChild("HeaderColumn") is not ColumnDefinition column) return;
+        column.Width = GridLength.Auto; // 目印は、見出しのすぐ右に
+        part.Margin = new Thickness(10, 0, 0, 0);
+        part.Children.Clear();
+        foreach (var kind in Marks.Split(' '))
+            part.Children.Add(new RowMark { Kind = kind, Told = kind == "new" ? "新しい項目" : MoveTo + "へ移す予定" });
+    }
+
     bool _brief;
 
     /// <summary>説明を行の中に出さない（出す場所を頁が別に持つとき。読み上げ用の説明は残る）。</summary>
@@ -132,6 +148,7 @@ public sealed partial class SettingRow : ContentControl
         _content = GetTemplateChild("ContentPart") as ContentPresenter;
         if (_grid is not null) RowLink.Attach(_grid);
         _stacked = false;
+        ShowMarks();
         ShowDescription();
         Fit(ActualWidth);
     }

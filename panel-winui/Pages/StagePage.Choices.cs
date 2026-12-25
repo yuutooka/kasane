@@ -85,7 +85,7 @@ public sealed partial class StagePage
         choices = scene switch
         {
             Scene.Screen => new Zones(_set, _cells, Screens, Board.Fours, many: true, make: (choice, i) => choice.Id switch { "follow" => new Follow(_set, i), "rub" => new Rub(_set, i), "capture" => new Capture(_set, i), _ => new Private(_set, i) }) { Now = id => (id == "rub" ? Early : null, null) }, // 入れてあるかは、色と印で分かる
-            Scene.Ground => new Zones(_set, _cells, Shapes),
+            Scene.Ground => new Zones(_set, _cells, Shapes) { SelectionOnly = true },
             Scene.Text => new Zones(_set, _cells, Modes),
             Scene.Read => new Zones(_set, _cells, Tongues, Board.Columns, make: (choice, _) => new Speech(_set, choice.Id == "auto" ? ["en", "ko", "zh-Hans", "zh-Hant"] : [choice.Id])) { Now = TongueNow },
             _ => new Zones(_set, _cells, Turns, Board.Route, way: WayOf) { Now = EngineNow, Locked = Locked },
@@ -94,16 +94,22 @@ public sealed partial class StagePage
         {
             choices.Wanted += (id, spot) => Keys.Show(Engines.All.First(e => e.Id == id), spot, Have);
             choices.Moved += spot => Keys.Lay(spot);
-            Engines.RefreshVariables(DispatcherQueue, choices.Remark);
         }
-        if (scene == Scene.Read) OcrPacks.Refresh(DispatcherQueue, choices.Remark);
         choices.Picked += id => Live.Set(key, id);
         choices.Toggled += (id, on) => Live.Set(id, on);
         choices.Closed += () => Go(Scene.Inside);
+        choices.Named += Part; // 指した物の名前が出たら、はじめての説明は引っ込める
         _choices[scene] = choices;
         _stage.Children.Insert(_stage.Children.IndexOf(_note), choices);
         Say();
         return choices;
+    }
+
+    /// <summary>API キー・Windows の OCR の有無を、場面を開くたびに確かめ直す（窓を開いたまま、外で足した・消したときのため）。</summary>
+    void Check(Scene scene, Zones choices)
+    {
+        if (scene == Scene.Turn) Engines.RefreshVariables(DispatcherQueue, () => { choices.Remark(); Say(); });
+        if (scene == Scene.Read) OcrPacks.Refresh(DispatcherQueue, choices.Remark);
     }
 
     /// <summary>その言語が、いま読めるか・訳せるか。</summary>
@@ -141,7 +147,7 @@ public sealed partial class StagePage
     }
 
     static bool Have(string name) => Given.Contains(name) || !Bare && Engines.Present(name) != false; // まだ確かめていない間は、ある物として見せる
-    static bool? Locked(string id) => Engines.All.First(e => e.Id == id).KeyVariables is { Length: > 0 } names ? names.Any(name => !Have(name)) : null;
+    static bool? Locked(string id) => Engines.All.FirstOrDefault(e => e.Id == id)?.KeyVariables is { Length: > 0 } names ? names.Any(name => !Have(name)) : null;
 
     async Task<string?> Save(Engine engine, IReadOnlyList<(string Name, string Value)> given)
     {
@@ -155,7 +161,7 @@ public sealed partial class StagePage
         }
         // 錠が開くのは、点が届いてから（Zones.Release）
         Given.UnionWith(given.Select(g => g.Name));
-        Engines.RefreshVariables(DispatcherQueue, () => { });
+        Engines.RefreshVariables(DispatcherQueue, () => { if (!Trial) Given.Clear(); }); // 確かめ直したら、あとは本当の有無で見せる
         // 入れたエンジンを使う。同じエンジンのままでも、本体に作り直させる（前の鍵・鍵の無い状態のままにしない）
         Live.Set("engine", engine.Id);
         if (Trial) Obey(engine.Id, true);
@@ -190,7 +196,8 @@ public sealed partial class StagePage
         var before = _pointed is { } on ? _values.GetValueOrDefault(on) : null;
         _power.Show(Running || Starting, Starting || Stopping);
         _power.Name(Starting ? "kasane を起動しています" : Stopping ? "kasane を終了しています" : Running ? "kasane を停止" : "kasane を起動");
-        _world.Power(Running, windows > 0 || _shown);
+        _world.Power(Running, Spoken);
+        Count(windows);
         _world.Wake(Starting);
         Linger();
         // 色が画面を満たしてから、次にすることを出す
@@ -208,6 +215,7 @@ public sealed partial class StagePage
         var picked = Live.Str(Live.Settings, "engine", "deepl");
         var mode = Live.Str(Live.Settings, "mode", "replace");
         var shape = Live.Str(Live.Settings, "shape", "soft");
+        if (Shapes.All(s => s.Id != shape)) shape = "soft"; // 知らない値は、本体と同じく標準として見せる
         var light = Live.Str(Live.Settings, "slip_tone", "auto") == "light";
         var strength = (float)(Live.Settings["slip_opacity"] is JsonValue v && v.TryGetValue<double>(out var given) ? given : 0.6);
         Name(Lane.Screen, windows > 0 ? $"{windows} つの窓" : "アプリの画面");

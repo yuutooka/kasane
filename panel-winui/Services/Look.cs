@@ -244,6 +244,9 @@ public static class Look
             ["FrameLineBrush"] = C(frame),
             ["RingBrush"] = C(ring),
             ["CautionBrush"] = C(caution),
+            // 見出しの右の目印（RowMark）: 新芽の緑と、⇋ の黄色。明るい地では、読める濃さに
+            ["MarkNewBrush"] = C(text1).R > 0x80 ? C(0xFF93D66C) : C(0xFF2F7D1C),
+            ["MarkMoveBrush"] = C(text1).R > 0x80 ? C(0xFFF0C541) : C(0xFF8F6400),
             // 行に乗せたとき、字から離れた操作へ伸びる線: ほんのり暖かい色（ダークは淡い琥珀、ライトは明るい橙）
             ["RowLinkBrush"] = C(text1).R > 0x80 ? Color.FromArgb(0x8C, 0xE8, 0xB0, 0x70) : Color.FromArgb(0x99, 0xE0, 0x8A, 0x2E),
             // 普段も線を出しておく形の、ごく薄い灰色
@@ -681,10 +684,10 @@ public static class Prefs
         }
     }
 
-    /// <summary>開発者向けの頁で、どちらを見ているか: "kasane"（kasane の動き）か "panel"（このパネルの見た目・配置）。</summary>
+    /// <summary>開発者向けの頁で、どちらを見ているか: "kasane"（kasane の動き）・"panel"（このパネルの見た目・配置）・"neo"（黒い窓）。</summary>
     public static string DevPart
     {
-        get => Live.Str(Read(), "dev_part", "kasane") == "panel" ? "panel" : "kasane";
+        get => Live.Str(Read(), "dev_part", "kasane") switch { "panel" => "panel", "neo" => "neo", _ => "kasane" };
         set => Change(p => p["dev_part"] = value);
     }
 
@@ -789,11 +792,43 @@ public static class Prefs
         set => Change(p => p["learned"] = value);
     }
 
+    /// <summary>試作の窓で、はじめての人への短い説明を、もう見せた場面。</summary>
+    public static string[] Met
+    {
+        get => Read()["met"] is JsonArray a ? [.. a.Select(x => x?.GetValue<string>() ?? "")] : [];
+        set => Change(p => p["met"] = new JsonArray([.. value.Select(v => (JsonNode)v)]));
+    }
+
     /// <summary>試作の窓の、置いた場所（画面の画素）と、たたんだとき・開いたときの大きさ（DIP）。</summary>
     public static int[] Neo
     {
         get => Read()["neo"] is JsonArray { Count: 6 } a ? [.. a.Select(x => (int)(Live.Num(x) ?? 0))] : [];
         set => Change(p => p["neo"] = new JsonArray([.. value.Select(v => (JsonNode)v)]));
+    }
+
+    /// <summary>黒い窓を、キーで呼び出すか（標準は切: どのアプリの上でも効くキーなので、入れたときだけ取る）。</summary>
+    public static bool NeoCall
+    {
+        get => Live.Bool(Read(), "neo_call", false);
+        set => Change(p => p["neo_call"] = value);
+    }
+
+    /// <summary>黒い窓を呼び出すキー（Services/Shortcut.cs の Chord の形）。</summary>
+    public static string NeoKey
+    {
+        get => Live.Str(Read(), "neo_key", "Ctrl + Alt + K");
+        set => Change(p => p["neo_key"] = value);
+    }
+
+    /// <summary>黒い窓を、いつもほかの窓の手前に置くか（標準は切）。</summary>
+    public static bool NeoTop
+    {
+        get => Live.Bool(Read(), "neo_top", false);
+        set
+        {
+            Change(p => p["neo_top"] = value);
+            Changed?.Invoke();
+        }
     }
 
     /// <summary>窓の位置と大きさ（画面の画素）。</summary>

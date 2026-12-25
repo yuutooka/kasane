@@ -29,12 +29,18 @@ public static class A11yCheck
                 window.Go(tag);
                 await Task.Delay(900);
                 missing += Walk(page, tag, report);
-                // 開発者向けの頁は 2 つに分かれていて、片方は隠れている（隠れた方は木に無い）
+                // 開発者向けの頁はいくつかに分かれていて、選んでいない方は隠れている（隠れた方は木に無い）
                 if (page.FindName("Part") is SelectorBar part && page.FindName("PanelPartItem") is SelectorBarItem panelItem)
                 {
                     part.SelectedItem = panelItem;
                     await Task.Delay(900);
                     missing += Walk(page, tag + "（パネルの見た目）", report);
+                    if (page.FindName("NeoPartItem") is SelectorBarItem { Visibility: Visibility.Visible } neoItem)
+                    {
+                        part.SelectedItem = neoItem;
+                        await Task.Delay(900);
+                        missing += Walk(page, tag + "（黒い窓）", report);
+                    }
                     if (page.FindName("KasanePartItem") is SelectorBarItem kasaneItem) part.SelectedItem = kasaneItem;
                 }
             }

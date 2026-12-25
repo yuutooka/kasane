@@ -26,7 +26,8 @@ use crate::tl::jastyle;
 use crate::wgc::Frame;
 
 const USAGE: &str = "使い方: kasane render <入力> <出力> [--engine 名前] [--settings JSON]\n\
-    [--scale 倍率] [--kind desktop|web|game] [--read-every ミリ秒]\n\
+    [--scale 倍率] [--kind desktop|web|game] [--read-every ミリ秒] [--layers all|ground]\n\
+    --layers ground は画像だけ: 和文を描かず、元の字を消した地だけを重ねる（消し方の確かめ用）。\n\
     画像: PNG・BMP → PNG。動画: FFmpeg で読める動画 → MP4。";
 
 struct Args {
@@ -37,6 +38,8 @@ struct Args {
     scale: f32,
     kind: &'static str,
     read_every: u32,
+    /// 和文を重ねず、元の字を消した地だけを書き出す（消し方の確かめ用。画像だけ）
+    ground_only: bool,
 }
 
 impl Args {
@@ -50,6 +53,7 @@ impl Args {
             scale: 1.0,
             kind: "desktop",
             read_every: 0,
+            ground_only: false,
         };
         let mut pairs = rest.chunks_exact(2);
         for pair in &mut pairs {
@@ -74,6 +78,13 @@ impl Args {
                 "--read-every" => {
                     parsed.read_every =
                         value.parse().map_err(|_| "--read-every には 0 以上のミリ秒を指定してください")?;
+                }
+                "--layers" => {
+                    parsed.ground_only = match value {
+                        "all" => false,
+                        "ground" => true,
+                        _ => return Err("--layers は all / ground です".into()),
+                    };
                 }
                 _ => return Err(format!("知らないオプションです: {flag}")),
             }
@@ -122,6 +133,9 @@ fn render(args: Args) -> Result<(), String> {
     if image && args.read_every != 0 {
         return Err("--read-every は動画に指定してください".into());
     }
+    if !image && args.ground_only {
+        return Err("--layers ground は画像に指定してください".into());
+    }
     let settings = match &args.settings {
         Some(path) => {
             let data = fs::read(path).map_err(|e| format!("設定 {}: {e}", path.display()))?;
@@ -148,7 +162,10 @@ fn render(args: Args) -> Result<(), String> {
                 crate::read_bmp(&args.input).ok_or("BMP を読めません。24・32 ビットの非圧縮 BMP を指定してください")?;
             make_frame(w as u32, h as u32, bgra)?
         };
-        let layers = renderer.read(&frame)?;
+        let mut layers = renderer.read(&frame)?;
+        if args.ground_only {
+            layers.iter_mut().for_each(|l| l.image.painted.pixels.clear());
+        }
         eprintln!("{} ブロックを描画", layers.len());
         composite(&mut frame, &layers);
         write_png(BufWriter::new(File::create(&output.temp).map_err(|e| e.to_string())?), frame)?;
@@ -291,8 +308,9 @@ impl Renderer {
         })
     }
 
-    fn ocr(&self, frame: &Frame) -> Result<(Vec<Line>, Vec<Vec<Word>>), String> {
-        let read = |bgra, w, h| self.ocr.read_words(bgra, w, h).map_err(|e| format!("Windows OCR: {e}"));
+    /// 行・行ごとの語・箱が字の位置からずれているか（`Ocr::read_turned`）
+    fn ocr(&self, frame: &Frame) -> Result<(Vec<Line>, Vec<Vec<Word>>, bool), String> {
+        let read = |bgra, w, h| self.ocr.read_turned(bgra, w, h).map_err(|e| format!("Windows OCR: {e}"));
         let longest = frame.w.max(frame.h);
         if longest <= self.max_ocr_side {
             return read(&frame.bgra, frame.w, frame.h);
@@ -308,7 +326,7 @@ impl Renderer {
                 smaller.extend_from_slice(&frame.bgra[at..at + 4]);
             }
         }
-        let (mut lines, mut words) = read(&smaller, w, h)?;
+        let (mut lines, mut words, turned) = read(&smaller, w, h)?;
         for r in lines.iter_mut().map(|l| &mut l.rect).chain(words.iter_mut().flatten().map(|w| &mut w.rect)) {
             let x = f64::from(frame.w) / f64::from(w);
             let y = f64::from(frame.h) / f64::from(h);
@@ -319,11 +337,11 @@ impl Renderer {
             r.w = right - r.x;
             r.h = bottom - r.y;
         }
-        Ok((lines, words))
+        Ok((lines, words, turned))
     }
 
     fn read(&mut self, frame: &Frame) -> Result<Vec<Layer>, String> {
-        let (lines, words) = self.ocr(frame)?;
+        let (lines, words, turned) = self.ocr(frame)?;
         let mut obstacles: Vec<_> = lines.iter().map(|l| l.rect).collect();
         let bounds = frame.bounds();
         let k2 = if self.options.k2 {
@@ -331,6 +349,7 @@ impl Renderer {
                 std::thread::sleep(Duration::from_millis(20));
             }
             pipeline::k2_reread(&self.ocr, &frame.bgra, bounds, &lines, &words, &mut self.read_memo)
+                .map(|k| pipeline::K2Read { turned, ..k })
         } else {
             None
         };

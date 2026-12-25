@@ -139,8 +139,52 @@ pub struct ShapeInput<'a> {
     pub seed: u64,
 }
 
-/// 地の形（0〜255 の不透明度）。
+/// 地の形（0〜255 の不透明度）。取り込んだ範囲は、訳を伸ばす先・移す先まで含むので字の何倍も広い。元の字と和文の四角の
+/// 周りだけを計算する（その外はどの形でも透明）。
 pub fn shape(i: &ShapeInput) -> Vec<u8> {
+    let (w, h) = (i.w, i.h);
+    if matches!(i.kind, Shape::Brush) {
+        return shape_in(i); // 刷毛の帯は、行の箱の全体と、範囲の中の座標で決まる揺らぎで描く
+    }
+    // 四角と札では、和文の四角も不透明にする
+    let squares: &[Bx] = if matches!(i.kind, Shape::Soft) { &[] } else { i.ja_boxes };
+    let solid = i.solid.filter(|_| !matches!(i.kind, Shape::Soft));
+    let marked = bounds(i.mask, w, h).into_iter().chain(squares.iter().copied()).chain(solid);
+    let Some(b) = marked.reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))) else {
+        return vec![0; w * h];
+    };
+    // 字を太らせる 2 px と、柔らかい縁の幅（四角の縁取り 1 px はこれより狭い）まで
+    let reach = 2 + feather(i.em).ceil() as usize + 1;
+    let (x0, y0) = (b.0.saturating_sub(reach), b.1.saturating_sub(reach));
+    let (x1, y1) = ((b.2 + reach).min(w), (b.3 + reach).min(h));
+    if x0 >= x1 || y0 >= y1 {
+        return vec![0; w * h];
+    }
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let local = |b: &Bx| {
+        let x = |v: usize| v.clamp(x0, x1) - x0;
+        let y = |v: usize| v.clamp(y0, y1) - y0;
+        (x(b.0), y(b.1), x(b.2), y(b.3))
+    };
+    let part = shape_in(&ShapeInput {
+        w: cw,
+        h: ch,
+        mask: &(y0..y1).flat_map(|y| i.mask[y * w + x0..y * w + x1].iter().copied()).collect::<Vec<_>>(),
+        ja_boxes: &i.ja_boxes.iter().map(local).collect::<Vec<_>>(),
+        solid: i.solid.as_ref().map(local),
+        keep_out: &i.keep_out.iter().map(local).collect::<Vec<_>>(),
+        ..*i
+    });
+    let mut out = vec![0; w * h];
+    for (y, row) in part.chunks_exact(cw).enumerate() {
+        let at = (y + y0) * w + x0;
+        out[at..at + cw].copy_from_slice(row);
+    }
+    out
+}
+
+/// `shape` の計算。範囲（w x h）の全部の画素を見る。
+fn shape_in(i: &ShapeInput) -> Vec<u8> {
     let (w, h) = (i.w, i.h);
     // 元の字は、どの形でも縁の混ざった画素まで必ず塗る（地を作り直す範囲と同じ 2 px。四角の縁取りと、隣の箱から
     // 保護する自分の字の周囲にも使う）
@@ -188,6 +232,11 @@ pub fn shape(i: &ShapeInput) -> Vec<u8> {
     a.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
 }
 
+/// 柔らかい縁の幅（px）。
+fn feather(em: f32) -> f32 {
+    (0.30 * em).clamp(7.0, 18.0)
+}
+
 fn fill_box(m: &mut [u8], w: usize, h: usize, (x0, y0, x1, y1): Bx) {
     for y in y0..y1.min(h) {
         for x in x0..x1.min(w) {
@@ -197,7 +246,7 @@ fn fill_box(m: &mut [u8], w: usize, h: usize, (x0, y0, x1, y1): Bx) {
 }
 
 fn soft(own: &[u8], w: usize, h: usize, em: f32) -> Vec<f32> {
-    let feather = (0.30 * em).clamp(7.0, 18.0);
+    let feather = feather(em);
     distance(own, w, h, feather + 1.0)
         .into_iter()
         .map(|d| {
@@ -480,7 +529,7 @@ pub(super) fn button_layer(px: &[u8], r: &Recipe) -> Option<Vec<u8>> {
         let p = if (ax + x0..ax + x1).contains(&x)
             && (ay + y0..ay + y1).contains(&y)
             && r.mask[i] != 0
-            && face.ink_delta(x - ax, y - ay, at) > 12.0
+            && face.ink_delta(x - ax, y - ay, at) > 3.0
         {
             face.fill_colour(x - ax, y - ay, correction, at).map(|v| v.round() as u8)
         } else {

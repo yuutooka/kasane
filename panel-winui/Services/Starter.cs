@@ -20,6 +20,8 @@ public static class Starter
 
     /// <summary>止まりきる前に、また起動を頼まれた（止まったら起動する）。</summary>
     static bool _again;
+    /// <summary>止まるのに時間がかかって、また「動いている」と見せたあとも、頼まれた起動を覚えておく時刻（ms）。</summary>
+    static long _owed;
     static DispatcherQueueTimer? _settle, _watch, _giveUp;
 
     // 状態が変わったら、どの画面よりも先にここを合わせる（画面の側は、Changed を受けてから Live.Changed を受けるように作る）
@@ -63,11 +65,12 @@ public static class Starter
     public static void Stop()
     {
         if (Stopping || !Live.Running) return;
-        Stopping = true;
+        (Stopping, _owed) = (true, 0);
         Live.Send("quit");
         // 返事が無いまま止まらなければ、また「動いている」として見せる
         Timer(ref _giveUp, 6000, false, () =>
         {
+            if (_again) _owed = Environment.TickCount64 + 30_000;
             (Stopping, _again) = (false, false);
             Changed?.Invoke(false);
         }).Start();
@@ -104,11 +107,12 @@ public static class Starter
             }).Start();
             return;
         }
-        if (!Stopping) return;
+        var owed = _owed > Environment.TickCount64;
+        if (!Stopping && !owed) return;
         Stopping = false;
         _giveUp?.Stop();
-        if (!_again) return;
-        _again = false;
+        if (!_again && !owed) return;
+        (_again, _owed) = (false, 0);
         Start();
     }
 

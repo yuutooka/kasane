@@ -99,9 +99,15 @@ impl Ocr {
 
     /// `read` と同じだが、行ごとの語（文と箱。行の終わりのアイコンを捨てたあとの物）も返す（行と同じ数・同じ順）。
     pub fn read_words(&self, bgra: &[u8], w: u32, h: u32) -> Result<(Vec<Line>, Vec<Vec<Word>>)> {
+        self.read_turned(bgra, w, h).map(|(lines, words, _)| (lines, words))
+    }
+
+    /// `read_words` と同じだが、返した箱が絵の字の位置からずれているかも返す（OCR が絵を回して読み、箱を回し戻して
+    /// いないとき true。ずれは絵の真ん中から遠いほど大きく、1920 px の画面の端で 0.5 度なら 8 px、2.8 度なら 47 px）
+    pub fn read_turned(&self, bgra: &[u8], w: u32, h: u32) -> Result<(Vec<Line>, Vec<Vec<Word>>, bool)> {
         let max = OcrEngine::MaxImageDimension()?;
         if w == 0 || h == 0 || w > max || h > max {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), false));
         }
         let buffer = CryptographicBuffer::CreateFromByteArray(bgra)?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, w as i32, h as i32)?;
@@ -154,7 +160,7 @@ impl Ocr {
                 all_words.push(part);
             }
         }
-        Ok((lines, all_words))
+        Ok((lines, all_words, turn.is_none() && angle.abs() >= OCR_TURN_MIN_DEG))
     }
 }
 
@@ -553,6 +559,34 @@ pub fn looks_like_value(text: &str) -> bool {
         && t.chars().all(|c| c.is_ascii_alphanumeric() || " .,:/%+-*()~".contains(c) || c == '×')
 }
 
+/// 「;」で終わる行が、折り返した英語の文か（「got 90k downloads in just the first month;」）。語のほとんどが綴りの辞書にあり、
+/// 冠詞・前置詞などのつなぎの語を含み、コードの記号が無く、プログラムの文の頭の語（`return`・`SELECT`）で始まらない物だけ。
+/// どちらとも言えない行はコードと見る（コードを訳すほうが、文を 1 行残すより悪い）
+fn sentence_with_semicolon(t: &str) -> bool {
+    const LINKS: [&str; 24] = [
+        "the", "a", "an", "of", "to", "and", "or", "is", "are", "was", "were", "for", "in", "on", "at", "by", "from", "with",
+        "that", "this", "it", "you", "your", "not",
+    ];
+    // 英語の文の頭にも来る語（for・if・while・do・use・this・new）も入れる: 迷ったらコード
+    const STARTS: [&str; 44] = [
+        "return", "import", "export", "from", "package", "using", "use", "include", "public", "private", "protected", "static",
+        "final", "const", "let", "var", "val", "mut", "int", "void", "char", "bool", "float", "double", "long", "short",
+        "string", "auto", "unsigned", "typedef", "struct", "class", "enum", "new", "delete", "throw", "yield", "await",
+        "goto", "case", "for", "if", "while", "do",
+    ];
+    if !t.ends_with(';') || t.contains(['=', '{', '}', '[', ']', '<', '>', '\\', '_', '|', '$', '#']) || t.contains("::") {
+        return false;
+    }
+    let words: Vec<&str> =
+        t.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric())).filter(|w| !w.is_empty()).collect();
+    let Some(first) = words.first() else { return false };
+    let shouted = first.len() >= 2 && first.chars().all(|c| c.is_ascii_uppercase());
+    !shouted
+        && !STARTS.contains(first)
+        && words.iter().any(|w| LINKS.contains(&w.to_ascii_lowercase().as_str()))
+        && crate::pipeline::clearly_english(t)
+}
+
 /// コマンド・パス・コードだけの行か（訳さずに残す。ターミナルでよく出る）。
 pub fn looks_like_code(text: &str) -> bool {
     let t = text.trim();
@@ -569,8 +603,8 @@ pub fn looks_like_code(text: &str) -> bool {
     if prompt || gutter {
         return true;
     }
-    // コードらしい形: 行末が ; { }、または () :: => -> == != を含む
-    if t.ends_with([';', '{', '}']) || ["()", "::", "=>", "->", "==", "!="].iter().any(|p| t.contains(p)) {
+    // コードらしい形: 行末が ; { }、または () :: => -> == != を含む（「;」で終わる英語の文は別）
+    if t.ends_with([';', '{', '}']) && !sentence_with_semicolon(t) || ["()", "::", "=>", "->", "==", "!="].iter().any(|p| t.contains(p)) {
         return true;
     }
     let total = t.chars().filter(|c| !c.is_whitespace()).count().max(1);
@@ -1253,6 +1287,34 @@ pub(crate) mod tests {
         assert!(!looks_like_code("Sizes: small | medium | large"));
         assert!(!looks_like_code("Save changes to Untitled?"));
         assert!(!looks_like_code("Don't show this again"));
+    }
+
+    #[test]
+    fn a_sentence_that_ends_with_a_semicolon_is_not_code() {
+        if crate::spell::known("hello").is_none() {
+            return; // 英語の綴りの辞書が無い PC では、前と同じくコードと見る
+        }
+        for text in [
+            "got 90k downloads in just the first month;",
+            "your address or username and signature;",
+            "Step 1 is for the first 2 teams. We may add up to 10 teams in total;",
+            "The advantages of the new engine are;",
+        ] {
+            assert!(!looks_like_code(text), "{text}");
+        }
+        for text in [
+            "return a or b from the list;",
+            "import name from the module;",
+            "SELECT name FROM users WHERE name IS NOT NULL;",
+            "public static final string name;",
+            "let total = the sum of all items;",
+            "sort the list by_key(line, word);",
+            "Start-Sleep -Seconds 4;",
+            "continue;",
+            "if the list is empty {",
+        ] {
+            assert!(looks_like_code(text), "{text}");
+        }
     }
 
     #[test]

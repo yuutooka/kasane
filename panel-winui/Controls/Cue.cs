@@ -13,12 +13,13 @@ using Windows.Foundation;
 namespace Kasane.Panel.Controls;
 
 /// <summary>
-/// 窓の下の真ん中に出る、次にすること。言葉ではなく、点でかいた物で見せる: 訳しはじめるキーの並び（CTRL・ALT・T）、用意している翻訳エンジン（字の上を光が渡り続ける）、
-/// 使えない翻訳エンジン（錠か ! が付く）、起動できなかった印（!）。言葉は、指したときに出す（Pop）。
+/// 窓の下の真ん中に出る、次にすること・いましていること。言葉ではなく、点でかいた物で見せる: 訳したい窓に置いた矢印と、訳しはじめるキーの並び（CTRL・ALT・T）、
+/// 訳している窓（数だけ並ぶ。新しい文を訳すたびに、中の行を光が渡る）、用意している翻訳エンジン（字の上を光が渡り続ける）、使えない翻訳エンジン（錠か ! が付く）、
+/// 起動できなかった印（!）。言葉は、指したときに出す（Pop）。
 /// </summary>
 public sealed partial class Cue : Button
 {
-    public enum Kinds { None, Keys, Wait, Trouble, Failed }
+    public enum Kinds { None, Keys, Windows, Wait, Trouble, Failed }
 
     /// <summary>点の間。</summary>
     const double Pitch = 3;
@@ -29,6 +30,7 @@ public sealed partial class Cue : Button
 
     readonly Canvas _room = new();
     readonly List<Key> _keys = [];
+    readonly List<Badge.Rows> _windows = [];
     (Kinds, string, bool, double) _now;
     bool _near, _keyed;
 
@@ -62,7 +64,7 @@ public sealed partial class Cue : Button
         Near?.Invoke(near);
     }
 
-    /// <summary>見せる物を決める。word は翻訳エンジンの名前（点の字にする）、locked は API キーが無いか、wide は使える幅。</summary>
+    /// <summary>見せる物を決める。word は翻訳エンジンの名前（点の字にする）か、訳している窓の数、locked は API キーが無いか、wide は使える幅。</summary>
     public void Set(Kinds kind, string word = "", bool locked = false, double wide = 400)
     {
         var next = (kind, word, locked, Math.Round(wide));
@@ -70,12 +72,42 @@ public sealed partial class Cue : Button
         _now = next;
         _room.Children.Clear();
         _keys.Clear();
+        _windows.Clear();
         var (dots, x) = (new List<Point>(), 0.0);
         switch (kind)
         {
             case Kinds.Keys:
+                // 狭い窓では、キーだけ
+                var here = Sign.Dotted(Sign.PaneHere, Pitch, Neo.Ink);
+                if (Chord.Sum(t => Sign.Letter(t)[0].Length + 8) * Pitch + here.Wide + Pitch * 3 + 24 <= wide)
+                {
+                    _room.Children.Add(here.Picture);
+                    dots.AddRange(here.Dots);
+                    x = here.Wide + Pitch * 5;
+                }
                 foreach (var text in Chord) x = Cap(text, x, dots) + Pitch * 2;
                 (_room.Width, _room.Height) = (x - Pitch * 2, Pitch * 11);
+                break;
+            case Kinds.Windows:
+                var count = int.Parse(word);
+                for (var i = 0; i < Math.Min(count, 4); i++)
+                {
+                    var one = new Badge.Rows(Sign.Pane, Pitch, true);
+                    _windows.Add(one);
+                    Canvas.SetLeft(one.Picture, x);
+                    _room.Children.Add(one.Picture);
+                    var left = x;
+                    dots.AddRange(one.Dots.Select(p => new Point(p.X + left, p.Y)));
+                    x += one.Picture.Width + Pitch * 3;
+                }
+                if (count > 4)
+                {
+                    var more = Sign.Spell("+", Pitch, 40, Neo.Ink);
+                    Canvas.SetLeft(more.Picture, x);
+                    _room.Children.Add(more.Picture);
+                    x += more.Wide + Pitch * 3;
+                }
+                (_room.Width, _room.Height) = (x - Pitch * 3, Pitch * 7);
                 break;
             case Kinds.Wait:
                 var (dim, lit) = (Sign.Spell(word, Pitch, wide, Neo.Ink), Sign.Spell(word, Pitch, wide, Neo.Ink));
@@ -161,6 +193,12 @@ public sealed partial class Cue : Button
     }
 
     bool _shown;
+
+    /// <summary>新しい文を訳した。</summary>
+    public void Beat()
+    {
+        foreach (var one in _windows) one.Beat();
+    }
 
     /// <summary>
     /// 見本: キーが左から順に沈んで、いっしょに離れる。沈んだキーは、縁の点が左から詰まった升に替わる（白く埋まるのは、本当に押したときだけ）。

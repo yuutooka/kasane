@@ -803,6 +803,7 @@ fn outline_setting_changes_the_painted_japanese() {
             weights: Default::default(),
             align_known: false,
             keep_out: &[],
+            between: (0, usize::MAX),
             shape: Shape::Soft,
             seed: 1,
             force: false,

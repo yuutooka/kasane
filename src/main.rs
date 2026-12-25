@@ -123,6 +123,21 @@ const USAGE: &str = "\
   kasane above <題名の一部>       その窓の手前に開いている、同じアプリの窓を出す
 ";
 
+/// COM の MTA を、プロセスが終わるまで保つ（返しはしない）。読み手・K2・描き手のスレッドは MTA に入って使い、
+/// 終わると抜ける。全部が抜けると MTA が畳まれ、WinRT の部品の DLL が外れるが、windows-rs は部品の作り手
+/// （activation factory）を static に覚えたままなので、次に窓に重ねたとき、外れた部品を呼んで落ちた（2026-11-15〜18 の
+/// 4 回: FactoryCache の Direct3D11CaptureFramePool・Language、GraphicsCapture.dll_unloaded）
+extern "C" fn keep_com() {
+    let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+}
+
+/// 試験のプログラムは `main` を通らないので、始まる前に同じことをする（C の実行時の初期化の表に載せる）。無いと、綴りの
+/// 確かめなど COM を使う試験のスレッドが終わるたびに MTA が畳まれ、ほかの試験が途中で落ちた（2026-12-24）
+#[cfg(test)]
+#[used]
+#[link_section = ".CRT$XCU"]
+static KEEP_COM_IN_TESTS: extern "C" fn() = keep_com;
+
 fn main() {
     // ポータブル版: データの置き場所（exe の隣の data）を子のプロセス（操作パネル・llama-server）にも伝える
     if std::env::var_os("KASANE_HOME").is_none() {
@@ -134,12 +149,8 @@ fn main() {
     unsafe {
         // 座標はすべて物理ピクセルで扱う（WGC・DWM と揃える）
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // COM の MTA を、プロセスが終わるまで保つ（返しはしない）。読み手・K2・描き手のスレッドは MTA に入って使い、
-        // 終わると抜ける。全部が抜けると MTA が畳まれ、WinRT の部品の DLL が外れるが、windows-rs は部品の作り手
-        // （activation factory）を static に覚えたままなので、次に窓に重ねたとき、外れた部品を呼んで落ちた（2026-11-15〜18 の
-        // 4 回: FactoryCache の Direct3D11CaptureFramePool・Language、GraphicsCapture.dll_unloaded）
-        let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
     }
+    keep_com();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| matches!(a.as_str(), "help" | "--help" | "-h")) {
         print!("{USAGE}");
@@ -737,14 +748,14 @@ fn k2_dump(part: &str) -> i32 {
                 }
             }
             // 本体と同じく、窓全体を OCR で読み、読み落としを K2 で拾って読み直す
-            let read = match ocr::Ocr::new().and_then(|e| Ok((e.read_words(&bgra, w as u32, h as u32)?, e))) {
+            let read = match ocr::Ocr::new().and_then(|e| Ok((e.read_turned(&bgra, w as u32, h as u32)?, e))) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("OCR で読めません: {e}");
                     return 1;
                 }
             };
-            let ((read, words), engine) = read;
+            let ((read, words, turned), engine) = read;
             // 本体と同じ共有の検出器で（ONNX Runtime の環境はプロセスに 1 つなので、上の物を閉じてから）
             drop(det);
             k2::start();
@@ -825,7 +836,7 @@ fn k2_dump(part: &str) -> i32 {
                     for l in read.into_iter().chain(r.extra.clone()) {
                         if pipeline::on_japanese(&r.seen, l.rect) && !pipeline::clearly_english(&l.text) {
                             show("- 日本語の所", &l);
-                        } else if r.support.as_deref().is_some_and(|s| pipeline::without_text(s, &l)) {
+                        } else if r.support.as_deref().is_some_and(|s| pipeline::without_text(s, &l, turned)) {
                             show("- 字の無い所", &l);
                         } else {
                             kept.push(l);

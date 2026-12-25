@@ -242,7 +242,7 @@ public sealed partial class TouchPage : UserControl
     /// <summary>見本の絵の中の訳: 字・左端と中心の高さ・大きさ・右端（絵の横幅・縦幅に対する比）・太さ（DisplayPage の Line と同じ値）。</summary>
     (string Text, double Left, double Middle, double Em, double Right, bool Bold) Line1 => _samples.Real
         ? ("私たちはこの新しい街で生活を始めるのです。", 0.011, 0.47, 0.0515, 0.95, false)
-        : ("E キーで次へ進む", 0.083, 0.713, 0.049, 0.46, true);
+        : ("港湾地区、午前2時40分", 0.133, 0.51, 0.065, 0.81, false);
 
     void MakeInk()
     {

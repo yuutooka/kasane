@@ -431,6 +431,9 @@ public static class RowLink
                     var width = Math.Min(text.DesiredSize.Width, text.ActualWidth);
                     labels.Add(new Rect(at.X, at.Y, width, text.ActualHeight));
                     break;
+                case Controls.RowMark mark: // 見出しの右の目印は、字の続き（線が重ならないように）
+                    labels.Add(new Rect(at.X, at.Y, mark.ActualWidth, mark.ActualHeight));
+                    break;
                 case Slider slider:
                     var rect = new Rect(at.X, at.Y, slider.ActualWidth, slider.ActualHeight);
                     controls.Add(rect);

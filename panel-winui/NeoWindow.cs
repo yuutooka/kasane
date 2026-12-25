@@ -42,7 +42,7 @@ public sealed partial class NeoWindow : Window
     {
         Title = "kasane";
         Grid.SetRowSpan(_page, 2);
-        // 左上の印と、いまいる所の名前。押すと 1 つ手前へ戻る。2 枚の四角は、中を開くと離れ、奥の場面へ入ると、もう 1 枚重なる
+        // 左上の印と、いまいる所の名前。押すと 1 つ手前へ戻る。止まっている間は四角が 1 枚で、動くと、もう 1 枚が重なる。2 枚は、中を開くと離れ、奥の場面へ入ると、もう 1 枚重なる
         _mark = new Button
         {
             Height = BarHeight, MinWidth = 44, HorizontalAlignment = HorizontalAlignment.Left, UseSystemFocusVisuals = true, FocusVisualMargin = new Thickness(3),
@@ -62,7 +62,7 @@ public sealed partial class NeoWindow : Window
             Children =
             {
                 new Grid { Width = 19, Height = 19, Margin = new Thickness(Left - 2, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Children = { _back, _middle, _front } },
-                _name, _mark,
+                _name, _mark, _page.Badge,
             },
         };
         _page.Titled += (name, opened) =>
@@ -74,11 +74,18 @@ public sealed partial class NeoWindow : Window
             var word = new TextBlock { Text = name, FontFamily = _name.FontFamily, FontSize = _name.FontSize };
             word.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
             _mark.Width = Math.Ceiling(Left + 27 + word.DesiredSize.Width + 16);
+            (_page.Badge.Margin, _page.Badge.Visibility) = (new Thickness(_mark.Width - 6, 0, 0, 0), opened ? Visibility.Visible : Visibility.Collapsed);
             AutomationProperties.SetName(_mark, !opened ? "kasane の中を見る" : name == "kasane" ? "はじめの画面へ戻る" : $"{name}を閉じる");
             Spread();
             Reach();
         };
         _page.Headed += Near;
+        _page.Woken += on =>
+        {
+            _on = on;
+            Spread();
+        };
+        _page.Badge.SizeChanged += (_, _) => Reach();
         _page.Folded += Fold;
         _root = new Grid
         {
@@ -90,6 +97,19 @@ public sealed partial class NeoWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(bar);
         bar.SizeChanged += (_, _) => Reach();
+        // 拡大率の違う画面へ移った: 画素で決めている物（最小の大きさ・題名の帯の押せる所）を決め直す
+        var scale = 0.0;
+        bar.Loaded += (_, _) =>
+        {
+            scale = bar.XamlRoot.RasterizationScale;
+            bar.XamlRoot.Changed += (root, _) =>
+            {
+                if (scale == root.RasterizationScale) return;
+                scale = root.RasterizationScale;
+                if (!_moving) Limit(_wide);
+                Reach();
+            };
+        };
         var title = AppWindow.TitleBar;
         title.PreferredHeightOption = TitleBarHeightOption.Standard;
         title.ButtonBackgroundColor = title.ButtonInactiveBackgroundColor = Neo.White(0);
@@ -113,13 +133,28 @@ public sealed partial class NeoWindow : Window
         if (at is null && saved.Length == 0) AppWindow.Move(new PointInt32(area.X + Math.Min((area.Width - home.Width) / 2, area.Width - full.Width), area.Y + Math.Min((area.Height - home.Height) / 2, area.Height - full.Height)));
         Limit(false);
         AppWindow.Resize(home);
+        _spot = AppWindow.Position;
         Fill();
         SizeChanged += (_, _) => { if (!_moving) Fill(); };
-        AppWindow.Changed += (_, e) => { if (e.DidSizeChange && !_moving) Keep(); };
+        AppWindow.Changed += (_, e) =>
+        {
+            if (_moving || !Restored) return;
+            if (_owed && (e.DidSizeChange || e.DidPresenterChange))
+            {
+                // 画面いっぱいの間に場面が変わっていた: 戻ったところで、いまの場面の大きさにする
+                _owed = false;
+                DispatcherQueue.TryEnqueue(() => { if (Restored && !_moving) Refit(); });
+                return;
+            }
+            if (e.DidSizeChange) Keep();
+            _spot = AppWindow.Position;
+        };
         AppWindow.Closing += (_, _) =>
         {
             _page.Rest();
-            if (at is null) Prefs.Neo = [AppWindow.Position.X, AppWindow.Position.Y, _small.Width, _small.Height, _large.Width, _large.Height];
+            if (_moving) Finish();
+            // しまわれている・画面いっぱいのときの場所は覚えない（最後にふつうの大きさでいた所を覚える）
+            if (at is null && _spot is { } spot) Prefs.Neo = [spot.X, spot.Y, _small.Width, _small.Height, _large.Width, _large.Height];
         };
         // 場面をゆっくり動かすのは、この窓が手前にある間だけ（試験の窓は手前に来ないので、いつも動かす。--stage-front なら、ふだんと同じ決まりで）
         var (testing, still) = (Environment.GetEnvironmentVariable("KASANE_TEST_AT") is not null && !given.Contains("--stage-front"), given.Contains("--stage-still"));
@@ -131,11 +166,25 @@ public sealed partial class NeoWindow : Window
         Closed += (_, _) =>
         {
             PowerManager.EnergySaverStatusChanged -= Saver;
-            Pulse.Run(false);
+            Pulse.Halt();
+            Halt();
         };
         if (testing) Pulse.Run(!still);
+        void Top()
+        {
+            if (AppWindow.Presenter is OverlappedPresenter presenter && presenter.IsAlwaysOnTop != Prefs.NeoTop) presenter.IsAlwaysOnTop = Prefs.NeoTop;
+        }
+        Prefs.Changed += Top;
+        Closed += (_, _) => Prefs.Changed -= Top;
+        Top();
         Live.Sync();
     }
+
+    /// <summary>中を開いているか。</summary>
+    public bool Opened => _wide;
+
+    /// <summary>中を開く。開いているときは、1 つ手前へ戻る。</summary>
+    public void Turn() => _page.Back();
 
     // ---- 大きさ: たたんだときと、開いたとき ----
 
@@ -146,7 +195,13 @@ public sealed partial class NeoWindow : Window
     RectInt32 _from, _to;
     readonly System.Diagnostics.Stopwatch _clock = new();
     bool _wide, _moving;
+    /// <summary>画面いっぱい・しまわれている間に場面が変わって、窓の大きさをまだ合わせていないか。</summary>
+    bool _owed;
+    /// <summary>最後に、ふつうの大きさでいた場所。</summary>
+    PointInt32? _spot;
     double _across, _tall;
+
+    bool Restored => AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored };
 
     double Scale => GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
 
@@ -164,7 +219,7 @@ public sealed partial class NeoWindow : Window
 
     void Keep()
     {
-        if (AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored }) return;
+        if (!Restored) return;
         var now = new SizeInt32((int)Math.Round(AppWindow.Size.Width / Scale), (int)Math.Round(AppWindow.Size.Height / Scale));
         if (_wide) _large = now;
         else _small = now;
@@ -177,7 +232,11 @@ public sealed partial class NeoWindow : Window
     {
         if (_wide == wide) return;
         _wide = wide;
-        if (AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored }) return; // 画面いっぱいのときは、そのまま
+        if (!Restored)
+        {
+            _owed = !_owed; // 画面いっぱいのときは、そのまま。戻ったときに合わせる
+            return;
+        }
         var now = new RectInt32(AppWindow.Position.X, AppWindow.Position.Y, AppWindow.Size.Width, AppWindow.Size.Height);
         var area = DisplayArea.GetFromRect(now, DisplayAreaFallback.Nearest).WorkArea;
         var size = Pixels(wide ? _large : _small, area);
@@ -193,8 +252,7 @@ public sealed partial class NeoWindow : Window
         Limit(false);
         if (!animate || !Motion.On)
         {
-            AppWindow.MoveAndResize(_to);
-            Settled();
+            Finish();
             return;
         }
         var (edge, small) = (new SizeInt32(AppWindow.Size.Width - AppWindow.ClientSize.Width, AppWindow.Size.Height - AppWindow.ClientSize.Height), wide ? _from : _to);
@@ -221,10 +279,16 @@ public sealed partial class NeoWindow : Window
         var at = new RectInt32(Mix(_from.X, _to.X), Mix(_from.Y, _to.Y), Mix(_from.Width, _to.Width), Mix(_from.Height, _to.Height));
         if (AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored })
         {
-            // 途中で、しまわれた・画面いっぱいにされた: 動かすのをやめて、いまの大きさに合わせる
-            CompositionTarget.Rendering -= Step;
-            _held = false;
+            // 途中で、しまわれた・画面いっぱいにされた: 動かすのをやめて、いまの大きさに合わせる（着くはずだった大きさには、戻ったときに）
+            Halt();
+            _owed = true;
             Settled();
+            // 動かしている間は大きさの知らせを止めていたので、画面いっぱいになったことを、ここで WinUI と、最小化・最大化・閉じるの並びにも知らせる
+            if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized } && AppWindow.ClientSize is var full)
+            {
+                SendMessage(Handle, 0x0005, 2, full.Height << 16 | full.Width & 0xFFFF);
+                SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0037); // 枠を測り直させるだけ（場所・大きさ・順番はそのまま、前にも出さない）
+            }
             return;
         }
         if (time < 1)
@@ -242,6 +306,33 @@ public sealed partial class NeoWindow : Window
         _held = false;
         AppWindow.MoveAndResize(_to);
         Settled();
+    }
+
+    /// <summary>動かすのをやめる（窓の大きさは、いまのまま）。閉じた窓を動かそうとすると、パネルごと落ちる。</summary>
+    void Halt()
+    {
+        CompositionTarget.Rendering -= Step;
+        _held = false;
+    }
+
+    /// <summary>動きを飛ばして、すぐ着く先の大きさにする。</summary>
+    void Finish()
+    {
+        Halt();
+        AppWindow.MoveAndResize(_to);
+        Settled();
+    }
+
+    /// <summary>いまの場面の大きさに、動かさずに合わせる。</summary>
+    void Refit()
+    {
+        var now = new RectInt32(AppWindow.Position.X, AppWindow.Position.Y, AppWindow.Size.Width, AppWindow.Size.Height);
+        var area = DisplayArea.GetFromRect(now, DisplayAreaFallback.Nearest).WorkArea;
+        var size = Pixels(_wide ? _large : _small, area);
+        _shift = default;
+        _to = new RectInt32(Math.Clamp(now.X, area.X, area.X + area.Width - size.Width), Math.Clamp(now.Y, area.Y, area.Y + area.Height - size.Height), size.Width, size.Height);
+        Limit(false);
+        Finish();
     }
 
     // ---- 窓の縁だけを動かす: WinUI の中身は、窓の大きさに 2 コマほど遅れてついて来て、広がる縁に黒い帯が見える。
@@ -292,6 +383,9 @@ public sealed partial class NeoWindow : Window
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool ScreenToClient(IntPtr window, ref Point32 point);
 
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+
     void Settled()
     {
         _moving = false;
@@ -301,11 +395,11 @@ public sealed partial class NeoWindow : Window
         Limit(_wide);
     }
 
-    /// <summary>題名の帯のうち、左上の印と名前だけは、つかんで動かすのではなく押せるようにする。</summary>
+    /// <summary>題名の帯のうち、左上の印と名前、動いているかの印だけは、つかんで動かすのではなく押せるようにする。</summary>
     void Reach()
     {
         if (_bar.XamlRoot is not { } root) return;
-        InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, [new RectInt32(0, 0, (int)(_mark.Width * root.RasterizationScale), (int)(BarHeight * root.RasterizationScale))]);
+        InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, [new RectInt32(0, 0, (int)((_page.Badge.Visibility == Visibility.Visible ? _page.Badge.Margin.Left + _page.Badge.Width : _mark.Width) * root.RasterizationScale), (int)(BarHeight * root.RasterizationScale))]);
     }
 
     void Near(bool near)
@@ -316,12 +410,15 @@ public sealed partial class NeoWindow : Window
         Spread();
     }
 
-    /// <summary>四角の離れ具合。指している間は、押したあとの形へ少しだけ動く（奥の場面では、いちばん手前の 1 枚が戻りかける）。</summary>
+    /// <summary>動いているか。</summary>
+    bool _on;
+
+    /// <summary>四角の離れ具合。指している間は、押したあとの形へ少しだけ動く（奥の場面では、いちばん手前の 1 枚が戻りかける）。いちばん手前の画面で止まっている間は、2 枚が同じ所にあって、1 枚に見える。</summary>
     void Spread()
     {
-        var (back, front, last) = (_deep, _near) switch { (0, false) => (0, 0, 1), (0, true) => (-1.1f, 1.1f, 1), (1, false) => (-1.9f, 1.9f, 1), (1, true) => (-0.4f, 0.4f, 1), (_, false) => (-3.4f, 3.4f, 1), _ => (-3.4f, 1.2f, 0.5f) };
+        var (back, front, last) = (_deep, _near) switch { (0, var near) when !_on && StagePage.One => near ? (1.2f, -1.2f, 1) : (2, -2, 1), (0, false) => (0, 0, 1), (0, true) => (-1.1f, 1.1f, 1), (1, false) => (-1.9f, 1.9f, 1), (1, true) => (-0.4f, 0.4f, 1), (_, false) => (-3.4f, 3.4f, 1), _ => (-3.4f, 1.2f, 0.5f) };
         foreach (var (box, to) in new[] { (_back, back), (_front, front) })
-            foreach (var axis in new[] { "Translation.X", "Translation.Y" }) Motion.Slide(ElementCompositionPreview.GetElementVisual(box), axis, to, 260);
+            foreach (var axis in new[] { "Translation.X", "Translation.Y" }) Motion.Slide(ElementCompositionPreview.GetElementVisual(box), axis, to, _deep == 0 && !_near ? 420 : 260);
         Fade.To(_middle, _deep > 1 ? 1 : 0, 200);
         Fade.To(_front, last, 200);
     }

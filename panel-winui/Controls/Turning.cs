@@ -5,8 +5,9 @@ using Microsoft.UI.Composition;
 namespace Kasane.Panel.Controls;
 
 /// <summary>
-/// 翻訳の段の絵。ふだんは、ほどけかけた原文から集まりかけた訳文へ、点が流れ続ける途中の姿。
-/// 指すと、点の集まりが左の外から右へ渡り、通った所から、残りの原文も訳文に替わる。離すと、来た道をさっと戻る。
+/// 翻訳の段は原文から始まり、訳し終えたあとも原文に戻る。
+/// 訳しはじめたときと、新しい文を訳したときは、点の集まりが左の外から右へ 1 度渡り、通った所から訳文に替わる。
+/// 指しても同じように渡る（訳していなくても、訳すとどうなるかが見える）。離すと、来た道をさっと戻る。
 /// </summary>
 sealed class Turning
 {
@@ -33,12 +34,15 @@ sealed class Turning
         var wide = right - left;
         (_from, _to) = (left - 0.21f * wide, right + 0.2f * wide);
         state.InsertScalar("F", _from);
+        var plain = set.Has("said");
         // 先頭が通ると、字は点だけになって消え、少し後ろから、点だけの訳文、訳文の順に現れる（位置は、文の幅に対する割合）
-        Put("turn-ja", (-9, 255), (-8, 255));
-        Put("turn-en", (-0.05f, 0), (0.01f, 255));
-        Put("said-dots", (-0.09f, 0), (-0.05f, 255), (-0.01f, 255), (0.04f, 0));
+        if (!plain) Put("turn-ja", (-0.14f, 0), (-0.07f, 255));
+        Put(plain ? "said" : "turn-en", (-0.05f, 0), (0.01f, 255));
+        Put(plain ? "said-dust" : "said-dots", (-0.09f, 0), (-0.05f, 255), (-0.01f, 255), (0.04f, 0));
         Put("told-dots", (-0.17f, 0), (-0.12f, 255), (-0.05f, 255), (0, 0));
         Put("told", (-0.14f, 255), (-0.07f, 0));
+        lane.Children.InsertAtTop(_swarm = _compositor.CreateContainerVisual());
+        if (plain) return;
 
         var ball = Tilt.Dot(Neo.InkColor);
         foreach (var (mote, i) in set.Flow.Select((m, i) => (m, i)))
@@ -49,7 +53,6 @@ sealed class Turning
             Go(dot, mote, e, (i * 0.414f % 1 - 0.5f) * 34, 0);
             lane.Children.InsertAtTop(dot);
         }
-        lane.Children.InsertAtTop(_swarm = _compositor.CreateContainerVisual());
 
         void Put(string name, params (float At, byte Light)[] stops)
         {
@@ -94,14 +97,50 @@ sealed class Turning
     void Go(SpriteVisual dot, (Vector2 From, Vector2 To) mote, string e, float sway, float lift) => _follow(dot, "Offset", FormattableString.Invariant(
         $"Lerp(Vector3({mote.From.X}, {mote.From.Y}, 0), Vector3({mote.To.X}, {mote.To.Y}, 0), {e} * {e} * (3 - 2 * {e})) + Vector3(0, {sway}, {lift}) * Sin({e} * 3.1416)"));
 
-    /// <summary>点の集まりを渡らせる・戻す。</summary>
+    /// <summary>指した・離れた。</summary>
     public void Sweep(bool on)
     {
-        if (_set.Sweep.Length == 0) return;
+        _pointed = on;
+        Aim();
+    }
+
+    /// <summary>窓を訳しているか・これまでに訳した文の数が変わった。seen は、いま段が見えているか。</summary>
+    public void Work(bool on, int count, bool seen)
+    {
+        var fresh = on && (!_working || _count >= 0 && count > _count);
+        _count = count;
+        _working = on;
+        if (fresh && seen && Motion.On) Pass();
+    }
+
+    bool _pointed, _working, _passing, _across;
+    int _count = -1;
+    long _passed;
+
+    /// <summary>点が 1 度渡って、訳文になり、また原文へ戻る。続けて訳している間も、くり返しすぎない。</summary>
+    async void Pass()
+    {
+        if (_passing || Environment.TickCount64 - _passed < 4000) return;
+        _passing = true;
+        Aim();
+        await Motion.Wait(Cross + 1190);
+        (_passing, _passed) = (false, Environment.TickCount64);
+        Aim();
+    }
+
+    /// <summary>渡りきるまで・戻りきるまでの長さ（ms）。</summary>
+    const double Cross = 1250, Recross = 420;
+
+    /// <summary>点の集まりを渡らせる・戻す。</summary>
+    void Aim()
+    {
+        var on = _pointed || _passing;
+        if (_set.Sweep.Length == 0 || _across == on) return;
+        _across = on;
         if (on) Fill();
         var run = _compositor.CreateScalarKeyFrameAnimation();
         run.InsertKeyFrame(1, on ? _to : _from, _compositor.CreateCubicBezierEasingFunction(on ? new Vector2(0.3f, 0.1f) : new Vector2(0.3f, 0), on ? new Vector2(0.55f, 0.95f) : new Vector2(0.4f, 1)));
-        run.Duration = TimeSpan.FromMilliseconds(!Motion.On ? 1 : on ? 1250 : 420);
+        run.Duration = TimeSpan.FromMilliseconds(!Motion.On ? 1 : on ? Cross : Recross);
         if (on && Motion.On) run.DelayTime = TimeSpan.FromMilliseconds(70);
         _state.StartAnimation("F", run);
     }
