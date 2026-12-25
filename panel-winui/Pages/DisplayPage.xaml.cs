@@ -92,7 +92,7 @@ public sealed partial class DisplayPage : UserControl
             _modes[i] = radio;
             _cycle[i] = cycle;
         }
-        Bind.Radios(_modes, "mode", Engines.Modes.Select(m => m.Id).ToArray(), "replace");
+        Bind.Radios(_modes, "mode", Engines.Modes.Select(m => m.Id).ToArray(), "always");
         Live.Changed += ShowCycle;
 
         Bind.Choice(StyleChoice, "style", ["inplace", "note"], "inplace");
@@ -121,12 +121,12 @@ public sealed partial class DisplayPage : UserControl
         Bind.Toggle(RightClickWithoutFocus, "right_click_without_focus", false);
 
         // 常に翻訳のときだけ働く。ほかの表示モードでは薄く見せる（設定は前もって変えられる）
-        Bind.Toggle(Peek, "peek", false);
+        Bind.Toggle(Peek, "peek", true);
         Bind.Slider(PeekWait, "peek_after_ms", 600, 1, shown: v => PeekWaitText.Text = $"{v / 1000:0.0#} 秒");
         Peek.Toggled += (_, _) => PeekWaitRow.IsEnabled = Peek.IsOn;
         Live.Changed += ShowPeek;
 
-        Bind.Radios([ShapeSoft, ShapeRect, ShapeBrush, ShapeSlip], "shape", ["soft", "rect", "brush", "slip"], "soft");
+        Bind.Radios([ShapeSoft, ShapeRect, ShapeBrush, ShapeSlip], "shape", ["soft", "rect", "brush", "slip"], "rect");
         // 形ごとの一言: 選んでいる形のものを下に小さく、ほかはポイントで（気にさせない程度に）
         foreach (var (radio, line) in ShapeLines())
         {
@@ -337,7 +337,7 @@ public sealed partial class DisplayPage : UserControl
 
     void ShowPeek()
     {
-        var always = Live.Str(Live.Settings, "mode", "replace") == "always";
+        var always = Live.Str(Live.Settings, "mode", "always") == "always";
         AlwaysPart.Visibility = always ? Visibility.Visible : Visibility.Collapsed;
         PeekWaitRow.IsEnabled = Peek.IsOn;
     }
@@ -373,7 +373,7 @@ public sealed partial class DisplayPage : UserControl
 
     void ShowSlipRows()
     {
-        var slip = Live.Str(Live.Settings, "shape", "soft") == "slip";
+        var slip = Live.Str(Live.Settings, "shape", "rect") == "slip";
         SlipRows.Visibility = slip ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -512,7 +512,7 @@ public sealed partial class DisplayPage : UserControl
             text = _part switch
             {
                 "look" => ShapeLines().FirstOrDefault(s => s.Item1.IsChecked == true).Item2,
-                "how" => Live.Str(Live.Settings, "mode", "replace") switch
+                "how" => Live.Str(Live.Settings, "mode", "always") switch
                 {
                     "always" => "いつも訳を見せます。",
                     "hover" => "いつもは原文のまま。ポイントした所だけ、訳に替わります。",
@@ -550,7 +550,7 @@ public sealed partial class DisplayPage : UserControl
     void ShowLive()
     {
         var s = Live.Settings;
-        var slip = Live.Str(s, "shape", "soft") == "slip";
+        var slip = Live.Str(s, "shape", "rect") == "slip";
         var font = Live.Str(s, "font", "auto");
         var always = Live.Str(s, "outline", "auto") == "always";
         _live = slip || always || font != "auto" || MatchSize.IsOn || Math.Abs(Scale.Value - 100) > 0.5;
@@ -576,14 +576,14 @@ public sealed partial class DisplayPage : UserControl
     void ShowHover()
     {
         var look = _part == "look";
-        var mode = Live.Str(Live.Settings, "mode", "replace");
+        var mode = Live.Str(Live.Settings, "mode", "always");
         var before = Before(_hovering, _hovering && !_pixels && !_erased && !_zebraHover);
         ShowTall();
         Fade.To(SampleBefore, before ? 1 : 0, look ? 300 : 160);
         Fade.To(LiveLayer, _live && !before && !(look && _erased && _hovering) ? 1 : 0, look && !_live ? 300 : 160);
         if (!look)
         {
-            var peek = _part == "how" && mode == "always" && _hovering && Live.Bool(Live.Settings, "peek", false);
+            var peek = _part == "how" && mode == "always" && _hovering && Live.Bool(Live.Settings, "peek", true);
             Fade.To(SampleHover, 0, 160);
             Fade.To(SamplePixels, 0, 160);
             Fade.To(SampleErased, 0, 160);
@@ -604,12 +604,12 @@ public sealed partial class DisplayPage : UserControl
     bool Before(bool hovering, bool lift) => _part switch
     {
         "look" => Compare.IsChecked == true || lift,
-        "how" => Live.Str(Live.Settings, "mode", "replace") switch { "off" => true, "hover" => !hovering, "always" => false, _ => hovering },
+        "how" => Live.Str(Live.Settings, "mode", "always") switch { "off" => true, "hover" => !hovering, "always" => false, _ => hovering },
         _ => false,
     };
 
     /// <summary>重ねた広さの点線を出すとき（札には無い）。</summary>
-    bool RangeShown => _pixels && _part == "look" && Live.Str(Live.Settings, "shape", "soft") != "slip";
+    bool RangeShown => _pixels && _part == "look" && Live.Str(Live.Settings, "shape", "rect") != "slip";
 
     /// <summary>
     /// 右クリック: 「範囲」（重ねた広さの点線と、作り直した所）を入り切り（残る）。訳文を描く前の背景を出しているときは、それを戻す。
@@ -663,7 +663,7 @@ public sealed partial class DisplayPage : UserControl
     /// <summary>選んでいる形の見本を出す（形か、ポイントしたときの見せ方が変わったときだけ絵を替える）。</summary>
     void ShowSample()
     {
-        var shape = Live.Str(Live.Settings, "shape", "soft");
+        var shape = Live.Str(Live.Settings, "shape", "rect");
         // 札の見本の絵はまだ無いので、地の作り方が同じ四角形の絵で見せる
         if (shape == "slip") shape = "rect";
         if (shape is not ("soft" or "rect" or "brush")) shape = "soft";

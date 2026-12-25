@@ -442,7 +442,7 @@ public sealed partial class StagePage
     }
 
     /// <summary>文に、いま訳が出ているはずか: 窓を訳している間は、訳文の出し方の設定どおり（指すと原文、など）。訳していない間は、指している間だけ。</summary>
-    bool Spoken => Covered.Length == 0 ? _reading || _shown : Live.Str(Live.Settings, "mode", "replace") switch { "always" => true, "hover" => _reading, "off" => false, _ => !_reading };
+    bool Spoken => Covered.Length == 0 ? _reading || _shown : Live.Str(Live.Settings, "mode", "always") switch { "always" => true, "hover" => _reading, "off" => false, _ => !_reading };
 
     void PlaceStoppedTip()
     {

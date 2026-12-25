@@ -627,11 +627,11 @@ pub fn today() -> String {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            mode: Mode::Replace,
-            modes: vec![Mode::Replace, Mode::Off],
+            mode: Mode::Always,
+            modes: vec![Mode::Always, Mode::Off],
             fit: Fit::default(),
             style: Style::InPlace,
-            shape: Shape::Soft,
+            shape: Shape::Rect,
             motion: Motion::Smooth,
             pending: true,
             pending_style: PendingStyle::Veil,
@@ -655,7 +655,7 @@ impl Default for Options {
             read_while_moving: false,
             auto_display_timing: false,
             context: true,
-            peek: false,
+            peek: true,
             peek_after_ms: 600,
             w1_veto: W1Veto::All,
             pick_skip: Vec::new(),
@@ -697,7 +697,7 @@ pub fn options() -> Options {
 
 /// いまの見せ方（オーバーレイがマウスの動きのたびに読む）。
 pub fn mode() -> Mode {
-    OPTIONS.read().map(|o| o.mode).unwrap_or(Mode::Replace)
+    OPTIONS.read().map(|o| o.mode).unwrap_or(Mode::Always)
 }
 
 pub fn temporal_ground() -> bool {
@@ -783,6 +783,7 @@ pub fn options_from(v: Option<&Value>) -> Options {
             _ => d.style,
         },
         shape: match v["shape"].as_str() {
+            Some("soft") => Shape::Soft,
             Some("rect") => Shape::Rect,
             Some("brush") => Shape::Brush,
             Some("slip") => Shape::Slip(slip_from(&v)),
@@ -892,9 +893,10 @@ mod tests {
     #[test]
     fn the_slip_ground_is_opt_in_and_reads_its_tone_and_opacity() {
         use crate::look::ground::{Slip, SlipTone};
-        // 標準は今のまま（柔らかい縁）。札の設定だけあっても形は変わらない
-        assert_eq!(options_from(None).shape, Shape::Soft);
-        assert_eq!(options_from(Some(&json!({"slip_tone": "dark"}))).shape, Shape::Soft);
+        // 標準は矩形。札の設定だけあっても形は変わらない。字形も、選べばそのとおりになる
+        assert_eq!(options_from(None).shape, Shape::Rect);
+        assert_eq!(options_from(Some(&json!({"slip_tone": "dark"}))).shape, Shape::Rect);
+        assert_eq!(options_from(Some(&json!({"shape": "soft"}))).shape, Shape::Soft);
         assert_eq!(options_from(Some(&json!({"shape": "slip"}))).shape, Shape::Slip(Slip::default()));
         let o = options_from(Some(&json!({"shape": "slip", "slip_tone": "light", "slip_opacity": 0.8})));
         assert_eq!(o.shape, Shape::Slip(Slip { tone: SlipTone::Light, opacity: 80 }));
@@ -1028,7 +1030,8 @@ mod tests {
     #[test]
     fn style_shape_and_motion_have_defaults() {
         let d = Options::default();
-        assert_eq!((d.style, d.shape, d.motion), (Style::InPlace, Shape::Soft, Motion::Smooth));
+        assert_eq!((d.style, d.shape, d.motion), (Style::InPlace, Shape::Rect, Motion::Smooth));
+        assert_eq!((d.mode, d.modes, d.peek), (Mode::Always, vec![Mode::Always, Mode::Off], true));
         assert!(!d.match_original_size);
     }
 }

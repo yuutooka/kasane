@@ -235,9 +235,9 @@ public sealed partial class StagePage
         _ran = Running;
         Guide();
         var picked = Live.Str(Live.Settings, "engine", "deepl");
-        var mode = Live.Str(Live.Settings, "mode", "replace");
-        var shape = Live.Str(Live.Settings, "shape", "soft");
-        if (Shapes.All(s => s.Id != shape)) shape = "soft"; // 知らない値は、本体と同じく標準として見せる
+        var mode = Live.Str(Live.Settings, "mode", "always");
+        var shape = Live.Str(Live.Settings, "shape", "rect");
+        if (Shapes.All(s => s.Id != shape)) shape = "rect"; // 知らない値は、本体と同じく標準として見せる
         var light = Live.Str(Live.Settings, "slip_tone", "auto") == "light";
         var strength = (float)(Live.Settings["slip_opacity"] is JsonValue v && v.TryGetValue<double>(out var given) ? given : 0.6);
         Name(Lane.Screen, windows > 0 ? $"{windows} つの窓" : "アプリの画面");

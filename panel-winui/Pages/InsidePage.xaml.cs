@@ -220,7 +220,7 @@ public sealed partial class InsidePage : UserControl
         Add("screen", "画面", Stage.Screen, "アプリの画面の写し", () => "そのまま", Overlay);
         Add("letters", "字の所", Stage.Letters, "消す所", () => null, Letters);
         Add("fill", "埋めた色", Stage.Fill, "字を消したあと", () => null, Fill);
-        Add("shape", "形", Stage.Shape, "できあがり", () => Name(Shapes.Select(s => (s.Id, s.Name)), "shape", "soft"), ShapeChoices);
+        Add("shape", "形", Stage.Shape, "できあがり", () => Name(Shapes.Select(s => (s.Id, s.Name)), "shape", "rect"), ShapeChoices);
         Add("plate", "札", Stage.Plate, "できあがり", () => Name(Tones, "slip_tone", "auto"), Plate);
 
         static string Name(IEnumerable<(string Id, string Name)> items, string key, string fallback)
@@ -317,7 +317,7 @@ public sealed partial class InsidePage : UserControl
             radio.GotFocus += (_, _) => { if (radio.FocusState == FocusState.Keyboard) Cipher.To(_shapeNote, note); };
         }
         Arrange();
-        Bind.Radios(radios, "shape", [.. Shapes.Select(s => s.Id)], "soft");
+        Bind.Radios(radios, "shape", [.. Shapes.Select(s => s.Id)], "rect");
         return new StackPanel { Spacing = 12, Children = { grid, _shapeNote } };
 
         void Try(string? id)
@@ -483,7 +483,7 @@ public sealed partial class InsidePage : UserControl
 
     // ---- 見え方 ----
 
-    string Shape => _tryShape ?? Live.Str(Live.Settings, "shape", "soft");
+    string Shape => _tryShape ?? Live.Str(Live.Settings, "shape", "rect");
 
     void Show()
     {

@@ -582,7 +582,7 @@ mod tests {
         let find = |k: &str| items.iter().find(|(key, ..)| key == k).cloned().unwrap();
         assert_eq!(find("peek_after_ms").1.as_deref(), Some("600"));
         assert_eq!(find("tilted_text").1, None);
-        assert_eq!(find("modes").1.as_deref(), Some("replace, off"));
+        assert_eq!(find("modes").1.as_deref(), Some("always, off"));
         assert_eq!(find("source_lang").2, vec!["en", "ko", "zh-Hans", "zh-Hant", "auto"]);
     }
 

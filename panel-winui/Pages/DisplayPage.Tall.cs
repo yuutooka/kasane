@@ -81,7 +81,7 @@ public sealed partial class DisplayPage
         TallAfter.Source = _live ? _tallErased : _tallDone;
         var before = Before(_tallHover, _tallHover && !_pixels);
         var through = _tallHover && !before && (look ? _pixels
-            : _part == "how" && Live.Str(Live.Settings, "mode", "replace") == "always" && Live.Bool(Live.Settings, "peek", false));
+            : _part == "how" && Live.Str(Live.Settings, "mode", "always") == "always" && Live.Bool(Live.Settings, "peek", true));
         Fade.To(TallBefore, before ? 1 : 0, ms);
         Fade.To(TallLive, _live && !before ? 1 : 0, ms);
         Fade.To(TallOriginal, through ? OriginalOpacity : 0, 300);

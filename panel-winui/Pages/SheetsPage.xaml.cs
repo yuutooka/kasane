@@ -228,8 +228,8 @@ public sealed partial class SheetsPage : UserControl
 
         var engine = Live.Str(Live.Status, "engine", Live.Str(Live.Settings, "engine", "deepl"));
         var outside = Engines.All.FirstOrDefault(e => e.Id == engine)?.UsesInternet ?? true;
-        var mode = Live.Str(Live.Settings, "mode", "replace");
-        var shape = Live.Str(Live.Settings, "shape", "soft");
+        var mode = Live.Str(Live.Settings, "mode", "always");
+        var shape = Live.Str(Live.Settings, "shape", "rect");
         foreach (var tag in _tags)
         {
             var value = tag.Page switch

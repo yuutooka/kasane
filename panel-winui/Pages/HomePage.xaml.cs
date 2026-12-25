@@ -9,7 +9,7 @@ public sealed partial class HomePage : UserControl
     public HomePage()
     {
         InitializeComponent();
-        Bind.Choice(Mode, "mode", Engines.Modes.Select(m => m.Id).ToArray(), "replace");
+        Bind.Choice(Mode, "mode", Engines.Modes.Select(m => m.Id).ToArray(), "always");
         Bind.Toggle(Private, "private", false);
         Bind.Toggle(Follow, "follow", false);
         // このウィンドウのスタイルとモード（選んだものは panel-winui.json に残る）

@@ -548,7 +548,8 @@ impl Paint {
         use crate::look::{oriented, style, typeset};
         use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
         let miss = |code| Missed::new(Miss::Later, code, "傾斜行を安全に描けない", String::new());
-        if !i.block.ocr || i.block.lines.len() != 1 || i.options.shape != crate::look::ground::Shape::Soft {
+        use crate::look::ground::Shape;
+        if !i.block.ocr || i.block.lines.len() != 1 || !matches!(i.options.shape, Shape::Soft | Shape::Rect) {
             return Err(miss("tilt_scope"));
         }
         let geometry =

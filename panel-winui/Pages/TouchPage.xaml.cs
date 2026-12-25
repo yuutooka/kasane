@@ -88,8 +88,8 @@ public sealed partial class TouchPage : UserControl
         Marks.Children.Add(_frame);
         for (var i = 0; i < 4; i++) Marks.Children.Add(_corners[i] = new Rectangle { Width = 5, Height = 5, Fill = InkBrush });
 
-        Bind.Radios(Radios(ModePart, "touch-mode", Modes, _ => { }), "mode", Modes.Select(m => m.Id).ToArray(), "replace");
-        Bind.Radios(Radios(GroundPart, "touch-shape", Shapes, id => { _tryShape = id; Show(); }), "shape", Shapes.Select(s => s.Id).ToArray(), "soft");
+        Bind.Radios(Radios(ModePart, "touch-mode", Modes, _ => { }), "mode", Modes.Select(m => m.Id).ToArray(), "always");
+        Bind.Radios(Radios(GroundPart, "touch-shape", Shapes, id => { _tryShape = id; Show(); }), "shape", Shapes.Select(s => s.Id).ToArray(), "rect");
         Bind.Slider(Scale, "scale", 1.0, 0.01, shown: v => { ScaleText.Text = $"{v:0}%"; Show(); });
         var fonts = JapaneseFonts.Installed(Live.Str(Live.Settings, "font", "auto"));
         foreach (var (id, label) in fonts)
@@ -263,7 +263,7 @@ public sealed partial class TouchPage : UserControl
         };
     }
 
-    string Shape => _tryShape ?? Live.Str(Live.Settings, "shape", "soft");
+    string Shape => _tryShape ?? Live.Str(Live.Settings, "shape", "rect");
 
     /// <summary>字のある四角（見本の中の位置）。</summary>
     Rect TextBox()
@@ -328,13 +328,13 @@ public sealed partial class TouchPage : UserControl
         }
         ShowRange(picture);
 
-        var mode = Live.Str(s, "mode", "replace");
+        var mode = Live.Str(s, "mode", "always");
         foreach (var tag in _tags)
         {
             tag.Value.Text = tag.Part switch
             {
                 Part.Mode => Modes.FirstOrDefault(m => m.Id == mode, Modes[0]).Name,
-                Part.Ground => Shapes.FirstOrDefault(x => x.Id == Live.Str(s, "shape", "soft"), Shapes[0]).Name,
+                Part.Ground => Shapes.FirstOrDefault(x => x.Id == Live.Str(s, "shape", "rect"), Shapes[0]).Name,
                 _ => $"{Scale.Value:0}%",
             };
             AutomationProperties.SetName(tag.Button, $"{tag.Name.Text}、{tag.Value.Text}");
@@ -347,7 +347,7 @@ public sealed partial class TouchPage : UserControl
     /// <summary>原文と訳のどちらを見せるか。「見せ方」を開いている間だけ、選んだ見せ方のとおりに、字を指すと入れ替わる。</summary>
     void ShowPicture()
     {
-        var before = _open == Part.Mode && Live.Str(Live.Settings, "mode", "replace") switch { "off" => true, "hover" => !_overText, "always" => false, _ => _overText };
+        var before = _open == Part.Mode && Live.Str(Live.Settings, "mode", "always") switch { "off" => true, "hover" => !_overText, "always" => false, _ => _overText };
         Fade.To(Before, before ? 1 : 0, 160);
         Fade.To(Words, _live && !before ? 1 : 0, 160);
     }
@@ -492,7 +492,7 @@ public sealed partial class TouchPage : UserControl
     void Say(string? text)
     {
         text ??= _open == Part.Mode
-            ? Modes.FirstOrDefault(m => m.Id == Live.Str(Live.Settings, "mode", "replace"), Modes[0]).Note
+            ? Modes.FirstOrDefault(m => m.Id == Live.Str(Live.Settings, "mode", "always"), Modes[0]).Note
             : Shapes.FirstOrDefault(s => s.Id == Shape, Shapes[0]).Note;
         if (Note.Text != text) Note.Text = text;
     }
