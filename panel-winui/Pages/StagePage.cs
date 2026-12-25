@@ -63,7 +63,7 @@ public sealed partial class StagePage : UserControl
         _look.HorizontalAlignment = HorizontalAlignment.Stretch;
         _look.VerticalAlignment = VerticalAlignment.Stretch;
         _look.Click += (_, _) => ClickHome();
-        if (Knobs.Shown) Tools();
+        Tools();
         _look.AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => _touched = true), true);
         _stage.SizeChanged += (_, _) => { if (_stoppedTip.Shown) PlaceStoppedTip(); };
         _look.PointerEntered += (_, e) => Look(e.GetCurrentPoint(_stage).Position);
@@ -483,7 +483,7 @@ public sealed partial class StagePage : UserControl
         else if (_choices.TryGetValue(_scene, out var choices) && e.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)
             choices!.Step(e.Key == VirtualKey.Left ? -1 : e.Key == VirtualKey.Right ? 1 : 0, e.Key == VirtualKey.Up ? -1 : e.Key == VirtualKey.Down ? 1 : 0);
         else if (e.Key == VirtualKey.Enter && choices?.Commit() == true) { }
-        else if (Knobs.Shown && e.Key is VirtualKey.M or VirtualKey.T or VirtualKey.L or VirtualKey.F or VirtualKey.D or VirtualKey.K or VirtualKey.O or VirtualKey.S or VirtualKey.H or VirtualKey.G or VirtualKey.W or VirtualKey.R or VirtualKey.N) Compare(e.Key);
+        else if (Knobs is not null && e.Key is VirtualKey.M or VirtualKey.T or VirtualKey.L or VirtualKey.F or VirtualKey.D or VirtualKey.K or VirtualKey.O or VirtualKey.S or VirtualKey.H or VirtualKey.G or VirtualKey.W or VirtualKey.R or VirtualKey.N) Compare(e.Key);
         else return;
         e.Handled = true;
     }
@@ -561,11 +561,20 @@ public sealed partial class StagePage : UserControl
         Fade.To(_note, 1, 80);
     }
 
-    /// <summary>作っている間だけ、題名の帯に並べる、見比べるキーと同じ印（KASANE_STAGE_TOOLS=1）。</summary>
+    /// <summary>作っている間だけ、題名の帯に並べる、見比べるキーと同じ印（出していないときは null。Knobs.Shown）。</summary>
     public Knobs? Knobs { get; private set; }
 
-    void Tools()
+    /// <summary>見比べる印を、設定に合わせて作る・外す。帯に置くのは窓の側。替わったら true。</summary>
+    public bool Tools()
     {
+        if (Controls.Knobs.Shown == Knobs is not null) return false;
+        if (Knobs is not null)
+        {
+            Knobs = null;
+            _said++;
+            Fade.To(_note, 0, 80);
+            return true;
+        }
         Knobs = new Knobs([('M', "印", "選ぶ所の印"), ('T', "言葉", "説明の出方"), ('L', "点", "点の替わり方"), ('F', "外", "中を見るときの、字のまわりの外"), ('D', "粒", "翻訳の段の点の大きさ"), ('K', "当り", "印の点が当たるか"),
             ('O', "四角", "止まっているときの左上の印"), ('S', "始め", "訳し始めの動き"), ('H', "間", "指したときの間合い"), ('N', "名札", "中を見るときの名札の場所"), ('G', "傾き", "起動・停止のときの傾き"), ('R', "run", "起動のとき、先に「RUN」を出すか"), .. Trial ? [('W', "遅れ", "試しの起動・停止を遅れさせる")] : Array.Empty<(char, string, string)>()]);
         Knobs.Turned += key => Compare((VirtualKey)key);
@@ -578,6 +587,7 @@ public sealed partial class StagePage : UserControl
                 Fade.To(_note, 0, 300);
             }
         };
+        return true;
     }
 
     int _said;

@@ -89,11 +89,15 @@ public sealed partial class NeoWindow : Window
             Spread();
         };
         _page.Marks.SizeChanged += (_, _) => Reach();
-        if (_page.Knobs is { } knobs)
+        Knobs? placed = null;
+        void Knob()
         {
-            knobs.Margin = new Thickness(0, 0, Buttons, 0);
-            bar.Children.Add(knobs);
+            if (placed is not null) bar.Children.Remove(placed);
+            if ((placed = _page.Knobs) is null) return;
+            placed.Margin = new Thickness(0, 0, Buttons, 0);
+            bar.Children.Add(placed);
         }
+        Knob();
         _page.Folded += Fold;
         _root = new Grid
         {
@@ -183,7 +187,19 @@ public sealed partial class NeoWindow : Window
             if (AppWindow.Presenter is OverlappedPresenter presenter && presenter.IsAlwaysOnTop != Prefs.NeoTop) presenter.IsAlwaysOnTop = Prefs.NeoTop;
         }
         Prefs.Changed += Top;
-        Closed += (_, _) => Prefs.Changed -= Top;
+        // 「開発用のアイコンを表示」を切り替えたら、開いたまま出し入れする
+        void Tools()
+        {
+            if (!_page.Tools()) return;
+            Knob();
+            Reach();
+        }
+        Prefs.Changed += Tools;
+        Closed += (_, _) =>
+        {
+            Prefs.Changed -= Top;
+            Prefs.Changed -= Tools;
+        };
         Top();
         Live.Sync();
     }

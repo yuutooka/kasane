@@ -41,6 +41,8 @@ public sealed partial class DeveloperPage
         {
             if (NeoStart.SelectedIndex >= 0 && Onset.Ways[NeoStart.SelectedIndex].Name is var way && way != Prefs.NeoStart) Prefs.NeoStart = way;
         };
+        NeoTools.IsOn = Prefs.NeoTools;
+        NeoTools.Toggled += (_, _) => Prefs.NeoTools = NeoTools.IsOn;
         NeoCall.IsOn = Prefs.NeoCall;
         NeoCall.Toggled += (_, _) =>
         {

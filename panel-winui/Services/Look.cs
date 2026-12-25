@@ -867,6 +867,17 @@ public static class Prefs
         }
     }
 
+    /// <summary>黒い窓の上の帯に、見た目を切り替えて比べる印（Knobs）を並べるか（標準は切）。</summary>
+    public static bool NeoTools
+    {
+        get => Live.Bool(Read(), "neo_tools", false);
+        set
+        {
+            Change(p => p["neo_tools"] = value);
+            Changed?.Invoke();
+        }
+    }
+
     /// <summary>窓の位置と大きさ（画面の画素）。</summary>
     public static Windows.Graphics.RectInt32? Bounds
     {

@@ -1,3 +1,4 @@
+using Kasane.Panel.Services;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -8,7 +9,7 @@ namespace Kasane.Panel.Controls;
 
 /// <summary>
 /// 作っている間だけ、題名の帯の右に並べる、見た目を切り替える印。キーで押して見くらべる物（M・T・L など）と同じ働きで、指すと、いまの見た目の名前が出る。
-/// 環境変数 KASANE_STAGE_TOOLS=1 のときだけ作る（配る版では出ない）。
+/// 「neo の設定」の「開発用のアイコンを表示」を入れたときか、環境変数 KASANE_STAGE_TOOLS=1 のときだけ作る（標準では出ない）。
 /// </summary>
 public sealed partial class Knobs : StackPanel
 {
@@ -23,7 +24,9 @@ public sealed partial class Knobs : StackPanel
         ['G'] = [".####", "#....", "#..##", "#...#", ".####"], ['R'] = ["####.", "#...#", "####.", "#..#.", "#...#"], ['W'] = ["#...#", "#...#", "#.#.#", "##.##", "#...#"],
     };
 
-    public static bool Shown { get; } = Environment.GetEnvironmentVariable("KASANE_STAGE_TOOLS") == "1";
+    /// <summary>環境変数で出しているか（まだ何も開かない設定の印は、このときだけ出す）。</summary>
+    public static bool Given { get; } = Environment.GetEnvironmentVariable("KASANE_STAGE_TOOLS") == "1";
+    public static bool Shown => Given || Prefs.NeoTools;
 
     /// <summary>押した。</summary>
     public event Action<char>? Turned;
