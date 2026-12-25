@@ -78,8 +78,8 @@ public static class Live
     {
         long writes;
         lock (_gate) writes = _writes;
-        var settings = KasaneFiles.ReadObject("settings.json") ?? new JsonObject();
-        var raw = KasaneFiles.ReadObject("status.json");
+        var settings = KasaneFiles.ReadAgain("settings.json", _settingsText is { Length: > 2 }) ?? new JsonObject();
+        var raw = KasaneFiles.ReadAgain("status.json", LastStatus is not null);
         var running = raw is not null
             && raw["running"]?.GetValueKind() == System.Text.Json.JsonValueKind.True
             && KasaneFiles.Now() - (Long(raw["updated"]) ?? 0) <= KasaneFiles.StaleSeconds;

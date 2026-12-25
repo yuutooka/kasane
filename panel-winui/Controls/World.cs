@@ -669,10 +669,14 @@ public sealed partial class World : UserControl
         void Dusk()
         {
             if (_opened) return;
-            Fade.To(_dusk, 1, animate ? 420 : 1);
-            Slip(true, animate);
+            // 待っている間に、続けて閉じられて手前まで戻っていたら、もう斜めの全体ではない。色を落とさず、選ぶ場面で変えた値だけを戻す
+            if (Apart)
+            {
+                Fade.To(_dusk, 1, animate ? 420 : 1);
+                Slip(true, animate);
+            }
             Motion.Slide(_state, "On", _told ? 1 : 0, animate ? 200 : 1, animate ? 240 : 0); // 層が離れてから（同じ所で 2 つの文が重なって見えないように）
-            if (!_on) Motion.Slide(_state, "T", 0, 1, animate ? Slide : 0);
+            if (!_on) Motion.Slide(_state, "T", 0, animate && !Apart ? 420 : 1, animate && Apart ? Slide : 0);
             Motion.Slide(_state, "Rest", _on ? 0 : 1, animate ? 200 : 1); // 選ぶ場面の間に、動き出した・止まったとき
         }
     }
@@ -771,6 +775,8 @@ public sealed partial class World : UserControl
 
     int _tilts;
     long _began;
+    /// <summary>流れ込む途中で止まり、色が来た道を引いたか（ふつうの停止では、色は手前へこぼれる）。</summary>
+    bool _ebbing;
 
     void Settle(bool on, double ms)
     {
@@ -923,11 +929,12 @@ public sealed partial class World : UserControl
         Sway();
         if (!on)
         {
-            _told = false;
+            (_told, _ebbing) = (false, false);
             Motion.Slide(_state, "On", 0, 160);
             if (since < _flow)
             {
                 // まだ流れ込んでいる途中なら、来た道を引く
+                _ebbing = true;
                 _onset.Back();
                 _tide.Fill();
                 Motion.Slide(_state, "T", 0, 420);
@@ -966,7 +973,14 @@ public sealed partial class World : UserControl
             return;
         }
         _tide.Fill();
-        if (since < 260) Motion.Slide(_state, "S", 0, 220, even: true); // こぼれ始めたばかりなら、そのまま戻す
+        if (_ebbing && since < Slide)
+        {
+            // 流れ込む途中で止まり、色が来た道を引いている: 残っている色から、また流れ込む
+            Set("S", 0);
+            _flow = Pour;
+            Motion.Slide(_state, "T", Cells.Last, Pour, even: true);
+        }
+        else if (since < 260) Motion.Slide(_state, "S", 0, 220, even: true); // こぼれ始めたばかりなら、そのまま戻す
         else
         {
             if (since < Slide) Set("T", 0);
@@ -975,6 +989,7 @@ public sealed partial class World : UserControl
             _flow = wait + Pour;
             Motion.Slide(_state, "T", Cells.Last, Pour, wait, even: true);
         }
+        _ebbing = false;
         Speak(told, true);
     }
 

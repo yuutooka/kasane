@@ -90,6 +90,20 @@ public static class KasaneFiles
         }
     }
 
+    /// <summary>
+    /// いつもある物を読む。書き換えの途中などで読めなければ、少し置いて読み直す（1 回の読みそこねを「無い」と取ると、動いている本体が一瞬
+    /// 止まったように見え、設定も初期値に戻って見える）。前に読めたことが無い物は、待たない。
+    /// </summary>
+    public static JsonObject? ReadAgain(string name, bool had)
+    {
+        for (var left = had ? 3 : 0; ; left--)
+        {
+            if (ReadObject(name) is { } read) return read;
+            if (left == 0) return null;
+            Thread.Sleep(20);
+        }
+    }
+
     /// <summary>一時ファイルに書いてから置き換える。</summary>
     public static void Write(string name, JsonNode value)
     {
