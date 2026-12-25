@@ -48,8 +48,16 @@ impl Reader {
         keys.sort_unstable();
         keys.dedup();
         let state = self.snapshot_state();
+        // 入力欄の場所: 塗る場所が分かっている窓だけ残す（snapshot.rs `Fields`）
+        let known = self.guard.known(self.frame, None);
+        let fields = crate::snapshot::Fields {
+            window: self.t.0 as isize,
+            frame: self.frame,
+            known: known.then(|| self.guard.rects(self.frame).into_iter().map(|(r, _)| r).collect()),
+            fresh: self.guard.known(self.frame, self.changed_at),
+        };
         crate::snapshot::save(
-            crate::snapshot::Moment { app: self.app.clone(), trace_ms, image, capture, state, keys },
+            crate::snapshot::Moment { app: self.app.clone(), trace_ms, image, capture, state, keys, fields },
             settings.cap_mb,
         );
     }

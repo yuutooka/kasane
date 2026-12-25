@@ -7,8 +7,10 @@
 //!   `kasane bench replay` で再現できる: tools/snapshot-replay.py）
 //! - 置き場所: `%KASANE_HOME%\snapshots\<日時>_<exe>\`。合計が上限（`snapshot_cap_mb`、標準 512 MB）を超えたら、
 //!   古い物から消す
-//! - 設定 `snapshot`（標準は入）で切れる。プライベートの間・チャットのアプリ・`learn_exclude` のアプリは残さない
-//!   （学習の組と同じ決まり: learn.rs）
+//! - 設定 `snapshot`（標準は入）で切れる。プライベートの間・チャットのアプリ・`learn_exclude` のアプリは
+//!   残さない（学習の組と同じ決まり: learn.rs）
+//! - 入力欄とパスワード欄は、絵では塗りつぶし、JSON では文を抜く。欄の場所が分からなければ、絵も JSON も残さない
+//!   （`Fields`）
 //! - 読み取りのスレッドは、絵を写さずに分け合い（`Arc`）、状態を JSON にするだけ。PNG にする・書く・消すのは
 //!   書き出しのスレッド。やり直しはこれを待たない
 //! - 文は端末の中だけ（訳の記録 tm.jsonl と同じ扱い）。判定の記録（trace）は指紋のままで、`key` と `fp` で
@@ -92,6 +94,70 @@ impl Image {
     }
 }
 
+/// 押したときに分かっていた、入力欄とパスワード欄の場所。
+///
+/// 覚えている場所は、問い合わせたあとで画面が変わると古くなる。古いときは書き出しのスレッドが問い合わせ直し、同じ場所を
+/// 答えたときだけ信じる。違う場所なら欄が動いている途中で、押した瞬間の絵のどこにあったかは決められない。
+pub struct Fields {
+    /// 窓と、押したときの窓の枠（画面の座標）
+    pub window: isize,
+    pub frame: Rect,
+    /// 覚えている場所（画面の座標）。まだ答えが無い・失敗した・窓の大きさが変わったなら None
+    pub known: Option<Vec<Rect>>,
+    /// 問い合わせたあと、画面が変わっていない
+    pub fresh: bool,
+}
+
+impl Fields {
+    /// 塗る場所。分からなければ None（何も残さない）。`ask` は問い合わせ直し（要るときだけ呼ぶ）。
+    pub fn settle(self, ask: impl FnOnce(isize, Rect) -> Option<Vec<Rect>>) -> Option<Vec<Rect>> {
+        let known = self.known?;
+        if self.fresh {
+            return Some(known);
+        }
+        let sorted = |mut v: Vec<Rect>| {
+            v.sort_by_key(|r| (r.x, r.y, r.w, r.h));
+            v
+        };
+        let (before, after) = (sorted(known), sorted(ask(self.window, self.frame)?));
+        (before == after).then_some(after)
+    }
+}
+
+/// 状態の JSON から、`fields` に重なる物の文を抜く（場所と状態は残す）。欄の場所が分からないまま読んだ文が、分かった
+/// あとも覚えに残っていることがあるため。`frame` は窓の枠（`rel` などの相対の矩形を画面の座標に直す）。
+pub fn drop_field_text(state: &mut Value, fields: &[Rect], frame: Rect) {
+    let hit = |v: &Value, screen: bool| {
+        let n = |i: usize| v[i].as_i64().unwrap_or(0) as i32;
+        let (dx, dy) = if screen { (0, 0) } else { (frame.x, frame.y) };
+        let r = Rect { x: n(0) + dx, y: n(1) + dy, w: n(2), h: n(3) };
+        fields.iter().any(|f| r.x < f.x + f.w && f.x < r.x + r.w && r.y < f.y + f.h && f.y < r.y + r.h)
+    };
+    let block_hit = |b: &Value| {
+        let screen = b["coords"] == "screen";
+        b["lines"].as_array().is_some_and(|lines| lines.iter().any(|l| hit(l, screen)))
+    };
+    let blank = |v: &mut Value| {
+        for k in ["text", "ja", "fp"] {
+            if let Some(t) = v.get_mut(k) {
+                *t = Value::Null;
+            }
+        }
+        v["masked"] = json!(true);
+    };
+    for part in ["pieces", "placements", "ocr_blocks", "gone_recent"] {
+        for item in state[part].as_array_mut().into_iter().flatten() {
+            let inside = item.get("block").is_some_and(|b| block_hit(b)) || block_hit(item) || hit(&item["rel"], false);
+            if inside {
+                if item.get("block").is_some() {
+                    blank(&mut item["block"]);
+                }
+                blank(item);
+            }
+        }
+    }
+}
+
 /// 読み取りのスレッドが集めた、その瞬間の 1 組。
 pub struct Moment {
     /// プロセス名（小文字。判定の記録の `app`）
@@ -106,6 +172,8 @@ pub struct Moment {
     /// 欠片と訳の番号と文の指紋（判定の記録の `key`・`fp`。これに付いた最後の判定を残す。欠片の番号と訳の番号は
     /// 別々に 1 から数えるので、番号だけでは混ざる: 指紋でも分ける）
     pub keys: Vec<(u64, u64)>,
+    /// 入力欄とパスワード欄
+    pub fields: Fields,
 }
 
 /// 書き出しの係に渡す（待たない）。
@@ -125,8 +193,9 @@ fn writer() -> &'static Sender<Job> {
         let (tx, rx) = mpsc::channel::<Job>();
         let _ = std::thread::Builder::new().name("kasane-snapshot".into()).spawn(move || {
             for job in rx {
-                match write(job) {
-                    Ok((dir, removed)) => {
+                match write(&root(), job, ask_fields) {
+                    Ok(None) => println!("右のダブルクリックの記録は残しません（入力欄の場所を確かめられません）"),
+                    Ok(Some((dir, removed))) => {
                         let tail = if removed > 0 {
                             format!("（上限を超えたので古い {removed} 組を消しました）")
                         } else {
@@ -147,15 +216,30 @@ pub fn root() -> PathBuf {
     crate::panel::dir().join("snapshots")
 }
 
-fn write(job: Job) -> Result<(PathBuf, usize), String> {
-    let Job { m, unix_ms, cap } = job;
-    let root = root();
-    let dir = unique_dir(&root, &folder_name(local_parts(unix_ms), &m.app));
+/// 入力欄とパスワード欄の場所を、いま問い合わせる（書き出しのスレッドで。答えないアプリは `Uia` の時間切れで None）。
+fn ask_fields(window: isize, frame: Rect) -> Option<Vec<Rect>> {
+    let h = windows::Win32::Foundation::HWND(window as *mut _);
+    let found = crate::uia::Uia::new().and_then(|u| u.inputs(h, frame)).ok()?;
+    Some(found.into_iter().map(|(r, _)| r).collect())
+}
+
+/// 1 組を `root` の下に書く。入力欄の場所が分からなければ、フォルダも作らずに None。
+fn write(
+    root: &Path,
+    job: Job,
+    ask: impl FnOnce(isize, Rect) -> Option<Vec<Rect>>,
+) -> Result<Option<(PathBuf, usize)>, String> {
+    let Job { mut m, unix_ms, cap } = job;
+    let frame = m.fields.frame;
+    let fields = std::mem::replace(&mut m.fields, Fields { window: 0, frame, known: None, fresh: false });
+    let Some(fields) = fields.settle(ask) else { return Ok(None) };
+    drop_field_text(&mut m.state, &fields, frame);
+    let dir = unique_dir(root, &folder_name(local_parts(unix_ms), &m.app));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let image = match &m.image {
         Some(img) => {
             let (w, h, bgra, origin, frame_id) = img.parts();
-            let png = encode_png(w, h, bgra)?;
+            let png = encode_png(w, h, &crate::learn::painted(bgra, w, h, origin, &fields))?;
             std::fs::write(dir.join("frame.png"), png).map_err(|e| e.to_string())?;
             json!({"file": "frame.png", "w": w, "h": h, "origin": [origin.0, origin.1], "frame_id": frame_id, "capture": m.capture})
         }
@@ -165,8 +249,8 @@ fn write(job: Job) -> Result<(PathBuf, usize), String> {
     let doc = document(&m, image, unix_ms, &recent, version(), scrub_settings(crate::panel::read("settings.json")));
     let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("snapshot.json"), text).map_err(|e| e.to_string())?;
-    let removed = trim(&root, cap, &dir);
-    Ok((dir, removed))
+    let removed = trim(root, cap, &dir);
+    Ok(Some((dir, removed)))
 }
 
 /// JSON の全体（状態に、絵・判定の記録・版・設定を足す）。
@@ -468,12 +552,84 @@ mod tests {
             capture: "none",
             state,
             keys: vec![(0xabc, 0xfeed)],
+            fields: Fields { window: 0, frame: FRAME, known: Some(vec![]), fresh: true },
         }
+    }
+
+    const FRAME: Rect = Rect { x: 100, y: 200, w: 40, h: 20 };
+    const EDIT: Rect = Rect { x: 102, y: 204, w: 10, h: 6 };
+
+    fn fields(known: Option<Vec<Rect>>, fresh: bool) -> Fields {
+        Fields { window: 1, frame: FRAME, known, fresh }
+    }
+
+    #[test]
+    fn fields_are_trusted_only_when_a_second_answer_agrees() {
+        let moved = Rect { y: EDIT.y + 1, ..EDIT };
+        let other = Rect { x: 130, ..EDIT };
+        // 画面が変わっていなければ、問い合わせ直さない
+        assert_eq!(fields(Some(vec![EDIT]), true).settle(|_, _| panic!("asked")), Some(vec![EDIT]));
+        // 変わっていても、同じ場所（順は問わない）なら分かっている。欄の無い動く画面も同じ
+        assert!(fields(Some(vec![EDIT, other]), false).settle(|_, _| Some(vec![other, EDIT])).is_some());
+        assert_eq!(fields(Some(vec![]), false).settle(|_, _| Some(vec![])), Some(vec![]));
+        // 動いた・増えた・消えた・答えない・まだ覚えていない: 分からない
+        assert_eq!(fields(Some(vec![EDIT]), false).settle(|_, _| Some(vec![moved])), None);
+        assert_eq!(fields(Some(vec![]), false).settle(|_, _| Some(vec![EDIT])), None);
+        assert_eq!(fields(Some(vec![EDIT]), false).settle(|_, _| Some(vec![])), None);
+        assert_eq!(fields(Some(vec![EDIT]), false).settle(|_, _| None), None);
+        assert_eq!(fields(None, false).settle(|_, _| Some(vec![])), None);
+    }
+
+    /// 入力欄に「hunter2」、外に「Sign in」がある窓の 1 組を書いて、フォルダの中身を返す。
+    fn written(name: &str, f: Fields, answer: Option<Vec<Rect>>) -> Option<(Vec<u8>, String)> {
+        let root = std::env::temp_dir().join(format!("kasane-snapshot-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let block = |text: &str, lines: Value, coords: &str| json!({"coords": coords, "text": text, "fp": "1", "lines": lines});
+        let state = json!({
+            "pieces": [
+                {"rel": [2, 4, 9, 5], "block": block("hunter2", json!([[102, 204, 9, 5]]), "screen")},
+                {"rel": [20, 4, 9, 5], "block": block("Sign in", json!([[120, 204, 9, 5]]), "screen")},
+            ],
+            "placements": [{"rel": [2, 4, 9, 5], "text": "hunter2", "ja": "hunter2"}],
+            "ocr_blocks": [block("hunter2", json!([[2, 4, 9, 5]]), "rel")],
+            "gone_recent": [{"rel": [3, 5, 2, 2], "text": "hunter2"}],
+        });
+        let (w, h) = (40u32, 20u32);
+        let image = Image::Owned { w, h, bgra: vec![255; (w * h * 4) as usize], origin: (100, 200) };
+        let m = Moment { image: Some(image), capture: "screen", fields: f, ..moment(state) };
+        let out = write(&root, Job { m, unix_ms: 1_765_000_000_000, cap: u64::MAX }, |_, _| answer).unwrap();
+        let found = out.map(|(dir, _)| {
+            let png = std::fs::read(dir.join("frame.png")).unwrap();
+            let mut r = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+            let mut px = vec![0; r.output_buffer_size().unwrap()];
+            r.next_frame(&mut px).unwrap();
+            (px, std::fs::read_to_string(dir.join("snapshot.json")).unwrap())
+        });
+        assert_eq!(root.exists(), found.is_some(), "残さないときは、フォルダも作らない");
+        let _ = std::fs::remove_dir_all(&root);
+        found
+    }
+
+    #[test]
+    fn a_field_is_painted_and_its_text_is_dropped() {
+        let (px, text) = written("masked", fields(Some(vec![EDIT]), true), None).expect("場所が分かれば残す");
+        let at = |x: usize, y: usize| px[(y * 40 + x) * 3];
+        assert_eq!((at(2, 4), at(11, 9)), (128, 128));
+        assert_eq!((at(1, 4), at(12, 5), at(5, 10)), (255, 255, 255));
+        assert!(!text.contains("hunter2") && text.contains("Sign in"), "{text}");
+    }
+
+    #[test]
+    fn nothing_is_written_when_the_fields_are_unknown() {
+        assert!(written("unknown", fields(None, false), Some(vec![])).is_none());
+        assert!(written("silent", fields(Some(vec![EDIT]), false), None).is_none());
+        assert!(written("agreed", fields(Some(vec![EDIT]), false), Some(vec![EDIT])).is_some());
     }
 
     #[test]
     fn settings_default_on_and_cap_has_a_floor() {
         assert_eq!(Settings::from_settings(&Value::Null), Settings { on: true, cap_mb: 512 });
+        assert!(Settings::from_settings(&json!({"snapshot": true})).on);
         let s = Settings::from_settings(&json!({"snapshot": false, "snapshot_cap_mb": 1}));
         assert_eq!(s, Settings { on: false, cap_mb: MIN_CAP_MB });
         assert_eq!(Settings::from_settings(&json!({"snapshot_cap_mb": 2048})).cap_mb, 2048);
@@ -482,7 +638,7 @@ mod tests {
     #[test]
     fn private_off_chat_and_excluded_apps_are_not_kept() {
         let learn = crate::panel::Learn { exclude: vec!["secret.exe".into()], ..Default::default() };
-        let on = Settings::default();
+        let on = Settings { on: true, ..Settings::default() };
         assert_eq!(refusal(&on, "notepad.exe", false, &learn), None);
         assert_eq!(refusal(&on, "notepad.exe", true, &learn), Some("private"));
         assert_eq!(refusal(&Settings { on: false, ..on.clone() }, "notepad.exe", false, &learn), Some("off"));

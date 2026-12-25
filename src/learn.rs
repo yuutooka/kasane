@@ -111,12 +111,17 @@ pub fn save(shot: &Shot, options: &crate::panel::Learn) {
 
 /// 保存する絵: 入力欄とパスワード欄を塗りつぶした写し。場所が分からなければ None（保存しない）。
 pub fn masked_image(shot: &Shot) -> Option<Vec<u8>> {
-    let masked = shot.masked?;
-    let mut bgra = shot.bgra.to_vec();
-    for (r, _) in masked {
-        paint(&mut bgra, shot.w, shot.h, local(*r, shot.origin));
+    let fields: Vec<Rect> = shot.masked?.iter().map(|(r, _)| *r).collect();
+    Some(painted(shot.bgra, shot.w, shot.h, shot.origin, &fields))
+}
+
+/// 絵（左上が画面の `origin`）の写しに、画面の座標の `fields` を塗りつぶした物。
+pub fn painted(bgra: &[u8], w: u32, h: u32, origin: (i32, i32), fields: &[Rect]) -> Vec<u8> {
+    let mut bgra = bgra.to_vec();
+    for r in fields {
+        paint(&mut bgra, w, h, local(*r, origin));
     }
-    Some(bgra)
+    bgra
 }
 
 /// 組の JSON（learn_pair/0.2）。座標は保存する絵の座標（左上が 0, 0）。
