@@ -59,7 +59,7 @@ Windows 用の画面翻訳オーバーレイです。対象ウィンドウをキ
 | neo | 通常のパネル | legacy |
 |:-:|:-:|:-:|
 | <img src="docs/images/panel-neo.png" width="260" alt="neo の最初の画面。紙の船の絵に訳文が重なる"> | <img src="docs/images/panel-now.png" width="260" alt="通常のパネルの「表示」ページ"> | <img src="docs/images/panel-legacy.png" width="260" alt="legacy のパネルの「表示」ページ"> |
-| **試作の初期**<br>処理の各段を<br>見本に触れながら設定 | **試作**<br>すべての設定と<br>開発者向けの機能 | **比較的安定**<br>2026-12-11 時点の<br>本体とパネル |
+| **試作中**<br>処理の各段を<br>見本に触れながら設定 | **開発中**<br>すべての設定と<br>開発者向けの機能 | **比較的安定**<br>2026-12-11 時点の<br>本体とパネル |
 
 legacy は、ビルド済みの zip を [Releases](../../releases) に置いています。
 
