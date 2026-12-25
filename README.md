@@ -114,4 +114,31 @@ K2・R1 の重みとローカル翻訳のモデルは、このリポジトリに
 
 ## ライセンス
 
-未定です。決まるまで、このリポジトリのソースコードと画像の利用は許諾していません。第三者のソフトウェアと素材は [THIRD-PARTY.txt](THIRD-PARTY.txt) に記載した各ライセンスに従います。
+プレリリース期間中の暫定的な条件です。今後の版では変わることがあります。各版には、その版に付いている条件が適用されます。
+
+対象は、このリポジトリのソースコードと、[Releases](../../releases) の zip です。画像は、この条件の対象に含めていません。
+
+- 無償で使えます。自分で使うために改変することもできます。
+- 再配布はできません。改変したものも同じです。
+- AI の学習データには使えません。
+- 無保証です。使用によって生じた損害について、作者は責任を負いません。
+- 含まれている第三者のソフトウェア、モデル、素材には、それぞれのライセンスが適用されます（[THIRD-PARTY.txt](THIRD-PARTY.txt)）。
+- GitHub の利用規約で認められている閲覧とフォークは妨げません。
+
+<details>
+<summary>English</summary>
+
+The Japanese text above prevails.
+
+These are provisional terms for the pre-release period. They may change in future versions. Each version is governed by the terms that come with it.
+
+They cover the kasane source code and the distributed zip files. Images are not covered by these terms.
+
+- You may use kasane free of charge, and modify it for your own use.
+- You may not redistribute it, modified or not.
+- You may not use it as training data for AI.
+- It is provided without warranty of any kind. The author is not liable for any damage arising from its use.
+- Third-party software, models and materials included in it are governed by their own licenses ([THIRD-PARTY.txt](THIRD-PARTY.txt)).
+- Nothing here restricts viewing and forking as permitted by the GitHub Terms of Service.
+
+</details>
