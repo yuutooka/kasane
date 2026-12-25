@@ -88,7 +88,7 @@ public static class LayoutCheck
             (string Page, string[] Parts)[] pages =
             [
                 ("home", [""]), ("engine", [""]), ("display", ["how", "look", "fit"]), ("reader", [""]), ("recognition", [""]),
-                ("learning", [""]), ("developer", Prefs.Trials ? ["kasane", "panel", "neo"] : ["kasane", "panel"]), ("lab", Prefs.Trials ? [""] : []),
+                ("learning", [""]), ("developer", Prefs.Trials ? ["kasane", "panel", "neo"] : ["kasane", "panel"]),
             ];
             foreach (var (page, parts) in pages)
             {

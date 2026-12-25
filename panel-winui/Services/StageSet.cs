@@ -14,7 +14,7 @@ namespace Kasane.Panel.Services;
 /// %USERPROFILE%\.kasane\panel-samples\stage があればそれを（自分の画面の絵から design/tools/make_stage.py で作る）、
 /// 無ければ同梱の絵（Assets/scene。自作の舟の絵）を使う。位置の単位は、元の絵の 1 画素。
 /// </summary>
-public sealed class StageSet
+public sealed partial class StageSet
 {
     /// <summary>画面の絵（まわりに足した分も含む）、部品の絵、壁に落ちた光（無ければ空）の場所。</summary>
     public Rect Screen { get; private init; }
@@ -59,6 +59,8 @@ public sealed class StageSet
     public (Rect At, Windows.UI.Color Under)[] Words { get; private init; } = [];
 
     string _folder = "";
+    /// <summary>ほかの言語の組のとき、言語によらない絵を持っている元の一式。</summary>
+    StageSet? _base;
     HashSet<string> _own = [];
     readonly Dictionary<(string, int), LoadedImageSurface> _surfaces = [];
     CompositionSurfaceBrush? _grey;
@@ -74,7 +76,7 @@ public sealed class StageSet
         {
             Turns = await Task.Run(async () =>
             {
-                using var input = File.OpenRead(Path.Combine(_folder, "fall.png")).AsRandomAccessStream();
+                using var input = File.OpenRead(PathOf("fall")).AsRandomAccessStream();
                 var decoder = await BitmapDecoder.CreateAsync(input);
                 var data = await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Straight, new BitmapTransform(), ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
                 var (pixels, turns) = (data.DetachPixelData(), new byte[across * rows]);
@@ -91,9 +93,27 @@ public sealed class StageSet
         catch (Exception error) { System.Diagnostics.Debug.WriteLine(error); }
     }
 
+    /// <summary>訳すときに、升ごとの点がどれだけ引くか（0〜1）と、字から何升離れているか（読み終わるまでと、その絵が無いときは空）。</summary>
+    public (float Gone, float Apart)[] Hollow { get; private set; } = [];
+
+    public async Task LoadHollow()
+    {
+        if (Hollow.Length > 0 || !Has("hollow")) return;
+        try
+        {
+            Hollow = await Task.Run(async () =>
+            {
+                var (pixels, _, _) = await ReadPixels("hollow");
+                return Enumerable.Range(0, pixels.Length / 4).Select(i => (pixels[i * 4 + 3] / 255f, pixels[i * 4] / 12f)).ToArray();
+            });
+        }
+        catch (Exception error) { System.Diagnostics.Debug.WriteLine(error); }
+    }
+
     // 原画と同じ明るさ・同じ不透明度の無彩色版を一度だけ作る。各場面で共有する。
     public CompositionSurfaceBrush Grey()
     {
+        if (_base is not null && !Own("bare")) return _base.Grey();
         if (_grey is not null) return _grey;
         _grey = Tilt.Compositor.CreateSurfaceBrush();
         _grey.Stretch = CompositionStretch.Fill;
@@ -104,23 +124,38 @@ public sealed class StageSet
 
     async Task<(byte[] Pixels, int Width, int Height)> ReadPixels(string name)
     {
-        using var input = File.OpenRead(Path.Combine(_folder, name + ".png")).AsRandomAccessStream();
+        using var input = File.OpenRead(PathOf(name)).AsRandomAccessStream();
         var decoder = await BitmapDecoder.CreateAsync(input);
         var data = await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Straight,
             new BitmapTransform(), ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
         return (data.DetachPixelData(), (int)decoder.PixelWidth, (int)decoder.PixelHeight);
     }
 
-    /// <summary>色を抜く。even なら、暗い所は持ち上げ、明るい所は抑える（濃い紺でも色が抜けたと分かり、上に載る白い字も沈まない）。</summary>
-    static void Desaturate(byte[] pixels, bool even = false)
+    static void Desaturate(byte[] pixels)
     {
         for (int i = 0; i < pixels.Length; i += 4)
         {
             var y = (byte)((54 * pixels[i + 2] + 183 * pixels[i + 1] + 19 * pixels[i] + 128) >> 8);
-            if (even) y = (byte)Math.Round(116 * (1 - Math.Exp(-y / 42.0)));
             pixels[i] = pixels[i + 1] = pixels[i + 2] = y;
         }
     }
+
+    /// <summary>1 枚の絵（Part と同じ範囲）の濃さを、升ごとに平均する。</summary>
+    internal Task<float[]> Cover(string name, int across, int rows, float cell) => Task.Run(async () =>
+    {
+        var (pixels, w, h) = await ReadPixels(name);
+        var (sum, count) = (new float[across * rows], new int[across * rows]);
+        var (kx, ky) = (Part.Width / w / cell, Part.Height / h / cell);
+        for (var y = 0; y < h; y++)
+            for (var x = 0; x < w; x++)
+            {
+                var at = Math.Min(rows - 1, (int)(y * ky)) * across + Math.Min(across - 1, (int)(x * kx));
+                sum[at] += pixels[(y * w + x) * 4 + 3];
+                count[at]++;
+            }
+        for (var i = 0; i < sum.Length; i++) sum[i] = count[i] == 0 ? 0 : sum[i] / count[i] / 255;
+        return sum;
+    });
 
     static async Task<InMemoryRandomAccessStream> Encode(byte[] pixels, int width, int height)
     {
@@ -132,12 +167,18 @@ public sealed class StageSet
         return output;
     }
 
+    /// <summary>読み込んでいる途中の絵。どこからも指していないと、途中で片付けられて、読み終わりの知らせが来ない。</summary>
+    static readonly HashSet<LoadedImageSurface> Loading = [];
+
     static async Task<LoadedImageSurface> Surface(InMemoryRandomAccessStream stream)
     {
         var ready = new TaskCompletionSource<LoadedImageSourceLoadStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
         var surface = LoadedImageSurface.StartLoadFromStream(stream);
+        lock (Loading) Loading.Add(surface);
         surface.LoadCompleted += (_, result) => ready.TrySetResult(result.Status);
-        if (await ready.Task != LoadedImageSourceLoadStatus.Success) throw new InvalidDataException("見本の画像を読み込めません。");
+        var status = await ready.Task;
+        lock (Loading) Loading.Remove(surface);
+        if (status != LoadedImageSourceLoadStatus.Success) throw new InvalidDataException("見本の画像を読み込めません。");
         return surface;
     }
 
@@ -165,11 +206,13 @@ public sealed class StageSet
             var (mask, mw, mh) = await ReadPixels(shape == "slip" ? "plate" : "ground-" + shape);
             int X(double dx) => (int)Math.Round(dx * w / Screen.Width);
             int Y(double dy) => (int)Math.Round(dy * h / Screen.Height);
-            if (!PaintEdge.Extend(pixels, w, h, mask, mw, mh, X(Part.X - Screen.X), Y(Part.Y - Screen.Y),
-                X(Part.Width), Y(Part.Height))) throw new InvalidDataException("塗りの範囲が空です。");
-            var rgb = await Encode(pixels, w, h);
-            Desaturate(pixels, even: true);
-            return (rgb, await Encode(pixels, w, h));
+            // 灰色は、塗りの外も本物の絵のまま（後ろの景色が分かるように）。縁を延ばすのは色だけ。
+            var stone = (byte[])pixels.Clone();
+            var (left, top, span, tall) = (X(Part.X - Screen.X), Y(Part.Y - Screen.Y), X(Part.Width), Y(Part.Height));
+            Relief.Carve(stone, w, h, (x, y) => x >= left && x < left + span && y >= top && y < top + tall
+                && mask[((y - top) * mh / tall * mw + (x - left) * mw / span) * 4 + 3] >= 128);
+            if (!PaintEdge.Extend(pixels, w, h, mask, mw, mh, left, top, span, tall)) throw new InvalidDataException("塗りの範囲が空です。");
+            return (await Encode(pixels, w, h), await Encode(stone, w, h));
         });
         using (colour)
         using (grey)
@@ -181,6 +224,16 @@ public sealed class StageSet
 
     public static StageSet Load() =>
         Read(KasaneFiles.PathOf(Path.Combine("panel-samples", "stage"))) ?? Read(Path.Combine(AppContext.BaseDirectory, "Assets", "scene")) ?? throw new FileNotFoundException("見本の一式がありません");
+
+    /// <summary>画面の文を、その言語で焼いた組（同じ景色・同じ訳文）。無ければ null。英語は、元の一式。</summary>
+    public StageSet? In(string language)
+    {
+        if (_base is not null) return _base.In(language);
+        if (language == "en") return this;
+        var made = Read(Path.Combine(_folder, language));
+        if (made is not null) made._base = this;
+        return made;
+    }
 
     static StageSet? Read(string folder)
     {
@@ -215,7 +268,28 @@ public sealed class StageSet
         }
     }
 
-    public bool Has(string name) => File.Exists(Path.Combine(_folder, name + ".png"));
+    public bool Has(string name) => Own(name) || _base?.Own(name) == true;
+
+    bool Own(string name) => File.Exists(Path.Combine(_folder, name + ".png"));
+
+    /// <summary>その名前の絵の場所。この組に無ければ元の一式の、それにも無ければ同梱の物（点や覆いは、どの見本でも同じ物）。</summary>
+    string PathOf(string name) => Path.Combine(Own(name) ? _folder : _base?.Own(name) == true ? _base._folder : Path.Combine(AppContext.BaseDirectory, "Assets", "scene"), name + ".png");
+
+    /// <summary>これまでに頼んだ絵を、すべて読み終わるまで待つ。</summary>
+    public Task Ready => Task.WhenAll(_pending);
+    readonly List<Task> _pending = [];
+
+    /// <summary>ほかの言語の文に替わって、もう見せない絵を手放す（言語によらない絵は残す）。</summary>
+    public void Forget()
+    {
+        foreach (var (key, surface) in _surfaces.Where(p => _base is not null || Directory.EnumerateDirectories(_folder).Any(d => File.Exists(Path.Combine(d, p.Key.Item1 + ".png")))).ToArray())
+        {
+            surface.Dispose();
+            _surfaces.Remove(key);
+        }
+        _pending.Clear();
+        Unpatch();
+    }
 
     /// <summary>その形のときだけ別に用意した絵があれば、その名前。</summary>
     public string Of(string name, string shape) => _own.Contains($"{name}-{shape}") ? $"{name}-{shape}" : name;
@@ -223,12 +297,14 @@ public sealed class StageSet
     /// <summary>部品の絵の色。大きさは、塗る四角に合わせて伸び縮みする。wide は読み込む幅（斜めから見る段は、縮めて読んでおく。細かい絵のまま縮めると、細い線が途切れる）。</summary>
     public CompositionSurfaceBrush Brush(string name, int wide = 0)
     {
+        if (_base is not null && !Own(name)) return _base.Brush(name, wide);
         if (!_surfaces.TryGetValue((name, wide), out var surface))
         {
-            var path = Path.Combine(_folder, name + ".png");
-            if (!File.Exists(path)) path = Path.Combine(AppContext.BaseDirectory, "Assets", "scene", name + ".png"); // 点や覆いは、どの見本でも同じ物
-            var stream = File.OpenRead(path).AsRandomAccessStream();
+            var stream = File.OpenRead(PathOf(name)).AsRandomAccessStream();
             _surfaces[(name, wide)] = surface = wide > 0 ? LoadedImageSurface.StartLoadFromStream(stream, new Size(wide, wide)) : LoadedImageSurface.StartLoadFromStream(stream);
+            var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            surface.LoadCompleted += (_, _) => read.TrySetResult();
+            _pending.Add(read.Task);
         }
         var brush = Tilt.Compositor.CreateSurfaceBrush(surface);
         brush.Stretch = CompositionStretch.Fill;
@@ -237,11 +313,11 @@ public sealed class StageSet
     }
 
     /// <summary>白い絵を型にして、好きな色で塗る。</summary>
-    public CompositionMaskBrush Ink(string name, Windows.UI.Color colour)
+    public CompositionMaskBrush Ink(string name, Windows.UI.Color colour, int wide = 0)
     {
         var brush = Tilt.Compositor.CreateMaskBrush();
         brush.Source = Tilt.Compositor.CreateColorBrush(colour);
-        brush.Mask = Brush(name);
+        brush.Mask = Brush(name, wide);
         return brush;
     }
 }

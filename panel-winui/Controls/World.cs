@@ -53,10 +53,10 @@ public sealed partial class World : UserControl
     readonly SpriteVisual _streak;
     readonly InsetClip _streakClip;
     /// <summary>背景の段の、塗る形・塗った地・札。いちばん上の段の、訳文。</summary>
-    readonly SpriteVisual _sourceInk, _outline, _ground, _plate, _ja;
-    readonly SpriteVisual? _lit; // 消した字のまわりの光。ほどいている間は、帯に分けた _lights の方を出す
-    readonly ContainerVisual _stitches, _lights;
-    int _sewing;
+    readonly SpriteVisual _outline, _ground, _plate, _ja, _closed, _board;
+    readonly SpriteVisual _lit; // 消した字の、うすい光
+    readonly Weave _weave;
+    int _weaving;
     readonly InsetClip _jaClip;
     string _shapeName = "";
     bool _light;
@@ -74,6 +74,9 @@ public sealed partial class World : UserControl
     readonly ContainerVisual _original;
     /// <summary>止まっている間に文を指すと、字のまわりに戻る色。</summary>
     readonly Stain _preview;
+    readonly Tide _tide;
+    /// <summary>訳し始めに、点が色へ替わる所。</summary>
+    readonly Onset _onset;
 
     /// <summary>いま段が離れているか。</summary>
     public bool Apart { get; private set; }
@@ -85,7 +88,9 @@ public sealed partial class World : UserControl
         IsHitTestVisible = false;
         AutomationProperties.SetAccessibilityView(this, AccessibilityView.Raw);
         _state = _compositor.CreatePropertySet();
-        _state.InsertScalar("Sew", 0);
+        _state.InsertScalar("Wove", 0);
+        _state.InsertScalar("Board", 0);
+        _state.InsertScalar("Lit", 1);
         foreach (var name in new[] { "On", "T", "X", "Y", "S", "Keep", "Rest", "Gap" }) _state.InsertScalar(name, 0);
         _state.InsertScalar("Rest", 1);
         for (var i = 0; i < Count; i++) _state.InsertScalar("L" + i, 1);
@@ -124,7 +129,8 @@ public sealed partial class World : UserControl
             return brush;
         }
         CompositionMaskBrush Pixels(CompositionSurfaceBrush mask) => Through(Cells.Fit(set.Brush("pixel"), whole, default, new Vector2(cells.Across, cells.Rows) * cells.Size, cells.Size), mask);
-        const string Slid = "Clamp(state.S * 14, 0, 1)", Lit = $"(state.T < 0.5 ? 0 : 1) * Max({Slid} < 1 ? 1 : 0, state.B)";
+        // 元の絵から升の絵へは、少しかけて移る（1 コマで入れ替えると、急に粗く明るくなって見える）
+        const string Slid = "Clamp(state.S * 4.5, 0, 1)", Lit = $"(state.T < 0.5 ? 0 : 1) * Max({Slid} < 1 ? 1 : 0, state.B)";
         // 止まっている間は、眠っている元の色が、字に近い所ほど多く、点の所々でともっては消える
         var embers = Enumerable.Range(0, Cells.Embers).Select(i => Full(Through(set.Brush("glow"), cells.Sparks(i, _state, whole, default, cells.Size)), $"0.8 * state.Rest * Clamp(1 - state.T / 6, 0, 1) * (1 - {Crop}) * {Cells.Spark(i)}")).ToArray();
         // 動いている間は、字の所から升の輪がときどき広がる（画面を見張っている）
@@ -140,7 +146,7 @@ public sealed partial class World : UserControl
         }
         _wake.InsertScalar("E", 0);
         Follow(_ring, "T", $"Floor(Clamp((Mod(beat.S / 9, 1) * 9 - 0.8) / 2.6, 0, 1) * {Cells.Last} + 0.5)");
-        const string Ring = $"(state.T > 24.5 ? 1 : 0) * (ring.T > 0.5 ? 1 : 0) * (ring.T < 24.5 ? 1 : 0) * (state.S > 0.001 ? 0 : 1) * (1 - {Crop})";
+        const string Ring = $"(state.T > 24.5 ? 1 : 0) * (ring.T > 0.5 ? 1 : 0) * (ring.T < 24.5 ? 1 : 0) * (state.S > 0.001 ? 0 : 1) * (1 - {Crop}) * beat.Go"; // 時計が止まっている間は、広がりかけの輪を残さない
         // 下から: 無地、止まっている間の点の絵、斜めのときの輪郭の線と、字のまわりだけの絵、動いている間の元の色の絵、原文の字
         SpriteVisual Full(CompositionBrush brush, string opacity)
         {
@@ -151,23 +157,33 @@ public sealed partial class World : UserControl
         var said = Sprite(set.Ink("en", Neo.InkColor), (float)(set.Part.X - set.Screen.X), (float)(set.Part.Y - set.Screen.Y), (float)set.Part.Width, (float)set.Part.Height);
         Follow(said, "Opacity", "state.L0");
         said.Clip = Cut(set.Half?.En, true);
-        ground.Children.InsertAtTop(Window(Full(_compositor.CreateColorBrush(Neo.GroundColor), $"1 - {Crop}"), Full(set.Brush("grain"), $"0.82 * (1 - {Crop}) + 0.5 * state.Grain * {Crop} * (0.4 + 0.6 * state.L0)"),
+        _onset = new Onset(set, cells);
+        foreach (var layer in new[] { _onset.Cover, _onset.Buds }) Follow(layer, "Opacity", $"1 - {Crop}");
+        ground.Children.InsertAtTop(Window(Full(_compositor.CreateColorBrush(Neo.GroundColor), $"1 - {Crop}"), Full(set.Brush(set.Has("rest") ? "rest" : "grain"), $"0.82 * (1 - {Crop}) + 0.5 * state.Grain * {Crop} * (0.4 + 0.6 * state.L0)"), _onset.Cover,
             Full(set.Brush("edges"), $"0.85 * state.Edge * Max({Crop}, {Slid} * Clamp((1 - state.S) * 4, 0, 1)) * (0.4 + 0.6 * state.L0)"), embers[0], embers[1], embers[2],
-            Full(Through(set.Brush("edges"), Flood(_wake)), $"wake.E * (wake.T > 0.5 ? 1 : 0) * (0.7 + 0.25 * Sin(beat.S * 3.4)) * (1 - {Crop})"),
+            Full(Through(set.Brush("edges"), Flood(_wake)), $"wake.E * (wake.T > 0.5 ? 1 : 0) * (0.7 + 0.25 * Sin(beat.S * 3.4)) * (1 - {Crop})"), _onset.Buds,
             Full(Through(set.Brush("edges"), Flood(_state, 6)), $"0.8 * {Lit} * (state.T < 24.5 ? 1 : 0)"), Full(Pixels(Flood(_state, 2)), Lit), Full(Through(set.Brush("bare"), Flood(_state)), Lit),
             Full(Pixels(Flood(_ring, 3)), Ring), Full(Through(set.Brush("bare"), Flood(_ring)), Ring)));
         // 傾いた画面から、色がすべり落ちる。字のまわりだけは残り、そこから床へ、少しずつこぼれ続ける
         if (set.Slide.Frames > 0) ground.Children.InsertAtTop(Reel("slide", set.Slide, $"Floor(state.S * {set.Slide.Frames - 1} + 0.5)", $"{Slid} * Clamp((1 - state.S) * 5, 0, 1) * Clamp(state.T / 20, 0, 1)"));
         ground.Children.InsertAtTop(Window(Full(Through(set.Brush("bare"), set.Brush("near")), $"Max({Crop}, {Slid} * state.Keep) * state.L0")));
         if (set.Drip.Frames > 0) ground.Children.InsertAtTop(Reel("drip", set.Drip, $"Floor(Mod(beat.S / 4.4, 1) * {set.Drip.Frames})", $"Clamp(state.S * 4 - 3, 0, 1) * {Crop} * (0.2 + 0.8 * state.L0)"));
+        // 停止の印を指すと、手元から絵が点に戻りかける
+        _tide = new Tide(set, cells);
+        var shore = Window();
+        shore.Children.InsertAtTop(_tide.All);
+        Follow(shore, "Opacity", $"1 - {Crop}");
+        ground.Children.InsertAtTop(shore);
         // 停止中に戻るのは字を消した地だけ。本体の起動や訳文の状態には触れない。
         _preview = new Stain(set, cells, paint: true);
         _ = set.LoadTurns(cells.Across, cells.Rows, Cells.Last);
+        _ = set.LoadHollow();
         var hint = Window();
         hint.Children.InsertAtTop(_preview.All);
         Follow(hint, "Opacity", $"1 - {Crop}");
         ground.Children.InsertAtTop(hint);
-        _original = Window(said);
+        _original = Window();
+        _original.Children.InsertAtTop(Voice(said, set));
         ground.Children.InsertAtTop(_original);
 
         // 升で描いた短いアニメ: こまを縦に並べた絵を、1 こまずつずらして見せる。frame は、いまのこまの番号の式
@@ -217,24 +233,19 @@ public sealed partial class World : UserControl
         Put(Lane.Read, Sprite(set.Brush("read"), set.Part), Seen).Clip = Cut(set.Half?.En, false);
         // 翻訳の段: ほどけた原文の点が流れて、訳文に集まる
         _turning = new Turning(set, _lane[(int)Lane.Turn], _state, Seen, Follow);
-        _ground = Put(Lane.Ground, Sprite(set.Brush("ground-soft"), set.Part), $"Max(state.On, {Seen})");
+        _ground = Put(Lane.Ground, Sprite(set.Brush("ground-soft"), set.Part), Laid);
         _plate = Put(Lane.Ground, Sprite(set.Ink("plate", Neo.BlackColor), set.Part), null);
         _ground.Clip = _plate.Clip = Cut(set.Half?.En, true);
-        _outline = Put(Lane.Ground, Sprite(set.Brush("trace-soft"), set.Part), $"{Seen} * 0.32 * Clamp(1 - state.Sew * 3, 0, 1)");
-        _sourceInk = Put(Lane.Ground, Sprite(set.Ink("en", Neo.InkColor), set.Part), Seen);
-        _outline.Clip = _sourceInk.Clip = Cut(set.Half?.En, false);
-        if (set.Has("lit"))
-        {
-            _lit = Put(Lane.Ground, Sprite(set.Brush("lit"), set.Part), Seen);
-            _lit.Clip = _sourceInk.Clip;
-            _lit.IsVisible = false;
-        }
-        _stitches = _compositor.CreateContainerVisual();
-        _stitches.IsVisible = false;
-        Follow(_stitches, "Opacity", Seen);
-        _lights = _compositor.CreateContainerVisual();
-        _stitches.Children.InsertAtBottom(_lights);
-        _lane[(int)Lane.Ground].Children.InsertAtTop(_stitches);
+        // 斜めの段に見えている後ろ半分だけで閉じた、塗りと札（広く覆う・四角・札のとき）
+        _closed = Put(Lane.Ground, _compositor.CreateSpriteVisual(), "state.Wove");
+        _board = Put(Lane.Ground, _compositor.CreateSpriteVisual(), "0");
+        // 「背景」の段: ふだんは、消す字のうすい光と、塗る範囲の縁だけ。指すと、背景を端から織る
+        _weave = new Weave(set);
+        Follow(_weave.All, "Opacity", Seen);
+        _lane[(int)Lane.Ground].Children.InsertAtTop(_weave.All);
+        _outline = Put(Lane.Ground, Sprite(set.Brush("trace-soft"), set.Part), $"{Seen} * (0.3 + 0.3 * state.Lit)");
+        _lit = Put(Lane.Ground, Sprite(set.Has("lit") ? set.Brush("lit") : set.Ink("en", Neo.InkColor), set.Part), $"{Seen} * 0.36 * state.Lit");
+        _outline.Clip = _lit.Clip = Cut(set.Half?.En, false);
         _ja = Put(Lane.Text, Sprite(set.Ink("ja", Neo.InkColor), set.Part), $"Max(state.On, {Seen})");
         _ja.Clip = _jaClip = Cut(set.Half?.Ja, true);
         if (set.Half is { } half) Follow(_ja, "Offset", FormattableString.Invariant($"Vector3({set.Part.X} + {half.Shift} * cam.Cut, {set.Part.Y}, 0)"));
@@ -263,7 +274,7 @@ public sealed partial class World : UserControl
         _camera.Film(_floor);
         _camera.Film(_air);
         var films = new Canvas();
-        foreach (var picture in _preview.Pictures) films.Children.Add(picture);
+        foreach (var picture in _preview.Pictures.Concat(_onset.Pictures).Concat(_tide.Pictures).Concat(_weave.Pictures)) films.Children.Add(picture);
         Content = new Grid { Background = new SolidColorBrush(Neo.GroundColor), Children = { films, _floor, _dusk, _air } };
         SizeChanged += (_, _) => Lay();
 
@@ -305,6 +316,8 @@ public sealed partial class World : UserControl
             foreach (var picture in pictures) window.Children.InsertAtTop(picture);
             return window;
         }
+        // 止まっている文（読む言語が「自動」のときは、ほかの言語の文も並べて持つ）
+        ContainerVisual Voice(SpriteVisual line, StageSet from) => this.Voice(line, from);
         // 文の後ろ半分だけにする切り方（moving は、カメラの Cut に合わせて切る）
         InsetClip Cut(float? from, bool moving)
         {
@@ -342,6 +355,8 @@ public sealed partial class World : UserControl
 
     /// <summary>段が離れてから見え始める濃さ。</summary>
     const string Seen = "Clamp(cam.Rise * 1.8 - 0.35, 0, 1)";
+    /// <summary>塗った背景の濃さ。段が離れるにつれて引き、織り終わった所だけに出る。</summary>
+    const string Laid = $"Max(state.On * (1 - {Seen}), state.Wove)";
     /// <summary>斜めになるにつれて、字のまわりだけになる割合。</summary>
     const string Crop = "Clamp(cam.Rise * 1.5, 0, 1)";
 
@@ -614,6 +629,8 @@ public sealed partial class World : UserControl
         (Apart, _opened) = (true, true);
         Mark(lane);
         if (animate && Motion.On) Spill(lane);
+        // 暗くしたほかの段は、正面に着くまでに戻しておく（選ぶ場面に替わるコマで、文が急に明るくならないように）
+        for (var i = 0; i < Count; i++) Motion.Slide(_state, "L" + i, 1, animate ? 230 : 1, animate ? 170 : 0);
         _camera.Go(_upper, animate ? 420 : 0, animate ? 60 : 0);
         Slip(false, animate);
         Fade.To(_dusk, 0, animate ? 200 : 1);
@@ -637,7 +654,7 @@ public sealed partial class World : UserControl
         Motion.Slide(_streakClip, "RightInset", 0, 260);
         Motion.Slide(_streak, "Offset.Y", first, 250, 230);
         Motion.Slide(_streak, "Size.Y", last - first, 250, 230);
-        Motion.Slide(_streak, "Opacity", 0, 200, 470);
+        Motion.Slide(_streak, "Opacity", 0, 210, 220, even: true); // 広がりながら、下の絵に溶けていく（窓を埋めきってから外すと、帯と絵が急に入れ替わる）
     }
 
     /// <summary>選んだ段から、斜めの全体へ戻る（delay は、区切った絵が 1 枚に戻るのを待つ間）。</summary>
@@ -654,7 +671,7 @@ public sealed partial class World : UserControl
             if (_opened) return;
             Fade.To(_dusk, 1, animate ? 420 : 1);
             Slip(true, animate);
-            Motion.Slide(_state, "On", _told ? 1 : 0, animate ? 200 : 1);
+            Motion.Slide(_state, "On", _told ? 1 : 0, animate ? 200 : 1, animate ? 240 : 0); // 層が離れてから（同じ所で 2 つの文が重なって見えないように）
             if (!_on) Motion.Slide(_state, "T", 0, 1, animate ? Slide : 0);
             Motion.Slide(_state, "Rest", _on ? 0 : 1, animate ? 200 : 1); // 選ぶ場面の間に、動き出した・止まったとき
         }
@@ -665,100 +682,46 @@ public sealed partial class World : UserControl
     {
         if (_marked == lane) return;
         if (lane == Lane.Turn || _marked == Lane.Turn) _turning.Sweep(lane == Lane.Turn);
-        if (lane == Lane.Ground || _marked == Lane.Ground) Sew(lane == Lane.Ground);
+        if (lane == Lane.Ground || _marked == Lane.Ground) Spin(lane == Lane.Ground);
         _marked = lane;
         for (var i = 0; i < Count; i++) Motion.Slide(_state, "L" + i, lane is null || lane == (Lane)i ? 1 : 0.34f, lane is null ? 220 : 120);
     }
 
-    // 原文を上下から交互にほどく。ほどけた所には、字のまわりの光が残る（どの字を消したかが分かる）。下の段の写真は固定したままにする。
-    void Sew(bool on)
+    /// <summary>「背景」の段で、背景を端から織る・ほどく。織り終わったら 1 枚の絵に替え、字の光を引く。</summary>
+    void Spin(bool on)
     {
-        var turn = ++_sewing;
+        var turn = ++_weaving;
         if (!Motion.On)
         {
-            _sourceInk.IsVisible = !on;
-            if (_lit is not null) _lit.IsVisible = on;
-            Motion.Slide(_state, "Sew", on ? 1 : 0, 1);
-            _stitches.IsVisible = false;
+            Set("Wove", on ? 1 : 0);
+            Set("Board", on ? 1 : 0);
+            Set("Lit", on ? 0.2f : 1);
             return;
         }
-        if (on && _stitches.Children.Count == 1) MakeStitches();
-        if (_stitches.Children.Count == 1) return;
-        _sourceInk.IsVisible = false;
-        _stitches.IsVisible = true;
-        Whole(false);
-        Motion.Slide(_state, "Sew", on ? 1 : 0, on ? 1180 : 290, even: true);
-        Motion.After(on ? 1220 : 310, () =>
+        if (!on)
         {
-            if (turn != _sewing) return;
-            if (on)
-            {
-                Whole(true);
-                return;
-            }
-            _sourceInk.IsVisible = true;
-            _stitches.IsVisible = false;
+            if (_woven) _weave.Full();
+            Motion.Slide(_state, "Lit", 1, 300);
+            Motion.Slide(_state, "Board", 0, 160);
+        }
+        _weave.Run(on, () =>
+        {
+            if (turn != _weaving) return;
+            _woven = on;
+            Set("Wove", on ? 1 : 0);
+            _weave.All.IsVisible = false;
+            if (!on) return;
+            Motion.Slide(_state, "Lit", 0.2f, 620);
+            Motion.Slide(_state, "Board", 1, 460, 80); // 札は、消した所を塗ったあとに敷く
         });
-
-        // ほどけ終わったら 1 枚の光に替える（帯のままだと、継ぎ目が細い筋に見える）
-        void Whole(bool whole)
+        if (_woven && !on)
         {
-            if (_lit is not null) _lit.IsVisible = whole;
-            _lights.IsVisible = !whole;
+            _woven = false;
+            Set("Wove", 0);
         }
     }
 
-    void MakeStitches()
-    {
-        const int count = 24;
-        var part = _set.Part;
-        var left = _set.Half?.En ?? (float)part.X;
-        var right = Math.Min((float)part.Right, (float)(_set.En.Right + _set.En.Height * 0.6));
-        if (right <= left) return;
-        var (top, bottom) = _set.Band;
-        var step = (right - left) / count;
-        var silk = _compositor.CreateLinearGradientBrush();
-        foreach (var (p, a) in new (float, byte)[] { (0, 0), (0.45f, 205), (0.55f, 230), (1, 0) })
-            silk.ColorStops.Add(_compositor.CreateColorGradientStop(p, Color.FromArgb(a, 192, 239, 255)));
-        for (var i = 0; i < count; i++)
-        {
-            var x = left + i * step;
-            var down = i % 2 == 0;
-            var strip = Sprite(_sourceInk.Brush, part);
-            var clip = _compositor.CreateInsetClip();
-            clip.LeftInset = x - (float)part.X;
-            clip.RightInset = i == count - 1 ? 0 : (float)part.Right - x - step;
-            strip.Clip = clip;
-            _stitches.Children.InsertAtTop(strip);
-            SpriteVisual? light = null;
-            if (_lit is not null)
-            {
-                light = Sprite(_lit.Brush, part);
-                var rest = _compositor.CreateInsetClip();
-                (rest.LeftInset, rest.RightInset) = (clip.LeftInset, clip.RightInset);
-                light.Clip = rest;
-                _lights.Children.InsertAtTop(light);
-            }
-            // 数針ずつ重ねて進み、先端の短い光だけを残す。
-            var t = $"Clamp((state.Sew * {count + 4} - {i}) / 5, 0, 1)";
-            var y = FormattableString.Invariant($"({(down ? top : bottom)} + ({(down ? bottom - top : top - bottom)}) * {t})");
-            Follow(clip, down ? "TopInset" : "BottomInset", down
-                ? FormattableString.Invariant($"{y} - {part.Y}")
-                : FormattableString.Invariant($"{part.Bottom} - {y}"));
-            if (light?.Clip is InsetClip lit)
-            {
-                // 字の残りとちょうど逆の側だけを見せるので、消えた所がそのまま光に替わる
-                Follow(lit, down ? "BottomInset" : "TopInset", down
-                    ? FormattableString.Invariant($"{part.Bottom} - {y}")
-                    : FormattableString.Invariant($"{y} - {part.Y}"));
-                Follow(light, "Opacity", $"Clamp(2 * {t}, 0, 1)");
-            }
-            var tip = Sprite(silk, x, 0, step, Math.Max(1.5f, (bottom - top) * 0.016f));
-            Follow(tip, "Offset.Y", y);
-            Follow(tip, "Opacity", $"Clamp(4 * {t} * (1 - {t}), 0, 1)");
-            _stitches.Children.InsertAtTop(tip);
-        }
-    }
+    bool _woven;
 
     /// <summary>文字認識の段で、指した語の囲みが光る（at は画面の位置。null は、指していない）。なぞると、通った所が少しのあいだ残る。</summary>
     public void Gaze(Point? at)
@@ -811,21 +774,40 @@ public sealed partial class World : UserControl
 
     void Settle(bool on, double ms)
     {
+        if (!on) _onset.Clear();
+        _tide.Clear();
         Motion.Slide(_state, "On", _told ? 1 : 0, ms);
         Motion.Slide(_state, "T", on ? Cells.Last : 0, 1, on ? 0 : ms);
         Motion.Slide(_state, "Rest", on ? 0 : 1, ms);
         if (!Apart) Set("S", 0);
     }
 
-    /// <summary>
-    /// 動作中に停止の印を指すと、色がこぼれかける。
-    /// </summary>
-    public void Peek(bool on)
+    /// <summary>窓の中の位置を、見本の絵の升で。</summary>
+    Vector2 CellAt(Point at) => (_flat.Under(new Vector2((float)at.X, (float)at.Y), 0) - new Vector2((float)_set.Screen.X, (float)_set.Screen.Y)) / _cells.Size;
+
+    /// <summary>動作中に停止の印（at）を指すと、そこから水が引くように、絵が点に戻りかける。離すと満ちて戻る。</summary>
+    public void Peek(bool on, Point at)
     {
-        if (Apart || !_on) return;
-        Land();
-        Set("Keep", 0);
-        Motion.Slide(_state, "S", on ? 0.085f : 0, on ? 420 : 240, even: true);
+        if (!_on || !Motion.On) return;
+        if (!on) _tide.Fill();
+        else if (!Apart)
+        {
+            Land();
+            _tide.Draw(CellAt(at), 0.24f * (CellAt(new Point(ActualWidth, 0)) - CellAt(default)).X);
+        }
+        _peek = at;
+    }
+
+    Point _peek;
+
+    /// <summary>いま、動いているときの見え方か。</summary>
+    public bool Lit => _on;
+
+    /// <summary>停止を頼んでから本当に終わるまで: 引いた縁が、止まらずに少しずつ広がり続ける（Power(false) が来たら、その速さのまま端まで引く）。</summary>
+    public void Yield(bool on)
+    {
+        if (!_on || !Motion.On || Apart || _opened) return;
+        _tide.Yield(on, 0.62f * (CellAt(new Point(ActualWidth, 0)) - CellAt(default)).X);
     }
 
     /// <summary>起動を頼んで、動き出すのを待っている間: 字のある所から輪郭の線だけが広がって、待っている。動き出すと、その線の中へ色が流れ込む。動き出さなかったら、線は来た道を引く。</summary>
@@ -841,7 +823,7 @@ public sealed partial class World : UserControl
         }
         else if (_on)
         {
-            Motion.Slide(_wake, "E", 0, 400, Pour);
+            Motion.Slide(_wake, "E", 0, 400, _flow);
         }
         else
         {
@@ -851,6 +833,64 @@ public sealed partial class World : UserControl
     }
 
     bool _waking;
+
+    // ---- 起動・停止のときの傾き ----
+
+    public static readonly string[] Tilts = ["light", "deep", "none"];
+    /// <summary>傾き方: 軽く振れて収まる・前からの大きな傾き・傾けない（見比べる用）。</summary>
+    public static string Tilting { get; set; } = Environment.GetEnvironmentVariable("KASANE_STAGE_TILT") is { } way && Tilts.Contains(way) ? way : "light";
+
+    /// <summary>頼んでからこの間（ミリ秒）に終われば、こらえる動きは出さない。</summary>
+    const double Patience = 680;
+    /// <summary>こらえる間に押し込む回数。1 回ごとに進む幅が小さく、間が長くなって、止まる。</summary>
+    const int Shoves = 9;
+
+    int _strains;
+    bool _straining;
+    /// <summary>いま、どこまで押し込んでこらえているか（0 は、こらえていない）。</summary>
+    float _held;
+
+    Shot Tipped(float by) => _flat with { Zoom = _flat.Zoom * (1 + 0.045f * by), Lean = 7.5f * by, Turn = -1.6f * by };
+
+    /// <summary>起動・停止が終わった: 軽く傾いて戻る。こらえていたなら、ふっと抜ける。</summary>
+    void Sway()
+    {
+        var tilt = ++_tilts;
+        if (_held > 0) Loose();
+        else if (Tilting == "light") _camera.Swing(Tipped(0.72f), _glow ? Hint : _flat, 720);
+        else if (Tilting == "deep")
+        {
+            _camera.Go(_flat with { Zoom = _flat.Zoom * 1.09f, Lean = 15, Turn = -3.4f }, 340);
+            Motion.After(330, () => { if (tilt == _tilts && !Apart && !_opened) _camera.Go(_glow ? Hint : _flat, 700); });
+        }
+    }
+
+    /// <summary>起動・停止を頼んだのに、なかなか終わらない間: ぐっ、ぐっと押し込んで、だんだん進まなくなり、こらえたまま止まる。</summary>
+    public void Strain(bool on)
+    {
+        if (_straining == on) return;
+        _straining = on;
+        var turn = ++_strains;
+        if (!on) Loose();
+        else if (Motion.On && Tilting == "light") Motion.After(Patience, () => Shove(turn, 0));
+    }
+
+    void Shove(int turn, int step)
+    {
+        if (turn != _strains || step >= Shoves || Apart || _opened) return;
+        var before = _held;
+        _held = 1 - MathF.Pow(0.68f, step + 1);
+        _camera.Shove(Tipped(_held), Tipped(_held -= (_held - before) * 0.22f), 190 + step * 14);
+        Motion.After(205 + step * 42, () => Shove(turn, step + 1));
+    }
+
+    /// <summary>こらえるのをやめる。</summary>
+    void Loose()
+    {
+        _strains++;
+        if (_held > 0 && !Apart && !_opened) _camera.Swing(null, _glow ? Hint : _flat, 640, Tipped(_held));
+        _held = 0;
+    }
 
     /// <summary>
     /// 動いているときの見え方にする。画面が少し傾き、字のある所から、輪郭の線の中へ元の色が流れ込む。
@@ -878,24 +918,37 @@ public sealed partial class World : UserControl
             return;
         }
         Land();
-        var (tilt, since) = (++_tilts, Environment.TickCount64 - _began);
+        var since = Environment.TickCount64 - _began;
         _began = Environment.TickCount64;
-        _camera.Go(_flat with { Zoom = _flat.Zoom * 1.09f, Lean = 15, Turn = -3.4f }, 340);
-        Motion.After(330, () => { if (tilt == _tilts && !Apart && !_opened) _camera.Go(_glow ? Hint : _flat, 700); });
+        Sway();
         if (!on)
         {
             _told = false;
             Motion.Slide(_state, "On", 0, 160);
-            if (since < Pour)
+            if (since < _flow)
             {
                 // まだ流れ込んでいる途中なら、来た道を引く
+                _onset.Back();
+                _tide.Fill();
                 Motion.Slide(_state, "T", 0, 420);
                 Motion.Slide(_state, "Rest", 1, 900, 300);
                 return;
             }
+            var began = _began;
+            if (_tide.All.IsVisible)
+            {
+                // 印を指していたなら、引きかけた所から続けて、端まで引ききる（止まった姿の点が、引いたあとに残る）
+                _tide.Run(CellAt(_peek), () =>
+                {
+                    if (_on || _opened || began != _began) return;
+                    Set("T", 0);
+                    Motion.Slide(_state, "Rest", 1, 1400);
+                    Motion.After(120, () => { if (!_on && began == _began) _tide.Clear(); });
+                });
+                return;
+            }
             Set("Keep", 0);
             Motion.Slide(_state, "S", 1, Slide * 0.9, 60, even: true);
-            var began = _began;
             Motion.After(Slide * 0.9 + 90, () =>
             {
                 if (_on || _opened || began != _began) return;
@@ -906,12 +959,21 @@ public sealed partial class World : UserControl
             return;
         }
         Motion.Slide(_state, "Rest", 0, 240);
+        if (_tide.Leaving)
+        {
+            _tide.Fill(); // 引いている途中で始め直した: 絵はまだ下にあるので、満ちて戻るだけ
+            Speak(told, true);
+            return;
+        }
+        _tide.Fill();
         if (since < 260) Motion.Slide(_state, "S", 0, 220, even: true); // こぼれ始めたばかりなら、そのまま戻す
         else
         {
             if (since < Slide) Set("T", 0);
             Set("S", 0);
-            Motion.Slide(_state, "T", Cells.Last, Pour, 40, even: true);
+            var wait = _onset.Go(Pour);
+            _flow = wait + Pour;
+            Motion.Slide(_state, "T", Cells.Last, Pour, wait, even: true);
         }
         Speak(told, true);
     }
@@ -949,6 +1011,32 @@ public sealed partial class World : UserControl
         Motion.Slide(_state, "On", 1, 170, 150);
     }
 
+    /// <summary>もう見せない場面が、作った絵を手放す。</summary>
+    public void Forget() => _preview.Forget();
+
+    /// <summary>動き出してから、窓の中のその場所に色が届くまでの長さ（ms）。待たずに替わるときは 0。</summary>
+    public double Arrive(Point at)
+    {
+        if (!Motion.On || !_on || Apart || _opened) return 0;
+        var cell = CellAt(at);
+        var (x, y) = (Math.Clamp((int)cell.X, 0, _cells.Across - 1), Math.Clamp((int)cell.Y, 0, _cells.Rows - 1));
+        var turn = _set.Turns.Length == _cells.Across * _cells.Rows ? _set.Turns[y * _cells.Across + x] : Cells.Last * 0.7;
+        return _flow - Pour + Pour * turn / Cells.Last;
+    }
+
+    /// <summary>「RUN」の点（窓の中の位置）が、文の字へ昇って入る。着く頃に、文から色が流れ出す。</summary>
+    public void Drink(IReadOnlyList<Point> dots)
+    {
+        if (!Motion.On || Apart || _opened || dots.Count == 0) return;
+        var least = _set.Half is { } half && _flat.Cut > 0 ? half.En : float.MinValue;
+        var into = _set.Motes.Where(m => m.From.X >= least).Select(m => m.From).OrderBy(p => p.X).ToArray();
+        if (into.Length == 0) return;
+        var from = dots.Select(p => _flat.Under(new Vector2((float)p.X, (float)p.Y), 0)).OrderBy(p => p.X).ToArray();
+        // 1 つの点が 3 つに分かれて、左の点は左の字へ、右の点は右の字へ
+        var count = Math.Min(into.Length, from.Length * 3);
+        _dust.Fly([.. Enumerable.Range(0, count).Select(i => new Mote(from[i * from.Length / count], into[(int)((i + 0.5) * into.Length / count)], 0.6f + 0.4f * (i % 5) / 4, i * 7 % 11 * 9))], 300, size: 3.4f);
+    }
+
     /// <summary>中を見ている間、文の字の点が、下の段から次の段へ昇っていく（本体が進む順を見せる案内）。</summary>
     public void Rise(Lane from, Lane to)
     {
@@ -982,24 +1070,78 @@ public sealed partial class World : UserControl
         }
     }
 
-    /// <summary>絵が広がる時間（秒）。色は届いた所から順に抜ける。</summary>
-    const float Warm = 1.6f;
-
     /// <summary>
-    /// 文のまわりに絵が戻り、指したままなら色だけが抜ける。離すと灰色の絵が透けて元の点が見える。
+    /// 文のまわりに、指した所（at）から絵が戻り、指したままなら色だけが抜ける。離すと、手元へ引いて元の点に戻る。
     /// </summary>
-    public void PreviewStopped(bool on)
+    public void PreviewStopped(bool on, Point at)
     {
-        Motion.Slide(_original, "Opacity", on ? 0.5f : 1, on ? 320 : 450);
+        var pace = Tempo.Now;
+        Motion.Slide(_original, "Opacity", on ? 0.5f : 1, on ? pace.Spread * 800 : pace.Leave * 650, on ? 60 : 0);
         if (!Motion.On || _on) // 動き出すときは、窓いっぱいの色が同じ所に来る
         {
             if (!on) _preview.Clear();
             return;
         }
         _ = _preview.SetPaint(_set, _shapeName);
-        if (on) _preview.Pour(_set.Turns, _flat.Cut > 0 ? 4 : 8, Warm);
-        else _preview.ReleasePaint();
+        if (on) _preview.Pour(_set.Turns, _flat.Cut > 0 ? 4 : 8, CellAt(at));
+        else _preview.ReleasePaint(CellAt(at));
     }
+
+    // ---- 読む言語が「自動」の間、止まっている文が、ほかの言語の同じ文に替わる ----
+
+    readonly List<(ContainerVisual All, InsetClip Clip, float Left, float Right)> _voices = [];
+
+    /// <summary>止まっている文が、いまどの言語か（0 は、この場面を焼いた言語）。</summary>
+    public int Uttered { get; private set; }
+    public int Voices => _voices.Count;
+
+    ContainerVisual Voice(SpriteVisual line, StageSet from)
+    {
+        var (all, clip) = (_compositor.CreateContainerVisual(), _compositor.CreateInsetClip());
+        (all.Size, all.Clip) = (new Vector2((float)_set.Screen.Width, (float)_set.Screen.Height), clip);
+        all.Children.InsertAtTop(line);
+        _voices.Add((all, clip, (float)(from.En.X - _set.Screen.X), (float)(from.En.Right - _set.Screen.X)));
+        return all;
+    }
+
+    /// <summary>ほかの言語の文を足す（空なら、足した物を外す）。</summary>
+    public void Offer(IReadOnlyList<StageSet> others)
+    {
+        Utter(0, false);
+        foreach (var (all, _, _, _) in _voices.Skip(1)) _original.Children.Remove(all);
+        _voices.RemoveRange(1, _voices.Count - 1);
+        foreach (var one in others)
+        {
+            var line = Sprite(one.Ink("en", Neo.InkColor, (int)one.Part.Width), (float)(one.Part.X - one.Screen.X), (float)(one.Part.Y - one.Screen.Y), (float)one.Part.Width, (float)one.Part.Height);
+            var voice = Voice(line, one);
+            voice.IsVisible = false;
+            _original.Children.InsertAtTop(voice);
+        }
+    }
+
+    /// <summary>止まっている文を、その言語に替える。左から右へ塗り替わる。</summary>
+    public void Utter(int to, bool animate = true, double ms = 760)
+    {
+        if (to == Uttered || to >= _voices.Count) return;
+        var (old, fresh) = (_voices[Uttered], _voices[to]);
+        Uttered = to;
+        var turn = ++_utter;
+        var wide = (float)_set.Screen.Width;
+        foreach (var one in _voices)
+        {
+            foreach (var name in new[] { "LeftInset", "RightInset" }) one.Clip.StopAnimation(name);
+            one.All.IsVisible = one.All == fresh.All || animate && Motion.On && one.All == old.All;
+        }
+        (fresh.Clip.LeftInset, fresh.Clip.RightInset, old.Clip.LeftInset, old.Clip.RightInset) = (0, 0, 0, 0);
+        if (!animate || !Motion.On) return;
+        var (left, right) = (Math.Min(old.Left, fresh.Left) - 8, Math.Max(old.Right, fresh.Right) + 8);
+        (fresh.Clip.RightInset, old.Clip.LeftInset) = (wide - left, left);
+        Motion.Slide(fresh.Clip, "RightInset", wide - right, ms, even: true);
+        Motion.Slide(old.Clip, "LeftInset", right, ms, even: true);
+        Motion.After(ms + 40, () => { if (turn == _utter) old.All.IsVisible = false; }, true);
+    }
+
+    int _utter;
 
     // 警告は動かさず、下の原文だけを一度揺らす。画面の縮尺が違っても振幅は同じ。
     public void NudgeOriginal(bool clicked)
@@ -1017,6 +1159,47 @@ public sealed partial class World : UserControl
         _original.StartAnimation("Offset.X", shake);
     }
 
+    /// <summary>
+    /// 訳そうとして、原文の字がごく小さく震え始め、ms の間に少しずつ強くなる（ため）。fail なら、そこで訳せずに一度大きく揺れて、元の所に収まる。
+    /// 訳せるときは、ため終わりに Speak を呼ぶと、震えていた字がそのままほどけていく。
+    /// </summary>
+    public void Brace(double ms, bool fail)
+    {
+        if (!Motion.On || _flat.Zoom <= 0) return;
+        var (x, one, whole) = ((float)_set.Screen.X, 1 / _flat.Zoom, ms + (fail ? 420 : 0));
+        var shake = _compositor.CreateScalarKeyFrameAnimation();
+        var straight = _compositor.CreateLinearEasingFunction();
+        shake.InsertKeyFrame(0, x);
+        var beats = Math.Max(3, (int)(ms / 42));
+        for (var i = 1; i < beats; i++)
+        {
+            var k = i / (float)beats;
+            shake.InsertKeyFrame((float)(k * ms / whole), x + (i % 2 == 0 ? 1 : -1) * (0.15f + 0.95f * k * k) * one, straight);
+        }
+        if (fail)
+            foreach (var (at, d) in new[] { (0f, -1.4f), (0.16f, 3f), (0.34f, -2.1f), (0.52f, 1.2f), (0.72f, -0.5f) }) shake.InsertKeyFrame((float)((ms + at * 420) / whole), x + d * one);
+        shake.InsertKeyFrame(1, x);
+        shake.Duration = TimeSpan.FromMilliseconds(whole);
+        _original.StartAnimation("Offset.X", shake);
+    }
+
+    /// <summary>震えかけていた字を、元の所に戻す。</summary>
+    public void Ease()
+    {
+        if (Motion.On) Motion.Slide(_original, "Offset.X", (float)_set.Screen.X, 90);
+    }
+
+    /// <summary>この場面を、文の左から右へ拭き取る（下に、ほかの言語の文の同じ場面を置いてある。景色は同じなので、文だけが塗り替わって見える）。</summary>
+    public void Wipe(double ms)
+    {
+        var (en, ja) = (_set.En, _set.Ja is { Width: > 0 } told ? told : _set.En);
+        float At(double x) => _flat.See(new Vector3((float)x, (float)(en.Y + en.Height / 2), 0)).X;
+        var clip = _compositor.CreateInsetClip();
+        clip.LeftInset = Math.Max(0, At(Math.Min(en.X, ja.X)) - 40);
+        ElementCompositionPreview.GetElementVisual(this).Clip = clip;
+        Motion.Slide(clip, "LeftInset", Math.Min((float)ActualWidth, At(Math.Max(en.Right, ja.Right)) + 40), ms, even: true);
+    }
+
     /// <summary>正面から見ているとき、画面のその位置に、文（原文か訳文）があるか。</summary>
     public bool Has(Point at)
     {
@@ -1031,12 +1214,34 @@ public sealed partial class World : UserControl
 
     /// <summary>色が流れ込んで、画面を満たすまでの長さ（ms）。</summary>
     const double Pour = 1000;
+    /// <summary>始めてから満たすまで（流れ込む前に、点が色へ変わる間・引く間も含む）。</summary>
+    double _flow = Pour;
 
     // ---- 背景の形 ----
 
     /// <summary>札の色と、明るい札に載る字の色。</summary>
     internal static Color PlateColor(bool light) => light ? Color.FromArgb(255, 0xEC, 0xEC, 0xEA) : Color.FromArgb(255, 0x1C, 0x1C, 0x20);
     internal static readonly Color DarkInk = Color.FromArgb(255, 0x16, 0x16, 0x19);
+
+    /// <summary>「背景」の段の塗り・札・囲みを、そこに見えている言葉だけで閉じた形にする（字形は、もともと言葉ごとに閉じている）。</summary>
+    async void Enclose(string shape, bool light)
+    {
+        var patch = _set.Half is { } half && _set.Inked(half.En, _set.En.Right) is var tail ? await _set.Close(shape, tail.Left, tail.Right) : null;
+        if (_shapeName != shape || _light != light) return;
+        var part = patch?.At ?? _set.Part;
+        (_outline.Offset, _outline.Size) = (new Vector3((float)part.X, (float)part.Y, 0), new Vector2((float)part.Width, (float)part.Height));
+        ((InsetClip)_outline.Clip).LeftInset = patch is null && _set.Half is { } from ? from.En - (float)_set.Part.X : 0;
+        _outline.Brush = patch?.Trace(true) ?? _set.Brush("trace-" + shape);
+        _closed.IsVisible = patch is not null;
+        _board.IsVisible = patch is not null && shape == "slip";
+        // 窓いっぱいの 1 枚に戻っていくときは、文の端から端までの形
+        Follow(_ground, "Opacity", patch is null ? Laid : $"state.On * (1 - {Seen})");
+        Follow(_plate, "Opacity", patch is null ? $"Max(state.On * (1 - {Seen}), state.Board) * strength" : $"state.On * (1 - {Seen}) * strength");
+        if (patch is null) return;
+        (_closed.Brush, _closed.Offset, _closed.Size) = (patch.Ground(), _outline.Offset, _outline.Size);
+        (_board.Brush, _board.Offset, _board.Size) = (_compositor.CreateColorBrush(PlateColor(light)), new Vector3((float)patch.Inner.X, (float)patch.Inner.Y, 0), new Vector2((float)patch.Inner.Width, (float)patch.Inner.Height));
+        Follow(_board, "Opacity", "state.Board * strength");
+    }
 
     /// <summary>いまの背景の形と、札の色・濃さ。</summary>
     public void Shape(string shape, bool light, float strength)
@@ -1046,11 +1251,11 @@ public sealed partial class World : UserControl
         Motion.After(1200, () => { if (!_on) _ = _preview.SetPaint(_set, _shapeName); });
         (_shapeName, _light, _strength) = (shape, light, strength);
         var slip = shape == "slip";
-        Follow(_plate, "Opacity", $"Max(state.On, {Seen}) * strength");
+        _ = _weave.Shape(shape);
         _plate.IsVisible = slip;
         ((CompositionColorBrush)((CompositionMaskBrush)_plate.Brush).Source).Color = PlateColor(light);
         _ground.Brush = _set.Brush("ground-" + shape);
-        _outline.Brush = _set.Brush("trace-" + shape);
+        Enclose(shape, light);
         _ja.Brush = _set.Ink(_set.Of("ja", shape), slip && light ? DarkInk : Neo.InkColor);
     }
 }

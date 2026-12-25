@@ -30,13 +30,34 @@ public sealed partial class StagePage
     /// <summary>試しの間の、本体の様子（status.json と同じ形。null は止まっている）・起動を待っているか・起動できなかった理由。</summary>
     JsonObject? _pretend;
     bool _pretendStart, _pretendStop;
+    /// <summary>試しの起動・停止を、いつも遅れさせる（こらえる動きを見る用。W で替わる）。</summary>
+    bool _heavy;
     string? _pretendFail;
     int _pretends;
 
-    JsonObject? Status => Trial ? _pretend : Starter.Stopping ? null : Live.Status;
+    /// <summary>起動を押したら、まず「RUN」の字を出しきってから動き出す（R で替わる）。</summary>
+    static bool Herald { get; set; } = Environment.GetEnvironmentVariable("KASANE_STAGE_RUN") != "none";
+    /// <summary>いま「RUN」を出している途中か。本物の起動は待たせずに始めてあり、動き出した見え方だけを待つ。</summary>
+    bool _herald;
+    int _heralds;
+
+    void Announce()
+    {
+        if (!Herald || !Motion.On || _scene != Scene.Home || _folding) return;
+        _herald = true;
+        var turn = ++_heralds;
+        Motion.After(Cue.Lighting + 150, () =>
+        {
+            if (turn != _heralds) return;
+            _herald = false;
+            Say();
+        });
+    }
+
+    JsonObject? Status => _herald ? null : Trial ? _pretend : Starter.Stopping ? null : Live.Status;
     bool Running => Status is not null;
-    bool Starting => !Running && (Trial ? _pretendStart : Starter.Starting);
-    /// <summary>停止を頼んで、まだ終わっていない（絵はすぐ止まった姿にして、起動の印だけが、終わるのを待つ）。</summary>
+    bool Starting => !Running && (_herald || (Trial ? _pretendStart : Starter.Starting));
+    /// <summary>停止を頼んで、まだ終わっていない（絵はまだ動いていて、起動の印のまわりから少しずつ引いていく。終わったら、端まで引く）。</summary>
     bool Stopping => !Starting && (Trial ? _pretendStop : Starter.Stopping);
     string? Failed => Trial ? _pretendFail : Starter.Failed is { } why ? Starter.Reason ?? why : null;
     /// <summary>訳している窓の名前。</summary>
@@ -65,18 +86,24 @@ public sealed partial class StagePage
     void Toggle()
     {
         _powerTip.Hide();
+        if (_herald) return;
         if (!Trial)
         {
             if (Starter.Starting) return; // 動き出した直後までは、続けて押されても受け取らない
             if (Running) Starter.Stop();
-            else Starter.Start();
+            else
+            {
+                Announce();
+                Starter.Start();
+            }
             return;
         }
         if (_pretendStart || _pretendStop) return;
         (_pretendFail, _pretendStart, _pretendStop, _pretend) = (null, !Running, Running, null);
+        if (_pretendStart) Announce();
         // 試しの間は、2 回に 1 回、わざと時間をかける（起動中・終了中の見え方のため）
         var (turn, long_) = (++_pretends, _pretends % 4 is 3 or 0);
-        Motion.After(double.TryParse(Environment.GetEnvironmentVariable("KASANE_STAGE_SLOW"), out var slow) ? slow : long_ ? 2900 : _pretendStart ? 700 : 350, () =>
+        Motion.After(double.TryParse(Environment.GetEnvironmentVariable("KASANE_STAGE_SLOW"), out var slow) ? slow : _heavy ? 6500 : long_ ? 2900 : _pretendStart ? 700 : 350, () =>
         {
             if (turn != _pretends) return;
             var started = _pretendStart;
@@ -127,7 +154,7 @@ public sealed partial class StagePage
         if (_doing is not null)
         {
             if (_powerTip.Shown) PowerTip(true);
-            else Motion.After(900, () => { if (turn == _lingers && _scene == Scene.Home) PowerTip(true); }, true);
+            else Motion.After(900, () => { if (turn == _lingers && _scene == Scene.Home && !(Starting && Herald)) PowerTip(true); }, true); // 起動の間は、下の「RUN」が同じことを伝える
         }
         else if (_power.IsNear) PowerTip(true);
         else if (_powerTip.Shown) Motion.After(Math.Max(1, 700 - (Environment.TickCount64 - _lingered)), () => { if (turn == _lingers && !_power.IsNear) PowerTip(false); }, true);
@@ -137,6 +164,13 @@ public sealed partial class StagePage
 
     /// <summary>いちばん手前のほかの場面で、題名の横に出す（いちばん手前では、下の真ん中に同じことが出ている）。置くのは窓の側。</summary>
     public Badge Badge { get; } = new();
+    readonly BarMark _panel = new(BarMark.Panel, "前のパネルを開く"), _dials = new(BarMark.Dials, "この窓の設定（準備中）");
+    /// <summary>題名の右に並ぶ印: 動いているか、前のパネルを開く、この窓の設定（まだ形だけ）。</summary>
+    public StackPanel Marks { get; } = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
+    public event Action? Paneled;
+
+    /// <summary>前のパネルと設定の印を、出すか。</summary>
+    public void Extras(bool on) => _panel.Visibility = _dials.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
     readonly Pop _badgeTip = new();
     /// <summary>これまでに訳した文の数（本体が覚えた文の数。増えたら、新しい文を訳した）。</summary>
     int _count = -1;
@@ -147,14 +181,21 @@ public sealed partial class StagePage
 
     void Count(int windows)
     {
-        if (_woken != (Running || Starting)) Woken?.Invoke((_woken = Running || Starting).Value);
+        // 左上の印は、色がそこへ届いたときに重なる（下の「RUN」→ 文 → 起動の印・左上、の順に、1 つの波で替わっていく）
+        var up = Running || Starting && !Herald;
+        if (_woken != up)
+        {
+            var first = _woken is null;
+            _woken = up;
+            Reach(new Point(30, 20), () => Woken?.Invoke(_woken == true), first);
+        }
         var now = (int)(Live.Num(Status?["tm"]) ?? -1);
         var fresh = windows > 0 && _count >= 0 && now > _count;
         _count = now;
         Badge.Set(!Running ? Starting ? Badge.Kinds.Wait : Badge.Kinds.Off : Live.Str(Status, "state", "") == "error" ? Badge.Kinds.Trouble : Live.Str(Status, "loading", "").Length > 0 ? Badge.Kinds.Wait : windows > 0 ? Badge.Kinds.Work : Badge.Kinds.Idle, windows);
         var (name, value, told) = BadgeWords();
         Badge.Name(string.Join("。", new[] { name, value, told }.Where(t => !string.IsNullOrEmpty(t))));
-        if (_badgeTip.Shown && (name, value, told) != _badgeSaid)
+        if (_badgeTip.Shown && !_panel.IsNear && !_dials.IsNear && (name, value, told) != _badgeSaid)
         {
             _badgeTip.Hide(false);
             BadgeTip(true);
@@ -167,6 +208,14 @@ public sealed partial class StagePage
             _cue.Beat();
         }
         if (Trial) Pace();
+    }
+
+    /// <summary>動き出したばかりなら、色がその場所に届いたときに行う。ほかのときは、すぐ。</summary>
+    void Reach(Point at, Action then, bool now = false)
+    {
+        var wait = now || !Running || _scene != Scene.Home ? 0 : _world.Arrive(at);
+        if (wait <= 0) then();
+        else Motion.After(wait, then);
     }
 
     /// <summary>試しの間、窓を訳していることにしたら、ときどき新しい文を訳したことにする。</summary>
@@ -206,14 +255,20 @@ public sealed partial class StagePage
             return;
         }
         var (name, value, told) = _badgeSaid = BadgeWords();
+        BarTell(name, value, told, brief);
+    }
+
+    /// <summary>題名の帯の印の言葉を、並びの右に出す。</summary>
+    void BarTell(string name, string? value, string? told, bool brief = false)
+    {
         _badgeTip.Set(name, value, told, big: 18, beside: true);
-        var (x, room) = (Badge.Margin.Left + Badge.Width + 2, _stage.ActualWidth - 150); // 右は、最小化・最大化・閉じるの並び
+        var (x, room) = (Marks.Margin.Left + Marks.ActualWidth + 2, _stage.ActualWidth - 150); // 右は、最小化・最大化・閉じるの並び
         var (inside, whole) = (x + _badgeTip.Tab.Width <= room, x + _badgeTip.Width <= room);
         if (brief && !inside) return;
         if (!whole) _badgeTip.Set(name, value, told, big: 18);
         _badgeTip.Move(inside ? Snap(x, (NeoWindow.BarHeight - _badgeTip.Tab.Height) / 2) : Snap(Math.Clamp(x, 14, Math.Max(14, _stage.ActualWidth - _badgeTip.Width - 14)), NeoWindow.BarHeight), false);
         _badgeTip.Show([new(-24, 10), new(-18, 14), new(-12, 10)], 60, -9);
-        if (!brief) Motion.After(420, () => { if (Badge.IsNear) _badgeTip.Tell(); });
+        if (!brief) Motion.After(420, () => { if (Badge.IsNear || _panel.IsNear || _dials.IsNear) _badgeTip.Tell(); });
         else Motion.After(2800, () => { if (!Badge.IsNear) _badgeTip.Hide(); }, true);
     }
 
@@ -242,7 +297,7 @@ public sealed partial class StagePage
             After(1100, () => Note(0, "この 4 つは、文をネットの向こうへ送って訳す", null));
             After(2700, () => Note(1, "この 4 つは、この PC の中だけで訳す", null));
         }
-        else After(900, () => Note(0, About(scene)!, Badge.Margin.Left + Badge.Width + 2));
+        else After(900, () => Note(0, About(scene)!, Marks.Margin.Left + Marks.ActualWidth + 2));
         After(9000, Part, true);
         return true;
 
@@ -269,6 +324,14 @@ public sealed partial class StagePage
 
     void Begin()
     {
+        foreach (var one in new Button[] { Badge, _panel, _dials }) Marks.Children.Add(one);
+        foreach (var (mark, name, value) in new[] { (_panel, "前のパネルを開く", (string?)null), (_dials, "この窓の設定", "準備中") })
+            mark.Near += near =>
+            {
+                if (near && !_folding) BarTell(name, value, null);
+                else _badgeTip.Hide();
+            };
+        _panel.Click += (_, _) => Paneled?.Invoke();
         Badge.Near += near => BadgeTip(near);
         Badge.Click += (_, _) => { if (!Running) Toggle(); }; // 止めるのは、いちばん手前の印だけ（訳している途中で、うっかり止めないように）
         ElementCompositionPreview.SetElementChildVisual(_hand, _arrow);
@@ -290,12 +353,13 @@ public sealed partial class StagePage
         string Word(string id) => Turns.FirstOrDefault(t => t.Id == id)?.Word ?? "";
         var room = Math.Max(120, _stage.ActualWidth - 2 * (Edge + DotMark.Side + 20));
         if (Failed is not null) _cue.Set(Cue.Kinds.Failed);
-        else if (!Running) { } // 消えていく間は、前の物のまま
+        else if (Starting && Herald) _cue.Set(Cue.Kinds.Run, wide: room);
+        else if (!Running || _filling) { } // 消えていく間は、前の物のまま
         else if (Live.Str(Status, "state", "") == "error") _cue.Set(Cue.Kinds.Trouble, Word(engine), Locked(engine) == true, room);
         else if (loading.Length > 0) _cue.Set(Cue.Kinds.Wait, Word(loading), wide: room);
         else if (Covered.Length > 0) _cue.Set(Cue.Kinds.Windows, Covered.Length.ToString());
         else _cue.Set(Cue.Kinds.Keys, wide: room);
-        var on = _scene == Scene.Home && !_folding && !_filling && (Failed is not null || Running);
+        var on = _scene == Scene.Home && !_folding && !_filling && (Failed is not null || Running || Starting && Herald);
         var (name, value, told) = CueWords();
         _cue.Name(string.Join("。", new[] { name, value, told }.Where(t => !string.IsNullOrEmpty(t))));
         Seat();
@@ -342,6 +406,8 @@ public sealed partial class StagePage
     /// <summary>矢印がいま文の上にあるか。通り過ぎただけのときは、訳にしない。</summary>
     bool _onLine;
     int _overs;
+    /// <summary>指してから訳すまでの、ため（ミリ秒）。</summary>
+    const double Hold = 260;
 
     void Read(bool on)
     {
@@ -353,10 +419,22 @@ public sealed partial class StagePage
         Motion.After(on ? 110 : 50, () =>
         {
             if (turn != _overs || _reading == on) return;
+            // 訳すときは、少しためてから（止まっているときの震え始めと同じ）。止まっている間のためは、色の広がりに合わせてある
+            if (on && Running && Motion.On)
+            {
+                if (!_world.Told) _world.Brace(Hold, false);
+                Motion.After(Hold, Turn);
+            }
+            else Turn();
+        });
+
+        void Turn()
+        {
+            if (turn != _overs || _reading == on) return;
             _reading = on;
             if (on && _shown) _shown = false; // 見本で出ていた訳は、ここからは、指しているかどうかで決まる
             Speak();
-        });
+        }
     }
 
     /// <summary>文に、いま訳が出ているはずか: 窓を訳している間は、訳文の出し方の設定どおり（指すと原文、など）。訳していない間は、指している間だけ。</summary>
@@ -377,10 +455,11 @@ public sealed partial class StagePage
         _warning = false;
         _warningId++;
         _stoppedTip.Hide();
-        _world.PreviewStopped(false);
+        _world.PreviewStopped(false, _seen);
+        if (!Running && Doing is null) _world.Ease();
     }
 
-    bool StoppedLine => _scene == Scene.Home && _onLine && !_folding && !_power.IsNear
+    bool StoppedLine => _scene == Scene.Home && _onLine && !_folding && (_calling || !_power.IsNear)
         && !Running && Doing is null && Failed is null;
 
     void ShowStoppedTip(bool clicked)
@@ -389,8 +468,11 @@ public sealed partial class StagePage
         {
             _warning = true;
             var id = ++_warningId;
-            _world.PreviewStopped(true);
-            Motion.After(310, () =>
+            _world.PreviewStopped(true, _seen);
+            // 訳そうとして字が震え出し、色が広がりきる所で、訳せずに揺れて止まる
+            if (!clicked) _world.Brace(Tempo.Now.Spread * 720, true);
+            // 知らせは、広がりが文の端へ向かってから（押したときは、すぐ）
+            Motion.After(clicked ? 120 : Tempo.Now.Spread * 720, () =>
             {
                 if (id != _warningId || !StoppedLine) return;
                 _stoppedTip.Set("", "kasane停止中...", big: 20);
@@ -398,11 +480,36 @@ public sealed partial class StagePage
                 _stoppedTip.Show(rise: 0);
             });
         }
-        _world.NudgeOriginal(clicked);
+        if (clicked) _world.NudgeOriginal(true);
+    }
+
+    /// <summary>止まっていて、画面のどこを押しても起動できるか。</summary>
+    bool Startable => _scene == Scene.Home && !_folding && !Running && Doing is null && Prefs.NeoPress;
+
+    /// <summary>画面を指しているので、起動の印を、指したときの見え方にしてあるか（押すと起動することが分かるように）。画面を、矢印か指で押したか。</summary>
+    bool _calling, _touched;
+    int _calls;
+
+    void Call(bool on)
+    {
+        on &= Startable;
+        if (_calling == on) return;
+        _calling = on;
+        var turn = ++_calls;
+        if (!on) _power.Point(false);
+        else Motion.After(140, () => { if (turn == _calls) _power.Point(true); }); // 通り過ぎるだけなら、出さない
     }
 
     void ClickHome()
     {
+        var touched = _touched;
+        _touched = false;
+        if (touched && Startable && !_glow)
+        {
+            Call(false);
+            Toggle();
+            return;
+        }
         if (StoppedLine && _look.FocusState != FocusState.Keyboard)
         {
             _reading = true;
@@ -415,11 +522,13 @@ public sealed partial class StagePage
     /// <summary>停止中は原文を薄くし、その中央に知らせを重ねる。</summary>
     void Speak()
     {
-        var peek = _scene == Scene.Home && Running && _power.IsNear;
-        if (peek != _peeked) _world.Peek(_peeked = peek);
+        if (_calling && !Startable) Call(false);
+        var peek = _scene == Scene.Home && (Running && _power.IsNear || Stopping);
+        if (peek != _peeked) _world.Peek(_peeked = peek, Seat(false) is var mark ? new Point(mark.X + DotMark.Side / 2, mark.Y + DotMark.Side / 2) : default);
         if (!StoppedLine || !_reading) HideStoppedTip();
         else if (!_warning) ShowStoppedTip(false);
         _world.Speak(Running && Spoken);
+        Hush();
     }
 
     /// <summary>窓を訳せたことがあるか。この窓は閉じてよいと、いま知らせているか。</summary>
@@ -428,11 +537,16 @@ public sealed partial class StagePage
     /// <summary>前に見たときに動いていたか（null は、まだ見ていない）。動き出して、色が流れ込んでいる途中か。</summary>
     bool? _ran;
     bool _filling;
+    /// <summary>起動の印が、色が届くのを待って、まだ四角になりきっていないか。</summary>
+    bool _forming;
+    int _fills;
 
     /// <summary>下の真ん中に置く。左右の印とは重ねない。</summary>
     void Seat()
     {
-        var at = Snap((_stage.ActualWidth - _cue.Width) / 2, _stage.ActualHeight - (Foot + _cue.Height) / 2);
+        // 窓の縁より文に近い側へ、少しだけ上げる（文の続きとして目に入り、縁に張り付いて見えない）
+        var lift = Math.Clamp(_stage.ActualHeight * 0.045, 8, 22);
+        var at = Snap((_stage.ActualWidth - _cue.Width) / 2, _stage.ActualHeight - (Foot + _cue.Height) / 2 - lift);
         _cue.Margin = new Thickness(Math.Max(0, at.X), Math.Max(0, at.Y), 0, 0);
         _power.Width = Math.Max(Edge + DotMark.Side + 8, _cue.IsHitTestVisible ? Math.Min(at.X - 4, _stage.ActualWidth * 0.5) : Math.Max(160, _stage.ActualWidth * 0.5)); // 左下は、広い所を押しても効く
     }
@@ -446,6 +560,7 @@ public sealed partial class StagePage
         Cue.Kinds.Trouble when Locked(Live.Str(Live.Settings, "engine", "deepl")) == true => (Named(Turns, Live.Str(Live.Settings, "engine", "deepl")), "API キーが要る", null),
         Cue.Kinds.Trouble => (Named(Turns, Live.Str(Live.Settings, "engine", "deepl")), "使えない", Short(Live.Str(Status, "message", ""))),
         Cue.Kinds.Failed => ("起動できない", null, Short(Failed ?? "")),
+        Cue.Kinds.Run => ("起動中", null, null),
         _ => ("", null, null),
     };
 

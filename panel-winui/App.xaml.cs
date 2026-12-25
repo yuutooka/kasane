@@ -78,6 +78,7 @@ public partial class App : Application
         if (_neo is null)
         {
             _neo = new NeoWindow(size, MainWindow.TestScreenAt());
+            _neo.Paneled += OpenPanel;
             _neo.AppWindow.Closing += (window, e) =>
             {
                 e.Cancel = true;
@@ -101,7 +102,7 @@ public partial class App : Application
     /// <summary>呼び出す前に使っていた窓。</summary>
     nint _before;
 
-    /// <summary>キーで呼び出す・しまう。wide は、中まで開く（手前に出ているときは、中を開く・1 つ手前へ戻る）。</summary>
+    /// <summary>キーで呼び出す・しまう。wide は、中まで開く（手前に出ているときは、広げる・縮める）。</summary>
     void Call(bool wide)
     {
         var testing = MainWindow.TestScreenAt() is not null;
@@ -130,6 +131,18 @@ public partial class App : Application
     static extern bool IsWindowVisible(nint window);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool IsIconic(nint window);
+
+    /// <summary>前のパネルを開く。もう開いていれば、見ていた頁のまま前に出す。</summary>
+    void OpenPanel()
+    {
+        if (_window is null)
+        {
+            OpenPage("home");
+            return;
+        }
+        if (_window.AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter { State: Microsoft.UI.Windowing.OverlappedPresenterState.Minimized } presenter) presenter.Restore(false);
+        _window.Activate();
+    }
 
     OverlayWindow? _overlay;
 

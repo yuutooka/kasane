@@ -806,10 +806,10 @@ public static class Prefs
         set => Change(p => p["neo"] = new JsonArray([.. value.Select(v => (JsonNode)v)]));
     }
 
-    /// <summary>黒い窓を、キーで呼び出すか（標準は切: どのアプリの上でも効くキーなので、入れたときだけ取る）。</summary>
+    /// <summary>黒い窓を、キーで呼び出すか（標準は入。「試作中のものを表示」を入れたときだけ、どのアプリの上でも効くキーを取る）。</summary>
     public static bool NeoCall
     {
-        get => Live.Bool(Read(), "neo_call", false);
+        get => Live.Bool(Read(), "neo_call", true);
         set => Change(p => p["neo_call"] = value);
     }
 
@@ -818,6 +818,39 @@ public static class Prefs
     {
         get => Live.Str(Read(), "neo_key", "Ctrl + Alt + K");
         set => Change(p => p["neo_key"] = value);
+    }
+
+    /// <summary>黒い窓の、訳し始めの動き（Controls/Onset.cs の Ways）。</summary>
+    public static string NeoStart
+    {
+        get => Live.Str(Read(), "neo_start", "bloom");
+        set
+        {
+            Change(p => p["neo_start"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>中を見る場面で、段の名前の札が、矢印の左右に付いてくるか（切なら、段ごとに決まった場所）。</summary>
+    public static bool NeoFollow
+    {
+        get => Live.Bool(Read(), "neo_follow", true);
+        set
+        {
+            Change(p => p["neo_follow"] = value);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>止まっている間は、黒い窓の最初の画面のどこを押しても起動するか（標準は入。題名の帯と、右下の「中を見る」は除く）。</summary>
+    public static bool NeoPress
+    {
+        get => Live.Bool(Read(), "neo_press", true);
+        set
+        {
+            Change(p => p["neo_press"] = value);
+            Changed?.Invoke();
+        }
     }
 
     /// <summary>黒い窓を、いつもほかの窓の手前に置くか（標準は切）。</summary>

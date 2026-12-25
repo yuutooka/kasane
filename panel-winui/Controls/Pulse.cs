@@ -21,6 +21,9 @@ public static class Pulse
     /// <summary>窓が手前にあって、動いてよいか。手前に来たら Woke が鳴る。省電力の間も、指したときに見せる動きは止めない。</summary>
     public static bool Awake => _on;
     public static event Action? Woke;
+    /// <summary>時計が進むたびに（1 秒に Beats 回）。引数は、いまの時刻（At の S と同じ）。</summary>
+    public static event Action<double>? Beat;
+    public static double Now => _now;
 
     public static CompositionPropertySet At
     {
@@ -29,6 +32,7 @@ public static class Pulse
             if (_at is not null) return _at;
             _at = Tilt.Compositor.CreatePropertySet();
             _at.InsertScalar("S", (float)_now);
+            _at.InsertScalar("Go", (float)_rate);
             return _at;
         }
     }
@@ -82,6 +86,8 @@ public static class Pulse
         _rate = Math.Clamp(_rate + (Moving ? past : -past), 0, 1);
         _now = (_now + past * _rate) % 3600;
         At.InsertScalar("S", (float)_now);
+        At.InsertScalar("Go", (float)_rate); // 進む速さ（0〜1）。止まると途中の姿が残る物を、一緒に消すのに使う
+        Beat?.Invoke(_now);
         if (_rate <= 0 && !Moving) _turn!.Stop();
     }
 }

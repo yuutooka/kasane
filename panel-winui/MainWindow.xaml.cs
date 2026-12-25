@@ -45,12 +45,8 @@ public sealed partial class MainWindow : Window
         // 確かめる用: --style standard|paper|acrylic、--mode system|light|dark（指定すると、選んだものとして残る）
         if (Arg("--style") is { } style && Enum.TryParse<LookStyle>(style, true, out var st)) Look.Set(st);
         if (Arg("--mode") is { } mode && Enum.TryParse<LookMode>(mode, true, out var md)) Look.Set(md);
-        // 試作中の頁は、開発者向けの頁で入れたときだけ
-        void ShowTrials() => LabItem.Visibility = Prefs.Trials ? Visibility.Visible : Visibility.Collapsed;
-        ShowTrials();
-        Prefs.Changed += ShowTrials;
         var page = Arg("--page") ?? "home";
-        Go(page == "lab" && !Prefs.Trials ? "home" : page);
+        Go(page);
         // 左の列は、前に閉じたときのまま（開いているか、アイコンだけか）。NavigationView は最初の配置で列を開くので、
         // 読み込みが済んでから戻し、それまでの開け閉めは残さない
         Nav.Loaded += (_, _) => DispatcherQueue.TryEnqueue(() =>

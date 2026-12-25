@@ -65,9 +65,6 @@
                 <NavigationViewItem Content="開発者向け" Tag="developer">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE943;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Name="LabItem" Content="表現の試し" Tag="lab" Visibility="Collapsed">
-                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE790;" /></NavigationViewItem.Icon>
-                </NavigationViewItem>
             </NavigationView.MenuItems>
             <!-- 下の状態: どの頁からも、押すと起動できる（動いているときは「停止」を選ぶメニュー）。印は、停止中が ▶、動いているときは点 -->
             <NavigationView.FooterMenuItems>
@@ -94,7 +91,6 @@
                 <pages:RecognitionPage x:Name="RecognitionPage" Tag="recognition" Visibility="Collapsed" />
                 <pages:LearningPage x:Name="LearningPage" Tag="learning" Visibility="Collapsed" />
                 <pages:DeveloperPage x:Name="DeveloperPage" Tag="developer" Visibility="Collapsed" />
-                <pages:LabPage x:Name="LabPage" Tag="lab" Visibility="Collapsed" />
             </Grid>
         </NavigationView>
     </Grid>

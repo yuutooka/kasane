@@ -80,13 +80,17 @@ public sealed partial class StagePage
 
     Zones ChoicesOf(Scene scene)
     {
-        if (_choices.TryGetValue(scene, out var choices)) return choices;
+        if (_choices.TryGetValue(scene, out var choices))
+        {
+            if (choices != _stale) return choices;
+            Shed(scene, choices);
+        }
         var key = scene switch { Scene.Ground => "shape", Scene.Text => "mode", Scene.Read => "source_lang", _ => "engine" };
         choices = scene switch
         {
             Scene.Screen => new Zones(_set, _cells, Screens, Board.Fours, many: true, make: (choice, i) => choice.Id switch { "follow" => new Follow(_set, i), "rub" => new Rub(_set, i), "capture" => new Capture(_set, i), _ => new Private(_set, i) }) { Now = id => (id == "rub" ? Early : null, null) }, // 入れてあるかは、色と印で分かる
             Scene.Ground => new Zones(_set, _cells, Shapes) { SelectionOnly = true },
-            Scene.Text => new Zones(_set, _cells, Modes),
+            Scene.Text => new Zones(_set, _cells, Modes) { Quiet = true },
             Scene.Read => new Zones(_set, _cells, Tongues, Board.Columns, make: (choice, _) => new Speech(_set, choice.Id == "auto" ? ["en", "ko", "zh-Hans", "zh-Hant"] : [choice.Id])) { Now = TongueNow },
             _ => new Zones(_set, _cells, Turns, Board.Route, way: WayOf) { Now = EngineNow, Locked = Locked },
         };
@@ -194,21 +198,39 @@ public sealed partial class StagePage
         if (Trial) Obey(Live.Str(Live.Settings, "engine", "deepl"));
         var windows = Covered.Length;
         var before = _pointed is { } on ? _values.GetValueOrDefault(on) : null;
-        _power.Show(Running || Starting, Starting || Stopping);
+        var begun = Running && _ran == false && _scene == Scene.Home;
+        // 動き出した: 「RUN」の点が文に入り、文から色が流れ出す。起動の印は、色がそこへ届いたときに四角になりきる
+        if (begun && _cue.Kind == Cue.Kinds.Run) _world.Drink([.. _cue.Dots.Select(p => new Point(p.X + _cue.Margin.Left, p.Y + _cue.Margin.Top))]);
+        if (!Running) _forming = false;
+        else if (begun && Motion.On && Herald) _forming = true;
+        _power.Show(Running || Starting, Starting || Stopping || _forming);
         _power.Name(Starting ? "kasane を起動しています" : Stopping ? "kasane を終了しています" : Running ? "kasane を停止" : "kasane を起動");
-        _world.Power(Running, Spoken);
+        // 停止を頼んでも、本当に終わるまでは、絵は動いているまま（少しずつ引きながら待つ）
+        _world.Power(Running || Stopping && _world.Lit, Spoken);
+        _world.Yield(Stopping);
+        _world.Strain((Starting || Stopping) && _scene == Scene.Home);
         Count(windows);
         _world.Wake(Starting);
         Linger();
-        // 色が画面を満たしてから、次にすることを出す
-        if (Running && _ran == false && _scene == Scene.Home)
+        // 色が下まで届いてから、次にすることを出す
+        if (begun)
         {
+            var turn = ++_fills;
             _filling = true;
-            Motion.After(1150, () =>
+            var (wide, tall) = (_stage.ActualWidth, _stage.ActualHeight);
+            Motion.After(Math.Max(300, Herald ? _world.Arrive(new Point(wide / 2, tall - Foot / 2)) + 120 : 1150), () =>
             {
+                if (turn != _fills) return;
                 _filling = false;
                 Guide();
             });
+            if (_forming)
+                Motion.After(_world.Arrive(new Point(Edge + DotMark.Side / 2, tall - Foot / 2)), () =>
+                {
+                    if (turn != _fills || !_forming) return;
+                    _forming = false;
+                    _power.Show(true);
+                });
         }
         _ran = Running;
         Guide();
@@ -223,6 +245,7 @@ public sealed partial class StagePage
         Name(Lane.Turn, Named(Turns, Live.Str(Status, "engine", picked)));
         Name(Lane.Ground, Named(Shapes, shape));
         Name(Lane.Text, Named(Modes, mode));
+        Retell(shape, light, strength);
         _world.Shape(shape, light, strength);
         foreach (var choices in _choices.Values) choices.Dress(shape, light, strength);
         foreach (var (scene, value) in new[] { (Scene.Ground, shape), (Scene.Text, mode), (Scene.Turn, picked), (Scene.Read, Live.Str(Live.Settings, "source_lang", "en")) })

@@ -1,3 +1,4 @@
+using Kasane.Panel.Controls;
 using Kasane.Panel.Services;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
@@ -7,7 +8,7 @@ using Windows.UI.Core;
 
 namespace Kasane.Panel.Pages;
 
-/// <summary>開発者向けの頁の「黒い窓」: 開く・常に手前・キーで呼び出す・呼び出すキーの置き替え。</summary>
+/// <summary>開発者向けの頁の「neo の設定」: 開く・常に手前・画面を押して起動・訳し始めの動き・キーで呼び出す・呼び出すキーの置き替え。</summary>
 public sealed partial class DeveloperPage
 {
     /// <summary>新しいキーを押してもらっている間。</summary>
@@ -24,8 +25,22 @@ public sealed partial class DeveloperPage
         Shown();
         Trials.Toggled += (_, _) => Shortcut.Listen();
         NeoOpen.Click += (_, _) => ((App)Application.Current).OpenNeo();
+        NeoPress.IsOn = Prefs.NeoPress;
+        NeoPress.Toggled += (_, _) => Prefs.NeoPress = NeoPress.IsOn;
+        void Follow() => NeoFollow.IsOn = Prefs.NeoFollow;
+        Prefs.Changed += Follow; // 窓の中（N キー）でも替えられる
+        Follow();
+        NeoFollow.Toggled += (_, _) => { if (NeoFollow.IsOn != Prefs.NeoFollow) Prefs.NeoFollow = NeoFollow.IsOn; };
         NeoTop.IsOn = Prefs.NeoTop;
         NeoTop.Toggled += (_, _) => Prefs.NeoTop = NeoTop.IsOn;
+        foreach (var (_, label) in Onset.Ways) NeoStart.Items.Add(label);
+        void Start() => NeoStart.SelectedIndex = Math.Max(0, Array.FindIndex(Onset.Ways, w => w.Name == Prefs.NeoStart));
+        Prefs.Changed += Start; // 窓の中（S キー）でも替えられる
+        Start();
+        NeoStart.SelectionChanged += (_, _) =>
+        {
+            if (NeoStart.SelectedIndex >= 0 && Onset.Ways[NeoStart.SelectedIndex].Name is var way && way != Prefs.NeoStart) Prefs.NeoStart = way;
+        };
         NeoCall.IsOn = Prefs.NeoCall;
         NeoCall.Toggled += (_, _) =>
         {
@@ -77,7 +92,7 @@ public sealed partial class DeveloperPage
         AutomationProperties.SetName(NeoKey, _asking ? "呼び出すキー: キーを押してください" : $"呼び出すキー: {key}。押すと替えられます");
         NeoKeyRow.Description = told
             ?? (Shortcut.Refused is { } refused ? $"{refused} は、ほかのアプリか、もう 1 つのパネルが使っています。別のキーにしてください。"
-                : Shortcut.WideKey is { } wide ? $"もう一度押すと、しまいます。{wide} では、中まで開きます。"
+                : Shortcut.WideKey is { } wide ? $"もう一度押すと、しまいます。{wide} では、広げる・縮めるを切り替えます。"
                 : "もう一度押すと、しまいます。");
     }
 }

@@ -78,18 +78,40 @@ public sealed class Camera
         ElementCompositionPreview.GetElementVisual(element).StartAnimation("TransformMatrix", view);
     }
 
+    /// <summary>
+    /// 軽く傾いて戻る: peak まで振れて、home を少しだけ行き過ぎてから収まる。peak が null なら、こらえていた姿 held から、ふっと抜ける。
+    /// </summary>
+    public void Swing(Shot? peak, Shot home, double ms, Shot? held = null)
+    {
+        Shot = home;
+        var away = peak ?? held ?? home;
+        var past = home with { Zoom = home.Zoom - (away.Zoom - home.Zoom) * 0.16f, Lean = home.Lean - (away.Lean - home.Lean) * 0.16f, Turn = home.Turn - (away.Turn - home.Turn) * 0.16f };
+        var (soft, sway) = (Bend(0.2f, 0.7f, 0.3f, 1), Bend(0.45f, 0, 0.45f, 1));
+        Play(ms, 0, peak is { } p ? [(0.24f, p, soft), (0.62f, past, sway), (1, home, sway)] : [(0.44f, past, Bend(0.5f, 0, 0.3f, 1)), (1, home, sway)]);
+    }
+
+    /// <summary>こらえながら 1 押し: to まで押し込んで、back まで少し戻される。Shot（向かっている先）は変えない。</summary>
+    public void Shove(Shot to, Shot back, double ms) => Play(ms, 0, [(0.5f, to, Bend(0.15f, 0.8f, 0.3f, 1)), (1, back, Bend(0.4f, 0, 0.6f, 1))]);
+
+    CompositionEasingFunction Bend(float a, float b, float c, float d) => _compositor.CreateCubicBezierEasingFunction(new Vector2(a, b), new Vector2(c, d));
+
     public void Go(Shot to, double ms = Ms, double delay = 0)
     {
         Shot = to;
-        const float degree = MathF.PI / 180;
-        Move("Focus", _compositor.CreateVector3KeyFrameAnimation(), a => a.InsertKeyFrame(1, to.Focus, _ease));
-        Move("Anchor", _compositor.CreateVector2KeyFrameAnimation(), a => a.InsertKeyFrame(1, to.Anchor, _ease));
-        foreach (var (name, value) in new[] { ("Zoom", to.Zoom), ("Lean", to.Lean * degree), ("Turn", to.Turn * degree), ("Rise", to.Rise), ("Cut", to.Cut) })
-            Move(name, _compositor.CreateScalarKeyFrameAnimation(), a => a.InsertKeyFrame(1, value, _ease));
+        Play(ms, delay, [(1, to, _ease)]);
+    }
 
-        void Move<T>(string name, T animation, Action<T> key) where T : KeyFrameAnimation
+    void Play(double ms, double delay, (float At, Shot To, CompositionEasingFunction Ease)[] keys)
+    {
+        const float degree = MathF.PI / 180;
+        Move("Focus", _compositor.CreateVector3KeyFrameAnimation(), (a, at, to, ease) => a.InsertKeyFrame(at, to.Focus, ease));
+        Move("Anchor", _compositor.CreateVector2KeyFrameAnimation(), (a, at, to, ease) => a.InsertKeyFrame(at, to.Anchor, ease));
+        foreach (var (name, value) in new (string, Func<Shot, float>)[] { ("Zoom", s => s.Zoom), ("Lean", s => s.Lean * degree), ("Turn", s => s.Turn * degree), ("Rise", s => s.Rise), ("Cut", s => s.Cut) })
+            Move(name, _compositor.CreateScalarKeyFrameAnimation(), (a, at, to, ease) => a.InsertKeyFrame(at, value(to), ease));
+
+        void Move<T>(string name, T animation, Action<T, float, Shot, CompositionEasingFunction> key) where T : KeyFrameAnimation
         {
-            key(animation);
+            foreach (var (at, to, ease) in keys) key(animation, at, to, ease);
             animation.Duration = TimeSpan.FromMilliseconds(Motion.On ? Math.Max(1, ms) : 1);
             animation.DelayTime = TimeSpan.FromMilliseconds(Motion.On ? delay : 0);
             At.StartAnimation(name, animation);
@@ -105,20 +127,31 @@ public static class Motion
     static readonly bool Off = Environment.GetEnvironmentVariable("KASANE_STAGE_MOTION") == "off";
     public static bool On => !Off && System.AnimationsEnabled;
 
-    static readonly HashSet<DispatcherQueueTimer> Waiting = [];
+    static readonly Dictionary<DispatcherQueueTimer, Action> Waiting = [];
+    /// <summary>鳴り終わった時計。使い回す（毎回作ると、片付けられるまでの間に溜まっていく）。</summary>
+    static readonly Stack<DispatcherQueueTimer> Spare = [];
 
     /// <summary>少し待ってから、1 度だけ行う。鳴るまでの間は時計をここで持っておく（どこからも指されていない時計は、途中で片付けられて鳴らないことがある）。
     /// whole は、動きではなく、読むため・様子を見るための長さ（Windows で動きを切っていても縮めない）。</summary>
     public static void After(double ms, Action then, bool whole = false)
     {
-        var timer = DispatcherQueue.GetForCurrentThread().CreateTimer();
-        (timer.Interval, timer.IsRepeating) = (TimeSpan.FromMilliseconds(On || whole ? Math.Max(1, ms) : 1), false);
-        timer.Tick += (_, _) =>
-        {
-            if (Waiting.Remove(timer)) then();
-        };
-        Waiting.Add(timer);
+        var timer = Spare.Count > 0 ? Spare.Pop() : Fresh();
+        timer.Interval = TimeSpan.FromMilliseconds(On || whole ? Math.Max(1, ms) : 1);
+        Waiting[timer] = then;
         timer.Start();
+
+        static DispatcherQueueTimer Fresh()
+        {
+            var made = DispatcherQueue.GetForCurrentThread().CreateTimer();
+            made.IsRepeating = false;
+            made.Tick += (_, _) =>
+            {
+                if (!Waiting.Remove(made, out var then)) return;
+                try { then(); }
+                finally { Spare.Push(made); }
+            };
+            return made;
+        }
     }
 
     /// <summary>同じ時計で待つ。</summary>

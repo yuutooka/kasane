@@ -124,15 +124,28 @@ public sealed class Cells
         return brush;
     }
 
-    /// <summary>
-    /// 画面の升のうち、中にある所だけの型。inside は、その升が縁から何升だけ内側か（外なら負）。縁では升ごとにばらけ、外へは spill 升ほどのうちに、まばらになりながらこぼれる。
-    /// more を 1 以上にすると、もとの型には無い、縁の升だけの型になる（重ねて濃さを変えると、縁がゆらぐ）。
-    /// </summary>
-    public LoadedImageSurface Patch(Func<float, float, float> inside, float spill, int more = 0)
-    {
-        return Stencil(Across, Rows, (x, y) => inside(x + 0.5f, y + 0.5f) is var d && (more == 0 ? In(d, x, y, 0) : !In(d, x, y, 0) && In(d + spill * 0.35f, x, y, more)));
+    /// <summary>縁から d 升だけ内側の升が、列の形に入っているか。</summary>
+    public static bool In(float d, float spill, int x, int y, int grain) => Over(d, spill, x, y, grain) > 0;
 
-        bool In(float d, int x, int y, int seed) => (d > 0 ? 0.52f + d / spill / 1.3f : 0.52f * MathF.Exp(d / spill)) > Scatter(x + 900 + seed * 131, y + 700 + seed * 57);
+    /// <summary>その升が、型に入るまでの余り（正なら入っている）。grain を替えると、縁のばらけ方が替わる。</summary>
+    public static float Over(float d, float spill, int x, int y, int grain) => Odds(d, spill) - Toss(x, y, grain);
+
+    /// <summary>縁から d 升だけ内側の升が、型に入る見込み（1 以上なら、必ず入る）。</summary>
+    public static float Odds(float d, float spill) => d > 0 ? 0.52f + d / spill / 1.3f : 0.52f * MathF.Exp(d / spill);
+
+    /// <summary>その升の出目（0〜1）。見込みより小さければ、型に入る。</summary>
+    public static float Toss(int x, int y, int grain) => Scatter(x + 900 + grain % 4096 * 13, y + 700 + grain % 61 * 29);
+
+    /// <summary>縁に沿った、ゆるいうねり（-1〜1）。grain ごとに違う形になる。</summary>
+    public static float Wander(float along, int grain)
+    {
+        float Wave(float every, int salt)
+        {
+            var (i, k) = ((int)MathF.Floor(along / every), along / every - MathF.Floor(along / every));
+            k = k * k * (3 - 2 * k);
+            return Dice(i + 500, grain, salt) * (1 - k) + Dice(i + 501, grain, salt) * k;
+        }
+        return (Wave(15, 71) * 0.62f + Wave(5.3f, 73) * 0.38f) * 2 - 1;
     }
 
     /// <summary>

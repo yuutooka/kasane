@@ -21,6 +21,8 @@ sealed class Stain
     readonly SpriteVisual? _toneLayer;
     readonly float[] _start, _dry, _thin, _v, _s, _luck;
     readonly byte[] _into;
+    /// <summary>早く乾いて、灰色も残さない升（ほかの絵に色を渡した縁の続き）。</summary>
+    readonly bool[] _brief;
     readonly bool _paint;
     float _now, _fade = 0.24f;
     bool _running, _greyed;
@@ -37,6 +39,7 @@ sealed class Stain
         (_across, _rows) = (cells.Across, cells.Rows);
         var count = _across * _rows;
         (_start, _dry, _thin, _v, _s, _luck, _into) = (new float[count], new float[count], new float[count], new float[count], new float[count], new float[count], new byte[count]);
+        _brief = new bool[count];
         for (var i = 0; i < count; i++) _luck[i] = Cells.Scatter(i % _across, i / _across);
         var (grid, screen) = (new Vector2(_across, _rows) * cells.Size, new Vector2((float)set.Screen.Width, (float)set.Screen.Height));
         if (!paint) _tone = new Water.Film();
@@ -97,15 +100,58 @@ sealed class Stain
         catch (Exception error) { System.Diagnostics.Debug.WriteLine(error); }
     }
 
+    /// <summary>もう見せない: 作った 2 枚を手放す（片付けを待つと、言語を替えるたびに 10 MB ほど残る）。</summary>
+    public void Forget()
+    {
+        _paintVersion++;
+        _pair?.Colour.Dispose();
+        _pair?.Grey.Dispose();
+        _pair = null;
+    }
+
+    /// <summary>その升の、いま見えている色の濃さ（0〜1）。</summary>
+    public float At(int x, int y) => x < 0 || y < 0 || x >= _across || y >= _rows ? 0 : Math.Clamp(_v[y * _across + x], 0, 1);
+
+    /// <summary>四角（升）の中の色を、ほかの絵に渡して、すぐに消す。これから付くはずだった色も付けない。</summary>
+    public void Give(int left, int top, int right, int bottom)
+    {
+        for (var y = Math.Max(0, top); y < Math.Min(_rows, bottom); y++)
+            for (var x = Math.Max(0, left); x < Math.Min(_across, right); x++)
+            {
+                var i = y * _across + x;
+                (_v[i], _s[i], _start[i], _dry[i], _thin[i]) = (0, 0, Never, -1, -1);
+            }
+        _greyed = true;
+        Write();
+    }
+
+    /// <summary>
+    /// 四角（升）の左右の外に続いている色を、その縁の側から先に、ばらけながら乾かす。中の色だけを Give で渡すと、残った色の縁が、まっすぐ切れて見えるため。
+    /// </summary>
+    public void Loosen(int left, int right)
+    {
+        for (var i = 0; i < _v.Length; i++)
+        {
+            var x = i % _across;
+            var far = x < left ? left - 1 - x : x >= right ? x - right : -1;
+            if (far < 0 || _v[i] <= 0 && _start[i] == Never) continue;
+            var when = _now + far * 0.013f + _luck[i] * 0.16f;
+            if (_dry[i] <= when) continue;
+            (_dry[i], _brief[i]) = (when, true);
+        }
+        Run();
+    }
+
     /// <summary>すぐに、何も無い所へ戻す。</summary>
     public void Clear()
     {
+        Array.Clear(_brief);
         Array.Fill(_start, Never);
         Array.Fill(_dry, -1);
         Array.Fill(_thin, -1);
         Array.Clear(_v);
         Array.Clear(_s);
-        _greyed = true; // 前の形を 1 度だけ消す
+        (_held, _greyed) = (false, true); // 前の形を 1 度だけ消す
         Write();
         _baseLayer.IsVisible = _colourLayer.IsVisible = false;
     }
@@ -138,6 +184,7 @@ sealed class Stain
                     if (far >= wide) continue;
                     var out_ = Math.Clamp((far - core) / (wide - core), 0, 1);
                     var when = _now + (out_ > 0 ? -late * MathF.Log(1 - out_ * 0.94f) : 0);
+                    _brief[i] = false;
                     if (_v[i] <= 0 && _now > _dry[i] || when < _start[i]) _start[i] = when;
                     if (_dry[i] < Never) _dry[i] = Math.Max(_dry[i], when + linger * (0.42f * (1 - out_) + 0.12f + 0.3f * _luck[i]));
                 }
@@ -157,7 +204,7 @@ sealed class Stain
             var (x, y) = (i % _across, i / _across);
             if (!covered(x, y)) continue;
             var far = Math.Min(1, new Vector2(x - at.X, y - at.Y).Length() / span * 1.6f);
-            (_v[i], _s[i], _start[i]) = (1, 0, Never);
+            (_v[i], _s[i], _start[i], _brief[i]) = (1, 0, Never, false);
             _dry[i] = _now + linger * (0.1f + 0.45f * (1 - far) + 0.35f * _luck[i]);
         }
         _colourLayer.IsVisible = true; // 重ねた絵を外すコマに、間に合わせる
@@ -167,59 +214,98 @@ sealed class Stain
 
     // ---- 止まっている文を指したとき ----
 
-    /// <summary>先に色が届いた所から、広がりを止めずに無彩色に移る。指している間は絵の濃さを保つ。</summary>
-    public void Pour(byte[] turns, int upto, float seconds)
+    /// <summary>縁で寄せ返す升と、その段（upto との差）。指している間だけ動かす。</summary>
+    readonly List<(int At, float Off)> _shore = [];
+    bool _held;
+    float _calm, _drain = 1, _thinning = 1;
+
+    float Far(int i, Vector2 from) => new Vector2(i % _across + 0.5f - from.X, (i / _across + 0.5f - from.Y) * 1.3f).Length();
+
+    /// <summary>
+    /// 指した所（from、升）から文の端へ色が広がり、届いた順に、同じ波で色だけが抜ける。turns が upto 以下の升まで出す。
+    /// 広がりきったら、指している間は縁がゆっくり寄せて返す。
+    /// </summary>
+    public void Pour(byte[] turns, int upto, Vector2 from)
     {
         if (turns.Length != _v.Length) return;
+        var pace = Tempo.Now;
+        var far = 1f;
+        _shore.Clear();
         for (var i = 0; i < _v.Length; i++)
         {
-            if (turns[i] > upto) continue;
-            // はじめは速く、だんだんゆっくり
-            var part = 1 - MathF.Pow(1 - Math.Max(0, turns[i] - 1) / (float)upto, 0.62f);
-            var arrive = _now + seconds * part * (0.94f + 0.12f * _luck[i]);
+            if (turns[i] <= upto) far = MathF.Max(far, Far(i, from));
+            if (Math.Abs(turns[i] - upto) <= 2) _shore.Add((i, turns[i] - upto));
+        }
+        for (var i = 0; i < _v.Length; i++)
+        {
+            if (turns[i] > upto)
+            {
+                if (turns[i] <= upto + 2) (_start[i], _dry[i], _thin[i]) = (Never, -1, Never);
+                continue;
+            }
+            // 横へは波、縦へは、字の所から少し遅れてしみ出す
+            var low = Math.Max(0, turns[i] - 1) / (float)upto;
+            var arrive = _now + pace.Spread * (0.62f * Tempo.Reach(Far(i, from) / far) + 0.3f * Tempo.Reach(low) + 0.08f * _luck[i]);
             _start[i] = _v[i] < 1 ? arrive : Never;
-            _dry[i] = arrive + 0.56f + 0.12f * _luck[i];
+            _dry[i] = arrive + pace.Hold + 0.15f * _luck[i];
             _thin[i] = Never;
         }
+        (_held, _drain, _calm) = (true, pace.Fade, _now + pace.Spread + pace.Hold + pace.Fade * 0.5f);
         Run();
     }
 
-    /// <summary>離したら残った色を抜き、灰色の絵を上から透かして床の点に戻す。</summary>
-    public void ReleasePaint()
+    /// <summary>離したら、遠い所から順に引いて、最後にいた所（from、升）で点に戻る。</summary>
+    public void ReleasePaint(Vector2 from)
     {
-        var (top, low) = (_rows, 0);
-        for (var i = 0; i < _v.Length; i++)
-            if (_s[i] > 0) (top, low) = (Math.Min(top, i / _across), Math.Max(low, i / _across));
+        var (leave, far) = (Tempo.Now.Leave, 1f);
+        for (var i = 0; i < _v.Length; i++) if (_s[i] > 0) far = MathF.Max(far, Far(i, from));
         for (var i = 0; i < _v.Length; i++)
         {
             _start[i] = Never;
-            if (_s[i] <= 0) continue;
-            var y = (i / _across - top) / (float)Math.Max(1, low - top);
-            var delay = 0.72f * y + 0.18f * _luck[i];
-            _dry[i] = Math.Min(_dry[i], _now + 0.55f * delay);
-            _thin[i] = Math.Min(_thin[i], Math.Max(_now + 0.23f, _dry[i] + Desaturate + 0.18f) + 0.42f * delay);
+            if (_s[i] <= 0)
+            {
+                (_dry[i], _thin[i]) = (-1, -1);
+                continue;
+            }
+            var delay = leave * (0.44f * (1 - Tempo.Reach(Far(i, from) / far)) + 0.1f * _luck[i]);
+            _dry[i] = Math.Min(_dry[i], _now + 0.5f * delay);
+            _thin[i] = _now + delay + (_v[i] > 0 ? 0.1f * leave : 0);
         }
+        (_held, _drain, _thinning) = (false, leave * 0.4f, leave * 0.5f);
         Run();
     }
-
-    const float Desaturate = 0.84f;
 
     // v は色の量、s は絵全体の濃さ。指し直したら現在の濃さから色を戻す。
     bool PaintStep(int i, float seconds, ref float v, ref float s)
     {
         if (_now >= _dry[i])
         {
-            v = Math.Max(0, v - seconds / Desaturate);
-            if (_now >= _thin[i]) s = Math.Max(0, s - seconds / 0.95f);
+            if (_now >= _thin[i]) s = Math.Max(0, s - seconds / _thinning);
+            v = Math.Min(s, Math.Max(0, v - seconds / _drain));
             return v > 0 || s > 0 && _thin[i] < Never;
         }
         if (_now >= _start[i])
         {
-            v = Math.Min(1, v + seconds / 0.32f);
+            v = Math.Min(1, v + seconds / 0.38f);
             s = Math.Max(s, v);
             if (v >= 1) _start[i] = Never;
         }
         return _start[i] < Never || _dry[i] < Never;
+    }
+
+    /// <summary>縁の寄せ返し。</summary>
+    void Lap(float seconds)
+    {
+        if (_now < _calm) return;
+        var grow = Math.Min(1, (_now - _calm) / 1.2f);
+        foreach (var (i, off) in _shore)
+        {
+            var (x, y) = (i % _across, i / _across);
+            var edge = grow * (1.5f * MathF.Sin(_now * 1.7f + x * 0.07f) + 0.8f * MathF.Sin(_now * 1.1f - x * 0.19f + y * 0.3f)) + 0.5f - off + (_luck[i] - 0.5f) * 0.8f;
+            _s[i] += (Math.Clamp(edge, 0, 1) - _s[i]) * Math.Min(1, seconds * 3.2f);
+            if (_s[i] < 0.004f) _s[i] = 0;
+            _v[i] = Math.Min(_v[i], _s[i]);
+        }
     }
 
     // ---- 1 こまずつ ----
@@ -227,7 +313,8 @@ sealed class Stain
     bool Step(float seconds)
     {
         _now += seconds;
-        var (live, colour, grey) = (false, false, false);
+        var (live, colour, grey) = (_held, false, false);
+        if (_held) Lap(seconds);
         for (var i = 0; i < _v.Length; i++)
         {
             var (v, s) = (_v[i], _s[i]);
@@ -244,7 +331,7 @@ sealed class Stain
             {
                 if (v > 0)
                 {
-                    v = Math.Max(0, v - seconds / _fade);
+                    v = Math.Max(0, v - seconds / (_brief[i] ? 0.26f : _fade));
                     s = Math.Max(s, 1 - v);
                     live = true;
                 }
@@ -261,7 +348,7 @@ sealed class Stain
             if (v >= 1) s = 0;
             else if (s > 0 && v <= 0)
             {
-                s = Math.Max(0, s - seconds / (0.9f + 1.1f * _luck[i]));
+                s = Math.Max(0, s - seconds / ((0.9f + 1.1f * _luck[i]) * (_brief[i] ? 0.3f : 1)));
                 live |= s > 0;
             }
             (_v[i], _s[i]) = (v, s);

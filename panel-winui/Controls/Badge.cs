@@ -30,7 +30,7 @@ public sealed partial class Badge : Button
     {
         (MinWidth, MinHeight, Padding, BorderThickness, Height) = (0, 0, new Thickness(0), new Thickness(0), 40);
         (UseSystemFocusVisuals, FocusVisualMargin) = (true, new Thickness(3));
-        (HorizontalAlignment, VerticalAlignment, Visibility) = (HorizontalAlignment.Left, VerticalAlignment.Center, Visibility.Collapsed);
+        (HorizontalAlignment, VerticalAlignment) = (HorizontalAlignment.Left, VerticalAlignment.Center);
         Template = (ControlTemplate)XamlReader.Load("<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Button'><Grid Background='#01000000'><ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center' /></Grid></ControlTemplate>");
         ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.Hand);
         Content = _room;

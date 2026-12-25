@@ -19,10 +19,14 @@ namespace Kasane.Panel.Controls;
 /// </summary>
 public sealed partial class Cue : Button
 {
-    public enum Kinds { None, Keys, Windows, Wait, Trouble, Failed }
+    public enum Kinds { None, Run, Keys, Windows, Wait, Trouble, Failed }
 
-    /// <summary>点の間。</summary>
-    const double Pitch = 3;
+    /// <summary>「RUN」の字が、左から灯りきるまでの長さ（ms）。</summary>
+    public const double Lighting = 380;
+
+    /// <summary>点の間。どの拡大率でも画面の画素で割り切れるようにする（点がにじまない）。</summary>
+    double Pitch => Math.Round(2.4 * Scale) / Scale;
+    double Scale => XamlRoot?.RasterizationScale ?? 1;
     static readonly string[] Chord = ["CTRL", "ALT", "T"];
 
     /// <summary>キー 1 つ: 全体、本当に押したときの白い面と字、ふだんの字と枠、見本で押すときに左から灯る字と枠。</summary>
@@ -31,7 +35,7 @@ public sealed partial class Cue : Button
     readonly Canvas _room = new();
     readonly List<Key> _keys = [];
     readonly List<Badge.Rows> _windows = [];
-    (Kinds, string, bool, double) _now;
+    (Kinds, string, bool, double, double) _now;
     bool _near, _keyed;
 
     public Kinds Kind => _now.Item1;
@@ -67,7 +71,7 @@ public sealed partial class Cue : Button
     /// <summary>見せる物を決める。word は翻訳エンジンの名前（点の字にする）か、訳している窓の数、locked は API キーが無いか、wide は使える幅。</summary>
     public void Set(Kinds kind, string word = "", bool locked = false, double wide = 400)
     {
-        var next = (kind, word, locked, Math.Round(wide));
+        var next = (kind, word, locked, Math.Round(wide), Scale);
         if (_now == next) return;
         _now = next;
         _room.Children.Clear();
@@ -109,6 +113,15 @@ public sealed partial class Cue : Button
                 }
                 (_room.Width, _room.Height) = (x - Pitch * 3, Pitch * 7);
                 break;
+            case Kinds.Run:
+                // 左から灯る。まだ動き出さなければ、光が右へ抜けて、また左から灯るのを繰り返す
+                var (rest, lamp) = (Sign.Spell("RUN", Pitch * 1.25, wide, Neo.Ink), Sign.Spell("RUN", Pitch * 1.25, wide, Neo.Ink));
+                rest.Picture.Opacity = 0.26;
+                foreach (var one in new[] { rest, lamp }) _room.Children.Add(one.Picture);
+                (_room.Width, _room.Height) = (rest.Wide, rest.Tall);
+                dots.AddRange(rest.Dots);
+                ElementCompositionPreview.GetElementVisual(lamp.Picture).Clip = _light = Tilt.Compositor.CreateInsetClip();
+                break;
             case Kinds.Wait:
                 var (dim, lit) = (Sign.Spell(word, Pitch, wide, Neo.Ink), Sign.Spell(word, Pitch, wide, Neo.Ink));
                 dim.Picture.Opacity = 0.3;
@@ -147,6 +160,46 @@ public sealed partial class Cue : Button
         Dots = [.. dots.Select(p => new Point(p.X + dx, p.Y + dy))];
     }
 
+    InsetClip? _light;
+
+    /// <summary>「RUN」の字を灯し始める。</summary>
+    void Light()
+    {
+        if (_light is not { } clip || !Motion.On) return;
+        var (c, wide) = (Tilt.Compositor, (float)_room.Width + 1);
+        var (soft, even) = (c.CreateCubicBezierEasingFunction(new(0.3f, 0.1f), new(0.3f, 1)), c.CreateCubicBezierEasingFunction(new(0.5f, 0), new(0.5f, 1)));
+        var first = c.CreateScalarKeyFrameAnimation();
+        first.InsertKeyFrame(0, wide);
+        first.InsertKeyFrame(1, 0, soft);
+        first.Duration = TimeSpan.FromMilliseconds(Lighting);
+        clip.LeftInset = 0;
+        clip.StartAnimation("RightInset", first);
+        var turn = ++_lights;
+        Motion.After(Lighting + 260, () =>
+        {
+            if (turn != _lights || !_shown || Kind != Kinds.Run) return;
+            var (leave, come) = (c.CreateScalarKeyFrameAnimation(), c.CreateScalarKeyFrameAnimation());
+            // 右へ抜ける（左の端が進む）→ 左から灯る（右の端が開く）→ 少し灯ったまま
+            leave.InsertKeyFrame(0, 0);
+            leave.InsertKeyFrame(0.36f, wide, even);
+            leave.InsertKeyFrame(0.37f, 0, c.CreateStepEasingFunction());
+            leave.InsertKeyFrame(1, 0);
+            come.InsertKeyFrame(0, 0);
+            come.InsertKeyFrame(0.36f, 0);
+            come.InsertKeyFrame(0.361f, wide, c.CreateStepEasingFunction());
+            come.InsertKeyFrame(0.38f, wide);
+            come.InsertKeyFrame(0.76f, 0, soft);
+            come.InsertKeyFrame(1, 0);
+            foreach (var (name, turnOver) in new[] { ("LeftInset", leave), ("RightInset", come) })
+            {
+                (turnOver.Duration, turnOver.IterationBehavior) = (TimeSpan.FromMilliseconds(1500), AnimationIterationBehavior.Forever);
+                clip.StartAnimation(name, turnOver);
+            }
+        });
+    }
+
+    int _lights;
+
     /// <summary>キーを 1 つ置いて、右の端を返す。</summary>
     double Cap(string text, double x, List<Point> dots)
     {
@@ -184,9 +237,10 @@ public sealed partial class Cue : Button
                     Motion.Slide(key.All, "Translation.Y", 0, 300, 90 * i);
                 }
             Visibility = Visibility.Visible;
+            if (!_shown && Kind == Kinds.Run) Light();
         }
         else Point(false);
-        IsHitTestVisible = IsTabStop = on;
+        IsHitTestVisible = IsTabStop = on && Kind != Kinds.Run;
         Fade.To(this, on ? 1 : 0, animate ? on ? 160 : 120 : 1);
         _shown = on;
         if (!on) Motion.After(animate ? 140 : 1, () => { if (!_shown) Visibility = Visibility.Collapsed; });

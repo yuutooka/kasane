@@ -19,12 +19,14 @@ namespace Kasane.Panel;
 /// <summary>
 /// 試作の窓: いまのパネルとは別に、枠・題名の帯・中身を 1 つの画面にした窓。左の並びは無く、画面を押すと中が開き、もう一度押すと閉じる。
 /// ふだんは小さい窓で、中を開くと、左上はそのままに窓ごと右と下へ広がる（同じ絵のカメラが回り込むのと同じ速さで）。閉じると、また小さくたたまれる。
-/// 開発者向けの「試作中のものを表示」を入れたときだけ、表現の試しの頁から開ける。
+/// 開発者向けの「試作中のものを表示」を入れたときだけ、開発者向けの頁の「neo の設定」から開ける。
 /// 確かめる用: --neo で、この窓だけを開く（--size は始まる場面の窓の大きさ、--open は中を開いたときの大きさ。どちらも 幅x高さ。KASANE_TEST_AT の画面に従う）。
 /// </summary>
 public sealed partial class NeoWindow : Window
 {
     public const double BarHeight = 40;
+    /// <summary>題名の帯の右の、最小化・最大化・閉じるの並びに空けておく幅。</summary>
+    const double Buttons = 150;
     const double Left = 24;
 
     readonly TextBlock _name = new() { Foreground = Neo.Ink, FontFamily = Neo.Word, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Margin = new Thickness(Left + 27, 0, 0, 1) };
@@ -62,7 +64,7 @@ public sealed partial class NeoWindow : Window
             Children =
             {
                 new Grid { Width = 19, Height = 19, Margin = new Thickness(Left - 2, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Children = { _back, _middle, _front } },
-                _name, _mark, _page.Badge,
+                _name, _mark, _page.Marks,
             },
         };
         _page.Titled += (name, opened) =>
@@ -74,7 +76,8 @@ public sealed partial class NeoWindow : Window
             var word = new TextBlock { Text = name, FontFamily = _name.FontFamily, FontSize = _name.FontSize };
             word.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
             _mark.Width = Math.Ceiling(Left + 27 + word.DesiredSize.Width + 16);
-            (_page.Badge.Margin, _page.Badge.Visibility) = (new Thickness(_mark.Width - 6, 0, 0, 0), opened ? Visibility.Visible : Visibility.Collapsed);
+            (_page.Marks.Margin, _page.Marks.Visibility) = (new Thickness(_mark.Width - 6, 0, 0, 0), opened ? Visibility.Visible : Visibility.Collapsed);
+            _page.Extras(_deep == 1); // 選ぶ場面では、名前が長くなるので出さない
             AutomationProperties.SetName(_mark, !opened ? "kasane の中を見る" : name == "kasane" ? "はじめの画面へ戻る" : $"{name}を閉じる");
             Spread();
             Reach();
@@ -85,7 +88,12 @@ public sealed partial class NeoWindow : Window
             _on = on;
             Spread();
         };
-        _page.Badge.SizeChanged += (_, _) => Reach();
+        _page.Marks.SizeChanged += (_, _) => Reach();
+        if (_page.Knobs is { } knobs)
+        {
+            knobs.Margin = new Thickness(0, 0, Buttons, 0);
+            bar.Children.Add(knobs);
+        }
         _page.Folded += Fold;
         _root = new Grid
         {
@@ -180,11 +188,18 @@ public sealed partial class NeoWindow : Window
         Live.Sync();
     }
 
+    /// <summary>前のパネルを開く印が押された。</summary>
+    public event Action? Paneled
+    {
+        add => _page.Paneled += value;
+        remove => _page.Paneled -= value;
+    }
+
     /// <summary>中を開いているか。</summary>
     public bool Opened => _wide;
 
-    /// <summary>中を開く。開いているときは、1 つ手前へ戻る。</summary>
-    public void Turn() => _page.Back();
+    /// <summary>広げる（中を開く）・縮める（どの場面からでも、はじめの小さい窓へ戻る）。</summary>
+    public void Turn() => _page.Widen();
 
     // ---- 大きさ: たたんだときと、開いたとき ----
 
@@ -399,7 +414,15 @@ public sealed partial class NeoWindow : Window
     void Reach()
     {
         if (_bar.XamlRoot is not { } root) return;
-        InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, [new RectInt32(0, 0, (int)((_page.Badge.Visibility == Visibility.Visible ? _page.Badge.Margin.Left + _page.Badge.Width : _mark.Width) * root.RasterizationScale), (int)(BarHeight * root.RasterizationScale))]);
+var (left, scale) = (_page.Marks.Visibility == Visibility.Visible ? _page.Marks.Margin.Left + _page.Marks.ActualWidth : _mark.Width, root.RasterizationScale);
+        List<RectInt32> press = [new(0, 0, (int)(left * scale), (int)(BarHeight * scale))];
+        if (_page.Knobs is { } knobs)
+        {
+            knobs.Fit(_bar.ActualWidth - left - Buttons);
+            knobs.UpdateLayout();
+            if (knobs.Visibility == Visibility.Visible) press.Add(new((int)((_bar.ActualWidth - Buttons - knobs.ActualWidth) * scale), 0, (int)(knobs.ActualWidth * scale), (int)(BarHeight * scale)));
+        }
+        InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, [.. press]);
     }
 
     void Near(bool near)

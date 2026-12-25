@@ -39,7 +39,7 @@ public static class A11yCheck
                     {
                         part.SelectedItem = neoItem;
                         await Task.Delay(900);
-                        missing += Walk(page, tag + "（黒い窓）", report);
+                        missing += Walk(page, tag + "（neo の設定）", report);
                     }
                     if (page.FindName("KasanePartItem") is SelectorBarItem kasaneItem) part.SelectedItem = kasaneItem;
                 }

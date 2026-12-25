@@ -17,12 +17,14 @@
             <SelectorBar x:Name="Part" Margin="-12,10,0,0" SelectionChanged="OnPart">
                 <SelectorBarItem x:Name="KasanePartItem" Text="kasane の動き" />
                 <SelectorBarItem x:Name="PanelPartItem" Text="このパネルの見た目・配置" />
-                <SelectorBarItem x:Name="NeoPartItem" AutomationProperties.Name="黒い窓（新しい項目）">
+                <SelectorBarItem x:Name="NeoPartItem" AutomationProperties.Name="neo の設定（新しい項目。neo に移動予定です）">
                     <!-- 字の右に目印を置くので、字も自分で置く -->
                     <SelectorBarItem.Child>
                         <StackPanel Orientation="Horizontal" Spacing="10" Margin="12,10,12,7" Grid.ColumnSpan="2">
-                            <TextBlock Text="黒い窓" />
+                            <TextBlock Text="neo の設定" />
                             <c:RowMark Kind="new" Told="新しい項目" IsTabStop="False" />
+                            
+                            <c:RowMark Kind="move" Told="この項目は neo に移動予定です" IsTabStop="False" />
                         </StackPanel>
                     </SelectorBarItem.Child>
                 </SelectorBarItem>
@@ -117,7 +119,7 @@
                        Text="このパネルのウィンドウだけの見た目と配置です。kasane の動きや訳の表示には効きません。" />
             <!-- 配った形では出さない（DeveloperPage.xaml.cs） -->
             <c:SettingGroup x:Name="TrialsGroup" Margin="0,0,0,12">
-                <c:SettingRow Header="試作中のものを表示" Description="左の並びの「表現の試し」と、表示の頁の「見本の窓」です。">
+                <c:SettingRow Header="試作中のものを表示" Description="新しいパネル「neo」とその設定、表示の頁の「見本の窓」です。">
                     <ToggleSwitch x:Name="Trials" />
                 </c:SettingRow>
             </c:SettingGroup>
@@ -215,18 +217,27 @@
             <!-- 試作の窓（NeoWindow）の設定。「試作中のものを表示」を入れている間だけ -->
             <StackPanel x:Name="NeoPart" Visibility="Collapsed">
             <TextBlock Style="{StaticResource Caption}" Margin="0,14,0,10"
-                       Text="試作中の黒い窓の設定です。" />
+                       Text="試作中の新しいパネル「neo」の設定です。" />
             <c:SettingGroup>
-                <c:SettingRow Header="黒い窓" Marks="new">
+                <c:SettingRow Header="neo を開く" Marks="new">
                     <Button x:Name="NeoOpen" Content="開く" />
                 </c:SettingRow>
-                <c:SettingRow Header="常に手前に表示" Description="ほかの窓を使っている間も、黒い窓を隠しません。" Marks="new move" MoveTo="黒い窓の設定">
+                <c:SettingRow Header="常に手前に表示" Description="ほかの窓を使っている間も、neo を隠しません。" Marks="new">
                     <ToggleSwitch x:Name="NeoTop" />
                 </c:SettingRow>
-                <c:SettingRow Header="キーで呼び出す" Description="パネルが動いている間、どのアプリからでも呼び出せます。キーでしまってもパネルは動き続け、× で閉じると終わります。" Marks="new move" MoveTo="「ショートカット」の頁">
+                <c:SettingRow Header="画面を押して起動" Description="止まっている間は、neo の最初の画面のどこを押しても起動します。上の帯と右下の印は除きます。" Marks="new">
+                    <ToggleSwitch x:Name="NeoPress" />
+                </c:SettingRow>
+                <c:SettingRow Header="訳し始めの動き" Description="灰色の点が、元の色に替わるときの見え方です。" Marks="new">
+                    <ComboBox x:Name="NeoStart" Width="300" />
+                </c:SettingRow>
+                <c:SettingRow Header="名札が付いてくる" Description="「中を見る」で指した段の名前が、マウスの左右に合わせて動きます。切ると、段ごとに決まった場所に出ます。" Marks="new">
+                    <ToggleSwitch x:Name="NeoFollow" />
+                </c:SettingRow>
+                <c:SettingRow Header="キーで呼び出す" Description="パネルが動いている間、どのアプリからでも呼び出せます。キーでしまってもパネルは動き続け、× で閉じると終わります。" Marks="new">
                     <ToggleSwitch x:Name="NeoCall" />
                 </c:SettingRow>
-                <c:SettingRow x:Name="NeoKeyRow" Header="呼び出すキー" Marks="new move" MoveTo="「ショートカット」の頁">
+                <c:SettingRow x:Name="NeoKeyRow" Header="呼び出すキー" Marks="new">
                     <Button x:Name="NeoKey" MinWidth="180" />
                 </c:SettingRow>
             </c:SettingGroup>

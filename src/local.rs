@@ -102,7 +102,7 @@ impl Light {
         let text_dir = dir.join(LIGHT_TEXT);
         if let Some(m) = crate::marian::missing(&text_dir) {
             return Err(format!(
-                "軽い翻訳のモデルがありません: {}（作り方は docs/handoff/translate/light/README.md）",
+                "軽い翻訳のモデルがありません: {}",
                 m.display()
             ));
         }

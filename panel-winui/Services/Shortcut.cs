@@ -47,7 +47,7 @@ readonly record struct Chord(bool Ctrl, bool Alt, bool Shift, int Key)
 
 /// <summary>
 /// 黒い窓を呼び出すキー。どのアプリが前でも届く（RegisterHotKey）。受けるのはこのパネルなので、パネルが動いている間だけ使える。
-/// 決めたキーで呼び出す・しまう。Shift を足すと、中まで開く・1 つ手前へ戻る（決めたキーに Shift が入っているときは、無し）。
+/// 決めたキーで呼び出す・しまう。Shift を足すと、広げる（中まで開く）・縮める（決めたキーに Shift が入っているときは、無し）。
 /// </summary>
 static class Shortcut
 {
