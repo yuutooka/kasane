@@ -12,7 +12,7 @@ namespace Kasane.Panel.Services;
 /// <summary>
 /// 試作の窓の見本一式: アプリの画面の絵と、それを本物の kasane に通した途中の絵（読んだ字・翻訳・消した地・4 つの形・訳文）、場面で使うために焼いた絵（design/tools/make_scene.py）。
 /// %USERPROFILE%\.kasane\panel-samples\stage があればそれを（自分の画面の絵から design/tools/make_stage.py で作る）、
-/// 無ければ同梱の絵（Assets/scene。自作の舟の絵）を使う。位置の単位は、元の絵の 1 画素。
+/// 無ければ同梱の絵（Assets/scene。生成 AI で作った紙の舟の絵）を使う。位置の単位は、元の絵の 1 画素。
 /// </summary>
 public sealed partial class StageSet
 {

@@ -1,7 +1,5 @@
 //! CLI からの設定管理（`kasane config`）。
 //!
-//! Designed and implemented by Antigravity (2026-11-25).
-//!
 //! `%USERPROFILE%\.kasane\settings.json`（または `KASANE_HOME`）を、既存パーサの検証付きで
 //! 読み書きする。未知のキーを消さずに一時ファイル経由で原子置換するため、起動中の `kasane`
 //! 本体（250 ms 監視）と操作パネル（`panel-winui`）の両方にリアルタイム反映される。
