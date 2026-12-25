@@ -37,10 +37,9 @@ public sealed partial class DeveloperPage : UserControl
         Bind.Toggle(Tilted, "tilted_text", TiltedDefault);
         Bind.Toggle(StakeKeep, "stake_keep", false);
         Bind.Toggle(CleanReading, "clean_reading", false);
-        Bind.Toggle(SaveSnapshot, "snapshot", true);
-        Bind.Toggle(StakeShadow, "stake_shadow", true);
+        Bind.Toggle(SaveSnapshot, "snapshot", false);
+        Bind.Toggle(StakeShadow, "stake_shadow", false);
         Bind.Toggle(SrFrontOnly, "screen_reader_front_only", true);
-        TrialsGroup.Visibility = KasaneFiles.AppRoot is null ? Visibility.Visible : Visibility.Collapsed;
         string[] stages = ["thin", "none", "clear"];
         StageChoice.SelectedIndex = Math.Max(0, Array.IndexOf(stages, Prefs.Stage));
         StageChoice.SelectionChanged += (_, _) =>

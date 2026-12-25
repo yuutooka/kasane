@@ -77,9 +77,9 @@ public static class Schema
         new("tilted_text", Kind.Bool, null, "開発者向け（既定は環境変数 KASANE_TILTED_TEXT）"),
         new("stake_keep", Kind.Bool, false, "開発者向け（原文の明暗が変わっても訳を保つ）"),
         new("clean_reading", Kind.Bool, false, "開発者向け（行頭にかかる物や飾りを字と読み違えない）"),
-        new("snapshot", Kind.Bool, true, "開発者向け（右ダブルクリックのとき、元の画面と状態を保存）"),
+        new("snapshot", Kind.Bool, false, "開発者向け（右ダブルクリックのとき、元の画面と状態を保存）"),
         new("snapshot_cap_mb", Kind.Integer, 512L, "開発者向け（保存する量の上限。16 以上）"),
-        new("stake_shadow", Kind.Bool, true, "開発者向け（追跡の判定を記録。文と画面は残さない）"),
+        new("stake_shadow", Kind.Bool, false, "開発者向け（追跡の判定を記録。文と画面は残さない）"),
         new("temporal_ground", Kind.Bool, false, "表示（過去のフレームを使って背景を復元）"),
     ];
 

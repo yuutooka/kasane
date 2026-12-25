@@ -487,7 +487,7 @@ pub struct Options {
     pub occlusion: bool,
     /// W1（見る係）を本物の画面で学び直す材料を、端末の中に貯める（w1data.rs。標準は切）
     pub w1_collect: bool,
-    /// 杭を影で動かし、判定と「その後」を記録に残す（stake_shadow.rs。ふるまいは変えない。文と画面の絵は残さない。
+    /// 杭を影で動かし、判定と「その後」を記録に残す（stake_shadow.rs。標準は切。ふるまいは変えない。文と画面の絵は残さない。
     /// チャットのアプリ・`learn_exclude` のアプリ・プライベートの間は動かさない）
     pub stake_shadow: bool,
     /// 杭の段2。原文の形が同じ場所に残った訳を保つ（標準は切）。
@@ -648,7 +648,7 @@ impl Default for Options {
             fine_motion: true,
             occlusion: true,
             w1_collect: false,
-            stake_shadow: true,
+            stake_shadow: false,
             stake_keep: false,
             clean_reading: false,
             choose_reading: false,

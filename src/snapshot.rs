@@ -7,7 +7,7 @@
 //!   `kasane bench replay` で再現できる: tools/snapshot-replay.py）
 //! - 置き場所: `%KASANE_HOME%\snapshots\<日時>_<exe>\`。合計が上限（`snapshot_cap_mb`、標準 512 MB）を超えたら、
 //!   古い物から消す
-//! - 設定 `snapshot`（標準は入）で切れる。プライベートの間・チャットのアプリ・`learn_exclude` のアプリは
+//! - 設定 `snapshot`（標準は切）を入れたときだけ残す。プライベートの間・チャットのアプリ・`learn_exclude` のアプリは
 //!   残さない（学習の組と同じ決まり: learn.rs）
 //! - 入力欄とパスワード欄は、絵では塗りつぶし、JSON では文を抜く。欄の場所が分からなければ、絵も JSON も残さない
 //!   （`Fields`）
@@ -44,7 +44,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { on: true, cap_mb: DEFAULT_CAP_MB }
+        Settings { on: false, cap_mb: DEFAULT_CAP_MB }
     }
 }
 
@@ -627,8 +627,8 @@ mod tests {
     }
 
     #[test]
-    fn settings_default_on_and_cap_has_a_floor() {
-        assert_eq!(Settings::from_settings(&Value::Null), Settings { on: true, cap_mb: 512 });
+    fn settings_default_off_and_cap_has_a_floor() {
+        assert_eq!(Settings::from_settings(&Value::Null), Settings { on: false, cap_mb: 512 });
         assert!(Settings::from_settings(&json!({"snapshot": true})).on);
         let s = Settings::from_settings(&json!({"snapshot": false, "snapshot_cap_mb": 1}));
         assert_eq!(s, Settings { on: false, cap_mb: MIN_CAP_MB });
