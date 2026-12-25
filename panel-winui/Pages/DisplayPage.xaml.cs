@@ -149,6 +149,8 @@ public sealed partial class DisplayPage : UserControl
         _samples = Samples.Find();
         _ratio = _samples.Ratio();
         MakeLiveText();
+        MakeTall();
+        SampleBox.SizeChanged += (_, e) => SampleBox.Clip = new RectangleGeometry { Rect = new(0, 0, e.NewSize.Width, e.NewSize.Height) };
         _pixels = Prefs.SampleRange;
         RangeSwitch.IsChecked = _pixels;
         RangeSwitch.Checked += (_, _) => SetPixels(true);
@@ -295,10 +297,13 @@ public sealed partial class DisplayPage : UserControl
         AppWindow.Width = wide;
         if (!_floating) // 切り離している間は、切り離したときの大きさのまま
         {
-            SampleBox.Height = Math.Round(Math.Min(tall, (wide - 2) / _ratio));
+            Sample.Width = wide - 2;
+            Sample.Height = Math.Round((wide - 2) / _ratio);
+            SampleBox.Height = Math.Round(Math.Clamp(tall, Sample.Height * 0.7, Sample.Height));
             NoteBox.Height = small ? 62 : 46;
         }
         FitSlot();
+        ArrangeTall(wide, room);
         Scale.Width = small ? 150 : 240; // 狭いときも「既定に戻す」まで入るように
         ShowLive();
         // 狭いときは、題の印を外し、右端は「しまう」だけにして 3 つのタブを入れる
@@ -405,7 +410,7 @@ public sealed partial class DisplayPage : UserControl
     {
         var percent = Scale.Value;
         ScaleText.Text = $"{percent:0}%";
-        if (_ink is not null) ShowLive();
+        if (_words.Length > 0) ShowLive();
     }
 
     void OnScaleReset(object sender, RoutedEventArgs e) => Scale.Value = 100;
@@ -522,31 +527,22 @@ public sealed partial class DisplayPage : UserControl
 
     // ---- 今の設定で描く字 ----
 
-    /// <summary>見本の絵の中の訳: 字・左端と中心の高さ・大きさ（絵の横幅・縦幅に対する比）・太さ。</summary>
-    (string Text, double Left, double Middle, double Em, bool Bold) Line => _samples.Real
-        ? ("私たちはこの新しい街で生活を始めるのです。", 0.011, 0.47, 0.0515, false)
-        : ("港湾地区、午前2時40分", 0.133, 0.51, 0.065, false);
-
-    readonly List<TextBlock> _edges = [];
-    TextBlock _ink = null!;
+    /// <summary>見本の絵の中の訳と、縦長の見本の中の訳。</summary>
+    Words[] _words = [];
     bool _live;
 
     void MakeLiveText()
     {
-        // 縁取り: 同じ字を 8 方向に 1 ピクセルずらして後ろに置く
-        foreach (var (x, y) in new[] { (-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1) })
-            _edges.Add(new TextBlock { RenderTransform = new TranslateTransform { X = x * 1.4, Y = y * 1.4 } });
-        _ink = new TextBlock();
-        foreach (var t in _edges.Append(_ink))
-        {
-            t.Text = Line.Text;
-            t.TextWrapping = TextWrapping.Wrap;
-            t.FontWeight = Line.Bold ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(t, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
-            LiveText.Children.Add(t);
-        }
-        // 字の高さが変わっても、中心の高さは同じ
-        LiveSlip.SizeChanged += (_, e) => Canvas.SetTop(LiveSlip, Math.Round(SampleBox.Height * Line.Middle - e.NewSize.Height / 2));
+        _words =
+        [
+            _samples.Real
+                ? new(LiveSlip, LiveText, Sample, "私たちはこの新しい街で生活を始めるのです。", 0.011, 0.47, 0.0515, 0.989, 0, false)
+                : new(LiveSlip, LiveText, Sample, "港湾地区、午前2時40分", 0.133, 0.51, 0.065, 0.867, 0, false),
+            // 文節の中では折り返さない（字の間に、折り返しを止める字 U+2060 を挟む）
+            new(TallSlip, TallText, TallPicture, string.Concat(new[] { "最後の", "船が", "出たあとも、", "桟橋の", "灯りは", "消えない。" }
+                .Select(p => string.Join('\u2060', p.ToCharArray()))), 0.115, 0.7, 0.092, 0.72, 0.138, false),
+        ];
+        foreach (var words in _words) words.Make();
         Live.Changed += ShowLive;
     }
 
@@ -557,28 +553,18 @@ public sealed partial class DisplayPage : UserControl
         var slip = Live.Str(s, "shape", "soft") == "slip";
         var font = Live.Str(s, "font", "auto");
         var always = Live.Str(s, "outline", "auto") == "always";
-        var width = SampleBox.Height * _ratio;
         _live = slip || always || font != "auto" || MatchSize.IsOn || Math.Abs(Scale.Value - 100) > 0.5;
-        if (_live && width > 0)
+        if (_live)
         {
-            var tone = Live.Str(s, "slip_tone", "auto");
-            var black = slip && tone == "light";
-            var pad = slip ? 6 : 0;
-            LiveSlip.Padding = new Thickness(pad, 0, pad, 2);
-            LiveSlip.Background = !slip ? null : new SolidColorBrush(Windows.UI.Color.FromArgb(
-                (byte)Math.Round(255 * SlipOpacity.Value / 100), black ? (byte)0xF6 : (byte)0x10, black ? (byte)0xF6 : (byte)0x10, black ? (byte)0xF4 : (byte)0x12));
-            var ink = new SolidColorBrush(black ? Windows.UI.Color.FromArgb(255, 0x12, 0x12, 0x14) : Windows.UI.Color.FromArgb(255, 0xEC, 0xEB, 0xEE));
-            var edge = new SolidColorBrush(black ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black);
-            var family = new FontFamily(font == "auto" ? "Yu Gothic UI" : font);
-            foreach (var t in _edges.Append(_ink))
-            {
-                t.FontSize = Math.Max(6, width * Line.Em * Scale.Value / 100 * (MatchSize.IsOn ? 0.72 : 1));
-                t.FontFamily = family;
-                t.MaxWidth = Math.Max(40, width * (1 - Line.Left) - pad * 2 - 6);
-                t.Foreground = t == _ink ? ink : edge;
-                if (t != _ink) t.Visibility = always ? Visibility.Visible : Visibility.Collapsed;
-            }
-            Canvas.SetLeft(LiveSlip, Math.Max(0, width * Line.Left - pad));
+            var black = slip && Live.Str(s, "slip_tone", "auto") == "light";
+            var look = new LiveLook(
+                Scale.Value / 100 * (MatchSize.IsOn ? 0.72 : 1), slip ? 6 : 0,
+                !slip ? null : new SolidColorBrush(Windows.UI.Color.FromArgb(
+                    (byte)Math.Round(255 * SlipOpacity.Value / 100), black ? (byte)0xF6 : (byte)0x10, black ? (byte)0xF6 : (byte)0x10, black ? (byte)0xF4 : (byte)0x12)),
+                new FontFamily(font == "auto" ? "Yu Gothic UI" : font),
+                new SolidColorBrush(black ? Windows.UI.Color.FromArgb(255, 0x12, 0x12, 0x14) : Windows.UI.Color.FromArgb(255, 0xEC, 0xEB, 0xEE)),
+                new SolidColorBrush(black ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black), always);
+            foreach (var words in _words) words.Show(look);
         }
         ShowSample();
     }
@@ -591,14 +577,8 @@ public sealed partial class DisplayPage : UserControl
     {
         var look = _part == "look";
         var mode = Live.Str(Live.Settings, "mode", "replace");
-        // 表示のしかた: 選んでいる表示モードのとおりに、原文か訳を見せる（ポイントすると入れ替わるモードでは、入れ替える）
-        var before = _part switch
-        {
-            // 標準は、ポイントしている間だけ訳を消して原文だけにする（本物の「ポイントで原文」と同じ）。範囲を見ているときは、薄く重ねて比べる
-            "look" => Compare.IsChecked == true || (_hovering && !_pixels && !_erased && !_zebraHover),
-            "how" => mode switch { "off" => true, "hover" => !_hovering, "always" => false, _ => _hovering },
-            _ => false,
-        };
+        var before = Before(_hovering, _hovering && !_pixels && !_erased && !_zebraHover);
+        ShowTall();
         Fade.To(SampleBefore, before ? 1 : 0, look ? 300 : 160);
         Fade.To(LiveLayer, _live && !before && !(look && _erased && _hovering) ? 1 : 0, look && !_live ? 300 : 160);
         if (!look)
@@ -616,6 +596,20 @@ public sealed partial class DisplayPage : UserControl
         Fade.To(SampleOriginal, _hovering && _pixels && !_zebraHover && Compare.IsChecked != true ? OriginalOpacity : 0, 450);
         Fade.To(SampleErased, _hovering && _erased ? 1 : 0, 350);
     }
+
+    /// <summary>
+    /// 訳す前を見せるか。表示のしかた: 選んでいる表示モードのとおりに、原文か訳を見せる（ポイントすると入れ替わるモードでは、入れ替える）。
+    /// 訳文の見た目: ポイントしている間だけ訳を消して原文だけにする（本物の「ポイントで原文」と同じ）。範囲を見ているときは、薄く重ねて比べる（lift = false）。
+    /// </summary>
+    bool Before(bool hovering, bool lift) => _part switch
+    {
+        "look" => Compare.IsChecked == true || lift,
+        "how" => Live.Str(Live.Settings, "mode", "replace") switch { "off" => true, "hover" => !hovering, "always" => false, _ => hovering },
+        _ => false,
+    };
+
+    /// <summary>重ねた広さの点線を出すとき（札には無い）。</summary>
+    bool RangeShown => _pixels && _part == "look" && Live.Str(Live.Settings, "shape", "soft") != "slip";
 
     /// <summary>
     /// 右クリック: 「範囲」（重ねた広さの点線と、作り直した所）を入り切り（残る）。訳文を描く前の背景を出しているときは、それを戻す。
@@ -706,6 +700,7 @@ public sealed partial class DisplayPage : UserControl
     async void ShowRange(string shape)
     {
         _rangeShape = shape;
+        ShowTallRange(shape);
         try
         {
             if (!_ranges.TryGetValue(shape, out var range))
@@ -717,7 +712,7 @@ public sealed partial class DisplayPage : UserControl
             }
             if (shape != _rangeShape) return; // 作っている間に形が変わった
             SampleRange.Source = range;
-            Fade.To(SampleRange, range is null || !_pixels || _part != "look" || Live.Str(Live.Settings, "shape", "soft") == "slip" ? 0 : 1, 300);
+            Fade.To(SampleRange, range is not null && RangeShown ? 1 : 0, 300);
         }
         catch (Exception)
         {

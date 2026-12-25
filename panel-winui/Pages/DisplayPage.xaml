@@ -92,6 +92,22 @@
                     </Grid>
                     </Grid>
                 </Grid>
+                <!-- 縦長の見本: 改行の入った文（DisplayPage.Tall.cs）。右に場所があるときだけ。高さは左の窓にそろう（中身は Canvas なので、高さを決めない） -->
+                <Grid x:Name="TallWindow" HorizontalAlignment="Left" CornerRadius="8" BorderThickness="1" Visibility="Collapsed"
+                      BorderBrush="{ThemeResource MiniWindowLineBrush}" Background="{ThemeResource MiniWindowBrush}" Translation="0,0,48">
+                    <Grid.Shadow><ThemeShadow /></Grid.Shadow>
+                    <Canvas x:Name="TallBox">
+                        <Grid x:Name="TallPicture">
+                            <Image x:Name="TallAfter" Stretch="Fill" />
+                            <Canvas x:Name="TallLive" Opacity="0" IsHitTestVisible="False">
+                                <Border x:Name="TallSlip"><Grid x:Name="TallText" /></Border>
+                            </Canvas>
+                            <Image x:Name="TallBefore" Stretch="Fill" Opacity="0" />
+                            <Image x:Name="TallOriginal" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
+                            <Image x:Name="TallRange" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
+                        </Grid>
+                    </Canvas>
+                </Grid>
             </Grid>
         </StackPanel>
 
