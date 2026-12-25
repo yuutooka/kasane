@@ -1067,7 +1067,10 @@ pub fn align_of(b: &UiaBlock, obstacles: &[Rect]) -> Align {
     if b.lines.len() >= 2 {
         let h = lh(&b.lines);
         let (l, c, r) = edges(&b.lines);
-        return if l <= 0.6 * h || (l <= c && l <= r) {
+        // 1 行目だけ字下げした段落（両端揃えの本文など）は左揃え。右端だけがそろって見えるので、右揃えと取り違える
+        let indent = (b.lines[0].x - b.lines[1].x) as f32;
+        let indented = b.lines.len() > 2 && indent > 0.0 && indent <= 3.0 * h && edges(&b.lines[1..]).0 <= 0.6 * h;
+        return if indented || l <= 0.6 * h || (l <= c && l <= r) {
             Align::Left
         } else if c <= r {
             Align::Center
@@ -1944,6 +1947,11 @@ mod tests {
         assert_eq!(align_of(&left, &[]), Align::Left);
         let right = ocr(vec![Rect { x: 100, y: 0, w: 900, h: 36 }, Rect { x: 500, y: 40, w: 500, h: 36 }]);
         assert_eq!(align_of(&right, &[]), Align::Right);
+        // 1 行目だけ字下げした両端揃えの本文: 最後の短い行が見えていなくても左。行ごとに左端が違えば右揃え
+        let book = |xs: [i32; 3]| ocr(xs.iter().zip([0, 40, 80]).map(|(&x, y)| Rect { x, y, w: 1000 - x, h: 36 }).collect());
+        assert_eq!(align_of(&book([130, 100, 101]), &[]), Align::Left);
+        assert_eq!(align_of(&book([130, 100, 400]), &[]), Align::Right);
+        assert_eq!(align_of(&book([600, 100, 101]), &[]), Align::Right);
         // 対話の下の短い 1 行（Health-20）: すぐ上の行と中心がそろうので中央。離れていれば左
         let short = ocr(vec![at(960, 150, 880)]);
         assert_eq!(align_of(&short, &dialogue.lines), Align::Center);

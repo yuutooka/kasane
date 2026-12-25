@@ -231,7 +231,11 @@ pub fn estimate_lines(
         let sl = sd(lines.iter().map(|l| l.left as f32).collect());
         let sr = if lines.len() > 2 { sd(body.iter().map(|l| l.right as f32).collect()) } else { f32::MAX };
         let sc = sd(lines.iter().map(|l| (l.left + l.right) as f32 / 2.0).collect());
-        let a = if sl < 0.15 * em || (sl <= sr && sl <= sc) {
+        // 1 行目だけ字下げした段落（両端揃えの本文など）は左揃え。最後の短い行を除くと右端もそろうので、右揃えと取り違える
+        let indent = lines[0].left as f32 - lines[1].left as f32;
+        let indented = lines.len() > 2 && indent > 0.0 && indent <= 4.0 * em
+            && sd(lines[1..].iter().map(|l| l.left as f32).collect()) < 0.15 * em;
+        let a = if indented || sl < 0.15 * em || (sl <= sr && sl <= sc) {
             'L'
         } else if sr < sc {
             'R'
