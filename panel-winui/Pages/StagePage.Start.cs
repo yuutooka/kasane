@@ -169,8 +169,12 @@ public sealed partial class StagePage
     public StackPanel Marks { get; } = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
     public event Action? Paneled;
 
-    /// <summary>前のパネルと設定の印を、出すか。</summary>
-    public void Extras(bool on) => _panel.Visibility = _dials.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+    /// <summary>前のパネルと設定の印を、出すか。設定の印は、中身ができるまで、見比べる印（Knobs）と一緒にだけ出す。</summary>
+    public void Extras(bool on)
+    {
+        _panel.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        _dials.Visibility = on && Knobs.Shown ? Visibility.Visible : Visibility.Collapsed;
+    }
     readonly Pop _badgeTip = new();
     /// <summary>これまでに訳した文の数（本体が覚えた文の数。増えたら、新しい文を訳した）。</summary>
     int _count = -1;

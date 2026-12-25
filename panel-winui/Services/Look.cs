@@ -551,9 +551,12 @@ public static class Prefs
         }
     }
 
+    /// <summary>
+    /// 試作中の物（neo とその設定、表示の頁の「見本の窓」）を出すか。標準は出さない。入り切りは開発者向けの頁。
+    /// </summary>
     public static bool Trials
     {
-        get => KasaneFiles.AppRoot is null && Live.Bool(Read(), "trials", false);
+        get => Live.Bool(Read(), "trials", false);
         set
         {
             Change(p => p["trials"] = value);

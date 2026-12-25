@@ -483,7 +483,7 @@ public sealed partial class StagePage : UserControl
         else if (_choices.TryGetValue(_scene, out var choices) && e.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)
             choices!.Step(e.Key == VirtualKey.Left ? -1 : e.Key == VirtualKey.Right ? 1 : 0, e.Key == VirtualKey.Up ? -1 : e.Key == VirtualKey.Down ? 1 : 0);
         else if (e.Key == VirtualKey.Enter && choices?.Commit() == true) { }
-        else if (e.Key is VirtualKey.M or VirtualKey.T or VirtualKey.L or VirtualKey.F or VirtualKey.D or VirtualKey.K or VirtualKey.O or VirtualKey.S or VirtualKey.H or VirtualKey.G or VirtualKey.W or VirtualKey.R or VirtualKey.N) Compare(e.Key);
+        else if (Knobs.Shown && e.Key is VirtualKey.M or VirtualKey.T or VirtualKey.L or VirtualKey.F or VirtualKey.D or VirtualKey.K or VirtualKey.O or VirtualKey.S or VirtualKey.H or VirtualKey.G or VirtualKey.W or VirtualKey.R or VirtualKey.N) Compare(e.Key);
         else return;
         e.Handled = true;
     }
