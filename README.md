@@ -4,7 +4,26 @@ Windows 用の画面翻訳オーバーレイです。対象ウィンドウをキ
 
 > **プレリリース版です。** 動作・設定項目・ファイル形式は予告なく変わります。認識と翻訳の誤りも残っています。
 
-![neo: 停止中から起動し、原文が訳文に替わり、処理の各段を開いて背景の形を選ぶ](docs/images/neo.gif)
+![Docker Desktop の設定画面: 英語の画面に訳文が重なり、スクロールに付いて動く。右下のタスクマネージャーに、kasane の CPU とメモリの使用量が出ている](docs/images/translate.gif)
+
+エンジン: Sarashina（キャッシュあり）、動き: 先読み
+
+## クイックスタート
+
+1. [Releases](../../releases) からダウンロードします。zip は展開するだけで使えます。setup.exe か MSI なら、インストールされます（どれか 1 つ）。
+2. kasane のパネルを開いて、ホーム画面の「起動」を押します。zip なら `panel\kasane-panel.exe` です。インストールした場合は、スタートメニューの「kasane」から開くと、そのまま起動します。「Windows によって PC が保護されました」と出たら、「詳細情報」→「実行」を選びます。
+3. 英語のウィンドウにカーソルを置いて <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> を押します。もう一度押すと戻ります。
+
+API キーがなくても、PC 内の翻訳エンジンで動きます。ゲームや画像の中の英語も読むには、Windows に「英語（米国）」を追加してください。
+
+## ダウンロード
+
+| 版 | 段階 | ビルド済みのファイル |
+|---|---|---|
+| 新版（neo／通常のパネル） | 試作 | [preview-2026-12-26](../../releases/tag/preview-2026-12-26)（zip、setup.exe、MSI） |
+| legacy | 比較的安定 | [legacy-2026-12-11](../../releases/tag/legacy-2026-12-11)（zip） |
+
+2 つの版は同時には動きません。どちらにも NPU 用の K2・R1 を含めていないので、文字認識は Windows OCR だけで行います。
 
 ## 処理の流れ
 
@@ -33,8 +52,6 @@ Windows 用の画面翻訳オーバーレイです。対象ウィンドウをキ
 
 ## 使い方
 
-操作パネルから起動し、対象ウィンドウにカーソルを置いて <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> を押します。もう一度押すと解除します。
-
 | 操作 | 動作 |
 |---|---|
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> | 対象ウィンドウの翻訳を開始・解除 |
@@ -61,11 +78,11 @@ Windows 用の画面翻訳オーバーレイです。対象ウィンドウをキ
 | <img src="docs/images/panel-neo.png" width="260" alt="neo の最初の画面。紙の船の絵に訳文が重なる"> | <img src="docs/images/panel-now.png" width="260" alt="通常のパネルの「表示」ページ"> | <img src="docs/images/panel-legacy.png" width="260" alt="legacy のパネルの「表示」ページ"> |
 | **試作中**<br>処理の各段を<br>見本に触れながら設定 | **開発中**<br>すべての設定と<br>開発者向けの機能 | **比較的安定**<br>2026-12-11 時点の<br>本体とパネル |
 
-legacy は、ビルド済みの zip を [Releases](../../releases) に置いています。
-
 ![通常のパネル: 表示の頁で背景の形を替え、翻訳エンジンを選ぶ](docs/images/panel.gif)
 
 neo は、体験を損なわずに、最低限の設定を直感的に触れることを優先しています。設定できる範囲は、今は通常のパネルより狭く、これから増やす予定です。
+
+![neo: 停止中から起動し、原文が訳文に替わり、処理の各段を開いて背景の形を選ぶ](docs/images/neo.gif)
 
 neo は、初期設定では表示されません。通常のパネルの「開発者向け」→「このパネルの見た目・配置」で「試作中のものを表示」を有効にし、「neo の設定」から開きます。キーの組は、同じ設定で変更できます。
 
@@ -116,7 +133,7 @@ K2・R1 の重みとローカル翻訳のモデルは、このリポジトリに
 
 プレリリース期間中の暫定的な条件です。今後の版では変わることがあります。各版には、その版に付いている条件が適用されます。
 
-対象は、このリポジトリのソースコードと、[Releases](../../releases) の zip です。画像は、この条件の対象に含めていません。
+対象は、このリポジトリのソースコードと、[Releases](../../releases) で配布しているファイルです。画像は、この条件の対象に含めていません。
 
 - 無償で使えます。自分で使うために改変することもできます。
 - 再配布はできません。改変したものも同じです。
@@ -132,7 +149,7 @@ The Japanese text above prevails.
 
 These are provisional terms for the pre-release period. They may change in future versions. Each version is governed by the terms that come with it.
 
-They cover the kasane source code and the distributed zip files. Images are not covered by these terms.
+They cover the kasane source code and the files distributed in [Releases](../../releases). Images are not covered by these terms.
 
 - You may use kasane free of charge, and modify it for your own use.
 - You may not redistribute it, modified or not.

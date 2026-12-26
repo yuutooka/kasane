@@ -1,7 +1,7 @@
 kasane のリポジトリに含まれる、第三者の著作物
 
-このファイルは、ソースコードの形で置いている物を対象にしています。ビルド済みの zip に入る実行環境（.NET、
-Windows App SDK など）の表示は、zip の中の THIRD-PARTY.txt にあります。Rust と .NET のパッケージはビルド時に
+このファイルは、ソースコードの形で置いている物を対象にしています。ビルド済みのファイルに入る実行環境（.NET、
+Windows App SDK など）の表示は、その中の THIRD-PARTY.txt にあります。Rust と .NET のパッケージはビルド時に
 取得され、このリポジトリには含まれません（一覧は Cargo.lock と panel-winui/*.csproj）。
 
 
