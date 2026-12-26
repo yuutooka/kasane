@@ -245,7 +245,7 @@ public sealed partial class World : UserControl
         _lane[(int)Lane.Ground].Children.InsertAtTop(_weave.All);
         _outline = Put(Lane.Ground, Sprite(set.Brush("trace-soft"), set.Part), $"{Seen} * (0.3 + 0.3 * state.Lit)");
         _lit = Put(Lane.Ground, Sprite(set.Has("lit") ? set.Brush("lit") : set.Ink("en", Neo.InkColor), set.Part), $"{Seen} * 0.36 * state.Lit");
-        _outline.Clip = _lit.Clip = Cut(set.Half?.En, false);
+        (_outline.Clip, _lit.Clip) = (Cut(set.Half?.En, false), Cut(set.Half?.En, false)); // 別々に持つ（Enclose が、点線の切り抜きだけを外す）
         _ja = Put(Lane.Text, Sprite(set.Ink("ja", Neo.InkColor), set.Part), $"Max(state.On, {Seen})");
         _ja.Clip = _jaClip = Cut(set.Half?.Ja, true);
         if (set.Half is { } half) Follow(_ja, "Offset", FormattableString.Invariant($"Vector3({set.Part.X} + {half.Shift} * cam.Cut, {set.Part.Y}, 0)"));
