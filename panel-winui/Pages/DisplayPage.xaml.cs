@@ -451,7 +451,9 @@ public sealed partial class DisplayPage : UserControl
         var clear = kind == "clear";
         Look.ClearContent(clear && Visibility == Visibility.Visible);
         Stage.Background = kind == "thin" ? Look.Brush("BandBrush") : null;
-        NameRow.Background = PageScroller.Background = clear ? Look.Brush("PageLayerBrush") : null;
+        NameRow.Background = clear ? Look.Brush("PageLayerBrush") : null;
+        // 並びの地は null にしない（透明にする）。null だと、行のすき間と使えない行の上でマウスを受けず、ホイールが効かない（2026-12-26）
+        PageScroller.Background = clear ? Look.Brush("PageLayerBrush") : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
         NameRow.CornerRadius = new CornerRadius(clear ? 7 : 0, 0, 0, 0);
     }
 
