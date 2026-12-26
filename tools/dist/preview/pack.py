@@ -1,4 +1,4 @@
-"""公開する版の中身をそろえて、zip を作る。NPU 用の認識モデルは入れない。ふだんは build.ps1 が呼ぶ。
+"""公開する版の中身をそろえて、zip を作る。ふだんは build.ps1 が呼ぶ。
 使い方（リポジトリの直下で）:
   python -X utf8 tools/dist/preview/pack.py <作業フォルダー> <kasane.exe> <パネルの組み立て結果> <モデルなどを取った所> <zip の名前>
 できる物: <作業フォルダー>/stage/kasane（setup.exe・MSI の元）と、それに portable.txt を足した zip。"""

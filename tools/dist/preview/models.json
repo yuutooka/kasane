@@ -1,7 +1,12 @@
 {
-  "about": "公開する zip・setup.exe・MSI に同梱するモデルと ONNX Runtime の目録。git には入れない。モデルは、同じリポジトリのリリース（release）に置いた zip から、ONNX Runtime は PyPI の公式の配布物から取り、どちらも SHA-256 で照合する。NPU 用の認識モデルは含めない。",
+  "about": "公開する zip・setup.exe・MSI に同梱するモデルと ONNX Runtime の目録。git には入れない。モデルは、同じリポジトリのリリース（release。違うものは、それぞれの release）に置いた zip から、ONNX Runtime は PyPI の公式の配布物から取り、どちらも SHA-256 で照合する。",
   "release": "models-2026-11-27",
   "assets": [
+    {
+      "name": "kasane-npu-models-2026-12-26.zip",
+      "release": "models-2026-12-26",
+      "sha256": "18dfd2fe4d24d23931dbd1c83a22e753942fa3b4e641578339d9b7a59fdb383e"
+    },
     {
       "name": "kasane-light-models-2026-11-27.zip",
       "sha256": "af452aca875ad1c6b95378a3880f389949d456e8a6f45854fc9eb9b65c9a1f3e"
@@ -13,6 +18,34 @@
     }
   ],
   "files": [
+    {
+      "path": "k2/k2_v6_int8_u8_text.onnx",
+      "size": 666086,
+      "sha256": "cfd897cd979465f326c3c53c72103b3be4d88739ca0343655351a96c32a7abb5",
+      "what": "K2 v6（文字の行を見つける。640x352）",
+      "license": "kasane（LICENSE.txt）"
+    },
+    {
+      "path": "k2/k2_v6_1280x704_int8_u8_text.onnx",
+      "size": 666299,
+      "sha256": "b6d434451f3062c0cbdaf6af0e3f5722690abe74b1407362452c5572897a0dd2",
+      "what": "K2 v6（文字の行を見つける。1280x704）",
+      "license": "kasane（LICENSE.txt）"
+    },
+    {
+      "path": "k2/r1v8a_npu_int8.onnx",
+      "size": 3692915,
+      "sha256": "9923169c70ac8e3116c1b813d1794c0d0b53a5c5cd3f4feecb919e5c1a0c37ca",
+      "what": "R1 v8（英語の行を読む）",
+      "license": "kasane（LICENSE.txt）"
+    },
+    {
+      "path": "k2/w1v3_int8_u8.onnx",
+      "size": 158762,
+      "sha256": "cb955d6bd6a0c2962f2980540b2021c201565142991e8be35a63fff75baf9b7c",
+      "what": "W1 v3（画面の変わり方を見分ける）",
+      "license": "kasane（LICENSE.txt）"
+    },
     {
       "path": "ort/onnxruntime.dll",
       "size": 22136632,

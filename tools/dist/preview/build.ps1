@@ -44,7 +44,7 @@ $src = Join-Path $out 'src'
 New-Item -ItemType Directory $src | Out-Null
 foreach ($a in $manifest.assets) {
     $file = Join-Path $out $a.name
-    if ($a.url) { Invoke-WebRequest $a.url -OutFile $file } else { gh release download $manifest.release -p $a.name -D $out }
+    if ($a.url) { Invoke-WebRequest $a.url -OutFile $file } else { gh release download ($a.release ?? $manifest.release) -p $a.name -D $out }
     if ((Get-FileHash $file).Hash -ne $a.sha256) { throw "SHA-256 が目録と違います: $($a.name)" }
     & "$env:WINDIR\System32\tar.exe" -x -f $file -C $src
 }

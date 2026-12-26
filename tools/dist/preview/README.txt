@@ -1,4 +1,4 @@
-kasane 0.2.0（プレリリース）
+kasane 0.2.1（プレリリース）
 画面の英語に日本語訳を重ねて表示する Windows アプリ
 
 ■ 使い方
@@ -29,7 +29,14 @@ kasane 0.2.0（プレリリース）
 - 設定 > 時刻と言語 > 言語と地域 で「英語（米国）」を追加する
 - 管理者の PowerShell で: Add-WindowsCapability -Online -Name Language.OCR~~~en-US~0.0.1.0
 追加しなくてもボタン・メニュー・Web ページなどの文字は翻訳できます。
-NPU 用の認識モデルは、この版には入っていません。
+
+■ NPU（AMD Ryzen AI）での文字認識
+自作の認識モデル（K2・R1・W1）を同梱しています。AMD Ryzen AI の NPU がある PC では、Windows の OCR と一緒に自動で使います。
+- NPU が無い PC や、ほかの会社の NPU では使いません。Windows の OCR だけで読み取ります。
+- AMD の NPU 用の部品（Windows ML の VitisAI）が必要です。Windows 11 バージョン 24H2 以降では Windows Update で入ります。
+- 初めて使うときは、NPU 向けの準備に 20〜40 秒ほどかかります。その間は Windows の OCR だけで読み取ります。
+- 操作パネルの「文字認識」→「NPU で文字を検出する」で切り替えられます。
+動作を確認したのは Ryzen AI 7 350 の PC 1 台だけです。
 
 ■ うまく動かないとき
 このフォルダーでコマンドプロンプトか PowerShell を開いて次のように実行します。

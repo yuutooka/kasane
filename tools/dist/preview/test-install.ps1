@@ -37,6 +37,8 @@ $want = Files "$out\stage\kasane"
 function Works([string]$dir, [string]$where) {
     $said = & "$dir\kasane.exe" check
     Check "設定の置き場所は $where" ("$said" -match ('データの置き場所: ' + [regex]::Escape($where)))
+    $own = @(Get-ChildItem "$dir\k2" -Filter *.onnx | ForEach-Object Name)
+    Check "認識モデル $($own.Count) つを見つける" ($own.Count -eq 4 -and -not ($own | Where-Object { -not "$said".Contains($_) }))
     $ja = & "$dir\kasane.exe" translate local-light 'The door is open.' | Where-Object { $_ -match '^\s*\[1\]' }
     Check "訳せる: The door is open. →$ja" ($LASTEXITCODE -eq 0 -and "$ja" -match '[ぁ-ん一-龠]')
     $panel = Start-Process "$dir\panel\kasane-panel.exe" -PassThru
