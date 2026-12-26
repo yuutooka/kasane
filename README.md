@@ -22,7 +22,7 @@ API キーがなくても、PC 内の翻訳エンジンで動きます。ゲー�
 
 | 版 | 段階 | ビルド済みのファイル |
 |---|---|---|
-| 新版（neo／通常のパネル） | 試作 | [preview-2026-12-26.2](../../releases/tag/preview-2026-12-26.2)（zip、setup.exe、MSI） |
+| 新版（neo／通常のパネル） | 試作 | [preview-2026-12-26.3](../../releases/tag/preview-2026-12-26.3)（zip、setup.exe、MSI） |
 | legacy | 比較的安定 | [legacy-2026-12-11](../../releases/tag/legacy-2026-12-11)（zip） |
 
 2 つの版は同時には動きません。
