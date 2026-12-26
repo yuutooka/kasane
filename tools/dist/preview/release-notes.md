@@ -49,15 +49,7 @@ DeepL の API キーが無い PC では、最初からローカルのエンジ�
 
 条件: 認識モデルを入れる前の preview-2026-12-26（Windows OCR だけ）で計測、起動した直後の 1 回目、900×300 のウィンドウに英文 2 つ、ローカル（最軽量・CPU）、Ryzen AI 7 350、メモリ 32 GB、Windows 11 Home 26H2。画面や文の量、エンジンによって変わります。
 
-## ビルドの確認
-
-このリポジトリの GitHub Actions でビルドしています。[GitHub CLI](https://cli.github.com/) で、どのコミットから作られたかを確かめられます。
-
-```
-gh attestation verify kasane-{タグ}-setup.exe --repo {リポジトリ}
-```
-
-各ファイルの SHA-256 は `SHA256SUMS.txt` にあります。
+GitHub Actions でビルドしています。各ファイルの SHA-256 は `SHA256SUMS.txt` にあります。
 
 ## ライセンス
 
