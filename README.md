@@ -6,12 +6,13 @@ Windows 用の画面翻訳オーバーレイです。対象ウィンドウをキ
 
 ![Docker Desktop の設定画面: 英語の画面に訳文が重なり、スクロールに付いて動く。右下のタスクマネージャーに、kasane の CPU とメモリの使用量が出ている](docs/images/translate.gif)
 
-エンジン: Sarashina（キャッシュあり）、動き: 先読み<br>
-撮影: Ryzen AI 7 350、メモリ 32 GB
+エンジン: Sarashina（キャッシュあり）、動き: 先読み、NPU: なし<br>
+撮影: Ryzen AI 7 350、メモリ 32 GB<br>
+[**NPU あり・なしの比較**](docs/images/npu-compare.gif): NPU があると自作モデルも字を読むので、「/etc/hosts」の読み違いがなくなりました。メモリは約 270 MB 多く使います。
 
 ## クイックスタート
 
-1. [Releases](../../releases) からダウンロードします。zip は展開するだけで使えます。setup.exe か MSI なら、インストールされます（どれか 1 つ）。
+1. [Releases](../../releases) から、zip・setup.exe・MSI のどれか 1 つをダウンロードします。zip は展開するだけで使えます。setup.exe と MSI は、インストールして使います。
 2. kasane のパネルを開いて、ホーム画面の「起動」を押します。zip なら `panel\kasane-panel.exe` です。インストールした場合は、スタートメニューの「kasane」から開くと、そのまま起動します。「Windows によって PC が保護されました」と出たら、「詳細情報」→「実行」を選びます。
 3. 英語のウィンドウにカーソルを置いて <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> を押します。もう一度押すと戻ります。
 
@@ -21,10 +22,12 @@ API キーがなくても、PC 内の翻訳エンジンで動きます。ゲー�
 
 | 版 | 段階 | ビルド済みのファイル |
 |---|---|---|
-| 新版（neo／通常のパネル） | 試作 | [preview-2026-12-26](../../releases/tag/preview-2026-12-26)（zip、setup.exe、MSI） |
+| 新版（neo／通常のパネル） | 試作 | [preview-2026-12-26.2](../../releases/tag/preview-2026-12-26.2)（zip、setup.exe、MSI） |
 | legacy | 比較的安定 | [legacy-2026-12-11](../../releases/tag/legacy-2026-12-11)（zip） |
 
-2 つの版は同時には動きません。どちらにも NPU 用の K2・R1 を含めていないので、文字認識は Windows OCR だけで行います。
+2 つの版は同時には動きません。
+
+新版には、NPU 用の自作モデル（K2・R1・W1）が入っています。AMD Ryzen AI の NPU がある PC では自動で使い、ほかの PC では Windows OCR だけで読みます。legacy には入っていないので、どの PC でも Windows OCR だけです。
 
 ## 処理の流れ
 
@@ -39,7 +42,7 @@ API キーがなくても、PC 内の翻訳エンジンで動きます。ゲー�
 | **オクルージョン** | 人物やツールチップが重なった部分だけ訳文を切り抜きます。全体が隠れた訳は保持し、見えた時点で再認識せずに戻します。 |
 | **入力欄の保護** | 入力欄とパスワード欄の位置だけを問い合わせ、認識の前に塗りつぶします。問い合わせに応答しないウィンドウでは、塗りつぶさずに認識します。 |
 
-採用した設計と、退けた案の理由は [docs/DECISIONS.md](docs/DECISIONS.md) に記録しています。
+設計の理由と、採用しなかった案は [docs/DECISIONS.md](docs/DECISIONS.md) に記録しています。
 
 ### コードを見るなら
 
@@ -63,8 +66,8 @@ API キーがなくても、PC 内の翻訳エンジンで動きます。ゲー�
 | 翻訳エンジン | 送信先 | 訳す文のほかに送るもの |
 |---|---|---|
 | DeepL | サービス | ウィンドウのタイトル、アプリ名、画面の種類、画面のほかの文 |
-| Claude | サービス | 同上（ほかの文には、済んだ訳も付く） |
-| Sarashina（推奨、[API キーの設定](docs/SARASHINA.md)） | サービス。無償ベータ版では、送信した文章が学習に使われます | 短い文では、周りの文 |
+| Claude | サービス | 同上（ほかの文は、翻訳済みなら訳も送る） |
+| Sarashina（推奨、[API キーの設定](docs/SARASHINA.md)） | サービス。無償ベータ版では、送信した文章が学習に使われます | 周りの文（短い文のときだけ） |
 | Azure AI Translator | サービス | なし |
 | ローカルモデル | なし（PC 内で完結） | — |
 
@@ -85,7 +88,7 @@ neo は、体験を損なわずに、最低限の設定を直感的に触れる�
 
 ![neo: 停止中から起動し、原文が訳文に替わり、処理の各段を開いて背景の形を選ぶ](docs/images/neo.gif)
 
-neo は、初期設定では表示されません。通常のパネルの「開発者向け」→「このパネルの見た目・配置」で「試作中のものを表示」を有効にし、「neo の設定」から開きます。キーの組は、同じ設定で変更できます。
+neo は初期設定では表示されません。通常のパネルの「開発者向け」→「このパネルの見た目・配置」で「試作中のものを表示」を有効にし、「neo の設定」から開きます。ショートカットキーも同じ場所で変更できます。
 
 | neo の操作 | 動作 |
 |---|---|
@@ -98,7 +101,7 @@ neo は、初期設定では表示されません。通常のパネルの「開�
 - 英語の Windows OCR（言語と地域で「英語（米国）」を追加）
 - Rust（MSVC ツールチェーン）、.NET 10 SDK
 
-動作を確認している環境は、Ryzen AI 7 350（内蔵 GPU と NPU）、メモリ 32 GB、Windows 11 Home 26H2 の 1 台だけです。NVIDIA や Intel の GPU では、まだ確かめられていません。legacy は、公開した zip と同じ頃の別のビルドで、NPU の無い仮想環境（VMware）でも起動と翻訳を確認しています。
+動作を確認している環境は、Ryzen AI 7 350（内蔵 GPU と NPU）、メモリ 32 GB、Windows 11 Home 26H2 の 1 台だけです。NVIDIA や Intel の GPU では、まだ動作を確認していません。legacy は、公開した zip と同じ頃の別のビルドで、NPU の無い仮想環境（VMware）でも起動と翻訳を確認しています。
 
 ```powershell
 cargo build --release
@@ -107,7 +110,7 @@ dotnet build panel-winui -c Release -p:Platform=x64
 
 `panel/` は、WinUI 3 に移る前の Godot 製パネルです。ビルドには不要です。
 
-K2・R1 の重みとローカル翻訳のモデルは、このリポジトリに含めていません。
+K2・R1・W1 の重みとローカル翻訳のモデルは、ソースコードには含めていません。[Releases](../../releases) の `models-` で始まる版に置いています。
 
 ## データの扱い
 
@@ -117,24 +120,24 @@ K2・R1 の重みとローカル翻訳のモデルは、このリポジトリに
 - 次の 2 つは初期設定で無効です。パネルの「開発者向け」で有効にできます。
   - `snapshot`: 右ダブルクリックで訳し直すとき、画面の画像と、読み取った文・訳文・ウィンドウのタイトルを保存します。入力欄は塗りつぶし、場所が分からないときは何も保存しません。
   - `stake_shadow`: 文字を追えたかどうかの数値を記録します。文と画像は残しません。legacy では初期設定で有効です。
-- 「プライベート」が有効な間は、ここに挙げたものをどれも保存しません。
+- 「プライベート」が有効な間は、ここに挙げたものを保存しません。
 - 独自に描画された入力欄は検出できないことがあります。見られて困る内容を表示しているウィンドウでは使わないでください。
 
 ## 今後
 
-部分翻訳の拡張、再認識の削減、文中の要素の対応付け、neo の待機時の負荷の低減、Android 版などを検討しています。項目ごとの段階と内容は [docs/OUTLOOK.md](docs/OUTLOOK.md) にまとめています。
+部分翻訳の拡張、再認識の削減、文中の要素の対応付け、neo の待機時の負荷の低減、Android 版などを検討しています。詳しくは [docs/OUTLOOK.md](docs/OUTLOOK.md) にあります。
 
 ## このリポジトリについて
 
 2026-12-25 までのコミットは、非公開で開発しているリポジトリから、履歴を整理して移したものです。コミットはまとめ直していますが、日時は元のままです。
 
-開発には AI エージェントを使い、体験に関わる部分や設計の大きな判断は人間が行っています。操作パネルの見本の絵（紙の船）は生成 AI で作成したもので、いずれ、人の手で描いた絵に差し替える予定です。
+開発には AI エージェントを使い、体験に関わる部分や設計の大きな判断は人間が行っています。操作パネルの見本の絵は生成 AI によるもので、人が描いた絵に差し替える予定です。
 
 ## ライセンス
 
 プレリリース期間中の暫定的な条件です。今後の版では変わることがあります。各版には、その版に付いている条件が適用されます。
 
-対象は、このリポジトリのソースコードと、[Releases](../../releases) で配布しているファイルです。画像は、この条件の対象に含めていません。
+対象は、このリポジトリのソースコードと、[Releases](../../releases) で配布しているファイル（自作の認識モデル K2・R1・W1 を含む）です。画像は、この条件の対象に含めていません。
 
 - 無償で使えます。自分で使うために改変することもできます。
 - 再配布はできません。改変したものも同じです。
@@ -150,7 +153,7 @@ The Japanese text above prevails.
 
 These are provisional terms for the pre-release period. They may change in future versions. Each version is governed by the terms that come with it.
 
-They cover the kasane source code and the files distributed in [Releases](../../releases). Images are not covered by these terms.
+They cover the kasane source code and the files distributed in [Releases](../../releases), including the K2, R1 and W1 recognition models. Images are not covered by these terms.
 
 - You may use kasane free of charge, and modify it for your own use.
 - You may not redistribute it, modified or not.
