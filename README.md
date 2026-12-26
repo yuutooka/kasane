@@ -6,7 +6,8 @@ Windows 用の画面翻訳オーバーレイです。対象ウィンドウをキ
 
 ![Docker Desktop の設定画面: 英語の画面に訳文が重なり、スクロールに付いて動く。右下のタスクマネージャーに、kasane の CPU とメモリの使用量が出ている](docs/images/translate.gif)
 
-エンジン: Sarashina（キャッシュあり）、動き: 先読み
+エンジン: Sarashina（キャッシュあり）、動き: 先読み<br>
+撮影: Ryzen AI 7 350、メモリ 32 GB
 
 ## クイックスタート
 
