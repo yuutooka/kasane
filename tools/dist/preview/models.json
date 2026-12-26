@@ -1,0 +1,103 @@
+{
+  "about": "公開する zip・setup.exe・MSI に同梱するモデルと ONNX Runtime の目録。git には入れない。モデルは、同じリポジトリのリリース（release）に置いた zip から、ONNX Runtime は PyPI の公式の配布物から取り、どちらも SHA-256 で照合する。NPU 用の認識モデルは含めない。",
+  "release": "models-2026-11-27",
+  "assets": [
+    {
+      "name": "kasane-light-models-2026-11-27.zip",
+      "sha256": "af452aca875ad1c6b95378a3880f389949d456e8a6f45854fc9eb9b65c9a1f3e"
+    },
+    {
+      "name": "onnxruntime_windowsml-1.25.2.202605110140-cp311-cp311-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/b8/64/f71ffaf68f235a65c71c3954f45418b83c0606533e5e2c7ce4eaf84c5bcf/onnxruntime_windowsml-1.25.2.202605110140-cp311-cp311-win_amd64.whl",
+      "sha256": "8296da17bc800545e8e27d4cd367ff7bf8736def7964675179228d8b1d883649"
+    }
+  ],
+  "files": [
+    {
+      "path": "ort/onnxruntime.dll",
+      "size": 22136632,
+      "sha256": "c0de8350d8a7a08d55795c1d0056014499fa5373f70990789cb0991e13027cd9",
+      "from": "onnxruntime/capi/onnxruntime.dll",
+      "license": "MIT"
+    },
+    {
+      "path": "ort/DirectML.dll",
+      "size": 18527544,
+      "sha256": "073b4e9fded4269bcf35e00e90d8cac0d42256f96398640b5856e805011243d7",
+      "from": "onnxruntime/capi/DirectML.dll",
+      "license": "Microsoft DirectML"
+    },
+    {
+      "path": "models/fugumt-en-ja/config.json",
+      "size": 1018,
+      "sha256": "52341c94bfa1b3cdbdc05f772693cf9367ea1d4c19ece2975f85ca94a37a0470",
+      "license": "CC BY-SA 4.0"
+    },
+    {
+      "path": "models/fugumt-en-ja/decoder_model_merged_quantized.onnx",
+      "size": 59590453,
+      "sha256": "9b19c86795547241b07bdd39fb519983cfadedd56ef74bcb7717e195ec38d80d",
+      "license": "CC BY-SA 4.0"
+    },
+    {
+      "path": "models/fugumt-en-ja/encoder_model_quantized.onnx",
+      "size": 35963819,
+      "sha256": "2ebc217fee946e6ada83f92d836974587382824658e3679118e10cfd8acb2822",
+      "license": "CC BY-SA 4.0"
+    },
+    {
+      "path": "models/fugumt-en-ja/source.spm",
+      "size": 768297,
+      "sha256": "92fcbf6449e47457866ec98891dab09ef625e57d9637fe3fdbbe44fc1a365b6d",
+      "license": "CC BY-SA 4.0"
+    },
+    {
+      "path": "models/fugumt-en-ja/SOURCE.txt",
+      "size": 427,
+      "sha256": "de60d72f33548666be11915412af9cc65869a69fb442f30386604291acd76c7d",
+      "license": "CC BY-SA 4.0"
+    },
+    {
+      "path": "models/fugumt-en-ja/vocab.json",
+      "size": 823093,
+      "sha256": "94b0cf8945069eaf28afb0a86db0d47516eac57e7565e9b8e26f38004bf4a1d9",
+      "license": "CC BY-SA 4.0"
+    },
+    {
+      "path": "models/opus-mt-tc-base-en-ja/config.json",
+      "size": 1048,
+      "sha256": "36374437757e2ba1901ec4e5b4865a956a37f7b2a5f9fa7e995546359edbe86f",
+      "license": "CC BY 4.0"
+    },
+    {
+      "path": "models/opus-mt-tc-base-en-ja/decoder_model_merged_quantized.onnx",
+      "size": 93679454,
+      "sha256": "0eb91c2640b4b3080bdf5c7d59ae006498b936a1db8e9c325254b6192b09d78c",
+      "license": "CC BY 4.0"
+    },
+    {
+      "path": "models/opus-mt-tc-base-en-ja/encoder_model_quantized.onnx",
+      "size": 52859820,
+      "sha256": "930cd0e2cd2b1661d23a34afef4d6eebdc2c353c1a66c32d4c17644ee56b85a7",
+      "license": "CC BY 4.0"
+    },
+    {
+      "path": "models/opus-mt-tc-base-en-ja/source.spm",
+      "size": 807923,
+      "sha256": "e3fd0f2a618eaf9d0216d869b5904af7af2db87d2c561745f4cc21e363be4a75",
+      "license": "CC BY 4.0"
+    },
+    {
+      "path": "models/opus-mt-tc-base-en-ja/SOURCE.txt",
+      "size": 481,
+      "sha256": "a7c282602b2b171ea4848dd78f126fa3aecb40e42a5e9e3228d69407ebcb8583",
+      "license": "CC BY 4.0"
+    },
+    {
+      "path": "models/opus-mt-tc-base-en-ja/vocab.json",
+      "size": 1896459,
+      "sha256": "fdcb1beb6895fad2dcbee17d9d7e0b9ed1dfe016e34826d9299a8e08ffb75d67",
+      "license": "CC BY 4.0"
+    }
+  ]
+}

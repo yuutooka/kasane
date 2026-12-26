@@ -1,0 +1,61 @@
+kasane に同梱している、第三者のソフトウェア・モデル・素材と、そのライセンス
+
+ライセンスの全文は licenses\ にあります。Microsoft の「再頒布できる部品」（下の ★）は、使う人にも Microsoft の条件と
+同等以上の保護への同意を求めています。kasane を使うときは、★の各ライセンスの条件にも従ってください。
+
+■ .NET 10 の実行環境（panel\ の System.*.dll、coreclr.dll など、Microsoft）
+  MIT License — licenses\dotnet-LICENSE.txt
+  .NET に含まれる第三者の部品 — licenses\dotnet-THIRD-PARTY-NOTICES.txt
+  ★ coreclr.dll と Microsoft.DiaSymReader.Native.amd64.dll は .NET Library License — licenses\dotnet-library-license.txt
+
+■ Windows App SDK・WinUI 3 2.7.2（panel\ の Microsoft.*.dll など、Microsoft）★
+  licenses\WindowsAppSDK-license.txt、第三者の部品 — licenses\WindowsAppSDK-NOTICE.txt
+  Windows ML（panel\ の onnxruntime.dll 1.28.3、Microsoft.Windows.AI.MachineLearning.dll など）—
+  licenses\WindowsML-license.txt
+
+■ WebView2（panel\ の Microsoft.Web.WebView2.Core.dll・WebView2Loader.dll、Microsoft）
+  BSD 形式のライセンス — licenses\WebView2-LICENSE.txt、licenses\WebView2-NOTICE.txt
+
+■ Windows SDK for .NET（panel\Microsoft.Windows.SDK.NET.dll、Microsoft）★
+  Windows SDK のライセンス — https://aka.ms/WinSDKLicenseURL
+
+■ C#/WinRT（panel\WinRT.Runtime.dll、Microsoft）
+  MIT License — https://github.com/microsoft/CsWinRT/blob/master/LICENSE （文は licenses\onnxruntime-LICENSE.txt と同じ形）
+
+■ ONNX Runtime（ort\onnxruntime.dll、onnxruntime-windowsml 1.25.2、Microsoft）
+  MIT License — licenses\onnxruntime-LICENSE.txt、第三者の部品 — licenses\onnxruntime-ThirdPartyNotices.txt
+
+■ DirectML 1.15.4（ort\DirectML.dll、panel\DirectML.dll、Microsoft）★
+  licenses\DirectML-LICENSE.txt、licenses\DirectML-ThirdPartyNotices.txt
+
+■ FuguMT en-ja（models\fugumt-en-ja、Satoshi Takahashi）
+  CC BY-SA 4.0 — https://creativecommons.org/licenses/by-sa/4.0/
+  元: https://huggingface.co/staka/fugumt-en-ja
+  kasane で ONNX に書き出し、int8 に量子化しました（中の SOURCE.txt）。このフォルダーの物には、kasane のライセンスでは
+  なく CC BY-SA 4.0 が適用されます。
+
+■ OPUS-MT eng-jpn（models\opus-mt-tc-base-en-ja、Jörg Tiedemann・University of Helsinki、gsarti が transformers に変換）
+  CC BY 4.0 — https://creativecommons.org/licenses/by/4.0/
+  元: https://huggingface.co/gsarti/opus-mt-tc-base-en-ja
+  kasane で ONNX に書き出し、int8 に量子化しました（中の SOURCE.txt）。このフォルダーの物には CC BY 4.0 が適用されます。
+
+■ BudouX（kasane.exe に組み込んだ、日本語の文節の区切り。Copyright 2021 Google LLC）
+  Apache License 2.0 — licenses\Apache-2.0.txt
+  元: https://github.com/google/budoux （v0.9 の日本語のモデル ja.json）
+  区切りを求める処理は、kasane で Rust に書き直しました（src/look/budoux.rs）。
+
+■ WinUI の様式（kasane-panel に組み込んだ ToggleSwitch の様式。既定の物を写して並びを替えた物、Microsoft）
+  MIT License — https://github.com/microsoft/microsoft-ui-xaml/blob/main/LICENSE
+
+■ Zen Antique（panel\Assets\fonts\ZenAntique.ttf、The Zen Antique Project Authors。使う字だけを残した物）
+  SIL Open Font License 1.1 — panel\Assets\fonts\OFL-ZenAntique.txt
+  元: https://github.com/googlefonts/zen-antique
+
+■ Noto Serif・Noto Sans（操作パネルの見本の絵に描かれた字。書体のファイルは含みません。The Noto Project Authors）
+  SIL Open Font License 1.1 — https://openfontlicense.org/
+
+■ kasane.exe に組み込んだ Rust の標準ライブラリと部品
+  一覧と、それぞれの著作権表示・ライセンスの全文 — licenses\rust-crates.txt
+
+■ C の実行環境（kasane.exe に静的に組み込んだ Microsoft Visual C++ の実行環境）★
+  Visual Studio のライセンスの「再頒布できるコード」として組み込んでいます。

@@ -1,0 +1,39 @@
+"""公開する版の中身をそろえて、zip を作る。NPU 用の認識モデルは入れない。ふだんは build.ps1 が呼ぶ。
+使い方（リポジトリの直下で）:
+  python -X utf8 tools/dist/preview/pack.py <作業フォルダー> <kasane.exe> <パネルの組み立て結果> <モデルなどを取った所> <zip の名前>
+できる物: <作業フォルダー>/stage/kasane（setup.exe・MSI の元）と、それに portable.txt を足した zip。"""
+import hashlib,json,os,re,shutil,subprocess,sys,zipfile
+from pathlib import Path
+out,exe,panel,src,name=*map(Path,sys.argv[1:5]),sys.argv[5]
+here=Path(__file__).resolve().parent;dist=here.parent
+st=out/'stage/kasane'
+assert not st.exists(),f'先に {st} を片付ける'
+st.mkdir(parents=True)
+shutil.copyfile(exe,st/'kasane.exe');shutil.copytree(panel,st/'panel')
+for f in json.loads((here/'models.json').read_text(encoding='utf-8-sig'))['files']:
+    d=st/f['path'];d.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(src/f.get('from',f['path']),d)
+    assert hashlib.sha256(d.read_bytes()).hexdigest()==f['sha256'],f['path']
+text=lambda p:b'\xef\xbb\xbf'+p.read_text(encoding='utf-8-sig').replace('\r\n','\n').replace('\n','\r\n').encode()
+for a in (here/'README.txt',here/'LICENSE.txt',dist/'THIRD-PARTY.txt'):(st/a.name).write_bytes(text(a))
+subprocess.run([sys.executable,'-X','utf8',str(dist/'licenses.py'),str(st/'licenses'),str(panel),str(src/'onnxruntime')],check=True)
+files=sorted(p for p in st.rglob('*') if p.is_file())
+bad=[p for p in files if re.search(r'(?i)(^data$|\.jsonl$|settings\.json$|status\.json$|command\.json$|\.log$|\.pdb$|panel-winui\.json$)',p.name) or 'data' in p.relative_to(st).parts]
+assert not bad,bad
+# 名前と鍵が紛れていないか。照らす名前は、手元だけにある private-names.txt と、組み立てた人のユーザー名（CI の runneradmin は見ない）
+names=dist/'private-names.txt'
+who=names.read_text(encoding='utf-8').split() if names.exists() else []
+if not os.environ.get('GITHUB_ACTIONS'):who.append(os.environ['USERNAME'])
+pats=[w.lower().encode(c) for w in who for c in ('utf-8','utf-16-le')]
+key=re.compile(rb'(?<![\w-])(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AIza[\w-]{30,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:fx)')
+found=[]
+for p in files:
+    b=p.read_bytes();low=b.lower()
+    for w in pats:
+        i=low.find(w)
+        if i>=0:found.append(('名前',str(p.relative_to(st)),b[max(0,i-30):i+40]))
+    found+=[('鍵',str(p.relative_to(st)),m[0][:12]) for m in list(key.finditer(b))[:3]]
+assert not found,found
+with zipfile.ZipFile(out/name,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as f:
+    for p in files:f.write(p,'kasane/'+p.relative_to(st).as_posix())
+    f.writestr('kasane/portable.txt',text(dist/'portable.txt'),zipfile.ZIP_DEFLATED)
+print(len(files)+1,'files',(out/name).stat().st_size,'bytes')

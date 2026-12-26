@@ -1,0 +1,73 @@
+# preview-* のタグを付けたコミットから、公開する zip・setup.exe（・MSI）を作り、リリースの下書きに置く。
+# 公開はしない。下書きの中身を見た人が、GitHub の画面で「Publish release」を押す。
+# モデルは tools/dist/preview/models.json のリリース（models-*）に先に置いておく。
+name: release-preview
+
+on:
+  push:
+    tags: ["preview-*"]
+
+env:
+  # MSI を作る WiX の版。空なら、MSI は作らない。
+  #   5.0.2 …… 下の規約が付く前の版（Microsoft Reciprocal License）
+  #   7.0.1 …… 規約（Open Source Maintenance Fee、https://docs.firegiant.com/wix/osmf/）への同意が要る
+  WIX_VERSION: "5.0.2"
+  # 7.0.1 の規約に同意した印。このリポジトリの持ち主が、規約を読んで同意したときに、自分で wix7 と書く
+  WIX_EULA: ""
+
+permissions:
+  contents: write # リリースの下書き
+  id-token: write # 証明の署名
+  attestations: write # 証明の保存
+
+jobs:
+  package:
+    name: 組み立てと確認（Windows）
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+      - name: Rust
+        run: rustup update stable --no-self-update
+      - name: Inno Setup
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          $innoDir = Join-Path $env:RUNNER_TEMP 'inno'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0') {
+            throw 'Inno Setup の SHA-256 が一致しません'
+          }
+          $setup = Start-Process $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/NOICONS',"/DIR=`"$innoDir`"") -Wait -PassThru -WindowStyle Hidden
+          if ($setup.ExitCode -ne 0 -or -not (Test-Path (Join-Path $innoDir 'ISCC.exe'))) { throw 'Inno Setup の導入に失敗しました' }
+          $innoDir >> $env:GITHUB_PATH
+      - name: 単体テスト
+        run: cargo test --locked --release --bin kasane
+      - name: 組み立て
+        run: ./tools/dist/preview/build.ps1 -Tag $env:TAG -Wix $env:WIX_VERSION -WixEula $env:WIX_EULA
+      - name: 入れる・更新する・消す・もう片方で止まる
+        run: ./tools/dist/preview/test-install.ps1 -Tag $env:TAG
+      - name: どのコミットから作ったかの証明
+        # 公開のリポジトリなら、どの契約でも使える（非公開では、契約によって使えない）
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/preview/kasane-preview-*
+      - name: リリースの下書き
+        run: |
+          $files = @(Get-ChildItem target/preview -File -Filter 'kasane-preview-*') + @(Get-Item target/preview/SHA256SUMS.txt)
+          $notes = (Get-Content tools/dist/preview/release-notes.md -Raw).Replace('{タグ}', $env:TAG).Replace('{リポジトリ}', $env:GH_REPO)
+          if (-not ($files | Where-Object Extension -eq '.msi')) { $notes = $notes -replace '(?m)^- .*MSI.*\r?\n', '' }
+          Set-Content target/preview/notes.md $notes
+          gh release create $env:TAG $files.FullName --verify-tag --draft --prerelease --title "kasane $env:TAG" --notes-file target/preview/notes.md

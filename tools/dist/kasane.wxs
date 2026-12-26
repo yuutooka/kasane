@@ -1,0 +1,43 @@
+<!--
+  kasane の MSI（WiX 5 以降）。組み立ての build.ps1 が -d StageDir=... -d Version=... を渡す（wix build kasane.wxs -arch x64）。
+  Scope は perUserOrMachine: 標準はユーザーごと（ALLUSERS=2・MSIINSTALLPERUSER=1）で、管理者の許可は要らない。
+  そのとき ProgramFiles64Folder は %LOCALAPPDATA%\Programs に振り替わる（Single Package Authoring）。
+  黙って入れる: msiexec /i kasane.msi /qn  消す: msiexec /x kasane.msi /qn
+  MSI の古い版があれば上書きで更新し、setup.exe で入れた kasane（同じ場所に入る）があれば、入れる前に止める。
+  英語の OCR の確かめはしない（パネルと kasane check で知らせる）。設定・翻訳メモリ（%USERPROFILE%\.kasane）は残す。
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="kasane" Manufacturer="kasane" Version="$(Version)" Language="1041" Codepage="932"
+           UpgradeCode="3B8C5D21-7A4E-4F0C-B6D2-91E8A3C47F10" Scope="perUserOrMachine" Compressed="yes">
+    <SummaryInformation Description="画面の英語に日本語訳を重ねる" Codepage="932" />
+    <!-- 番号が同じ版どうしでも入れ替える（プレリリースは、番号を変えずに出し直すことがある） -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="新しい版の kasane が入っています。" />
+
+    <!-- setup.exe（kasane.iss の AppId）が書くアンインストールの登録 -->
+    <Property Id="KASANESETUP" Secure="yes">
+      <RegistrySearch Id="KasaneSetupUser" Root="HKCU" Name="UninstallString" Type="raw"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F0B7A52-3C1E-4D8B-9A47-2E5C0B1D8F63}_is1" />
+      <RegistrySearch Id="KasaneSetupMachine" Root="HKLM" Name="UninstallString" Type="raw"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F0B7A52-3C1E-4D8B-9A47-2E5C0B1D8F63}_is1" />
+    </Property>
+    <Launch Condition="Installed OR NOT KASANESETUP" Message="先に今の kasane をアンインストールしてください。設定は残ります。" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="kasane">
+        <!-- 配る中身（build.ps1 がそろえた stage\kasane）を全部 -->
+        <Files Include="$(StageDir)\**" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu">
+        <Shortcut Id="KasaneShortcut" Name="kasane" Description="画面の英語に日本語訳を重ねる"
+                  Target="[INSTALLFOLDER]panel\kasane-panel.exe" Arguments="--start"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\kasane" Name="shortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+  </Package>
+</Wix>
