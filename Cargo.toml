@@ -1,6 +1,6 @@
 [package]
 name = "kasane"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "画面の英語に日本語訳を重ねる（ライブ版の Google レンズ翻訳を目指す）"
 
