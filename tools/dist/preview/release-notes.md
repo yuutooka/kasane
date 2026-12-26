@@ -1,4 +1,4 @@
-NPU（AMD Ryzen AI）で動く自作の認識モデル K2・R1・W1 を加えた版です。ほかは [preview-2026-12-26](https://github.com/{リポジトリ}/releases/tag/preview-2026-12-26) と同じです。
+通常のパネルの「表示」で、カーソルの場所によっては設定の一覧をホイールでスクロールできなかった不具合を直した版です。ほかは [preview-2026-12-26.2](https://github.com/{リポジトリ}/releases/tag/preview-2026-12-26.2) と同じです。
 
 新しい操作パネル neo と、通常のパネルが入っています。neo は試作中、通常のパネルは開発中です。落ち着いた動作を優先するなら、[legacy](https://github.com/{リポジトリ}/releases/tag/legacy-2026-12-11) を使ってください。
 
