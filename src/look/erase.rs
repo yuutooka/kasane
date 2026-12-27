@@ -304,6 +304,10 @@ fn flat_from_border(img: &Rgb, res: &[f32], thr: f32) -> Vec<usize> {
 /// その端の 1 割の画素の色の平均を字の色、箱の画素の色の中央値を地の色として、字の色からの距離が 2 色の距離の
 /// 0.45 倍より近い画素を字にする。字の側と中央の差が 40 に満たない・字が箱の 3% に満たないか半分を超えるなら None。
 pub fn text_colour_mask(img: &Rgb, lines: &[Bx]) -> Option<Vec<u8>> {
+    text_colour_mask_with_edge(img, lines, 2)
+}
+
+fn text_colour_mask_with_edge(img: &Rgb, lines: &[Bx], horizontal: usize) -> Option<Vec<u8>> {
     let (w, h) = (img.w, img.h);
     let clip = |b: &Bx, pad: usize| (b.0.saturating_sub(pad).min(w), b.1.saturating_sub(pad).min(h), (b.2 + pad).min(w), (b.3 + pad).min(h));
     let luma = |p: [f32; 3]| 0.114 * p[0] + 0.587 * p[1] + 0.299 * p[2];
@@ -379,7 +383,8 @@ pub fn text_colour_mask(img: &Rgb, lines: &[Bx]) -> Option<Vec<u8>> {
     let mut m = vec![0u8; w * h];
     let (mut area, mut ink) = (0usize, 0usize);
     for b in lines {
-        let (x0, y0, x1, y1) = clip(b, 2);
+        let (_, y0, _, y1) = clip(b, 2);
+        let (x0, _, x1, _) = clip(b, horizontal);
         for y in y0..y1 {
             for x in x0..x1 {
                 area += 1;
@@ -963,7 +968,7 @@ pub fn erase_with(img: &Rgb, inner: Bx, dil: usize, hint: Hint) -> Erased {
         Hint::Lines(lines, _) => residual_mask_lines(img, inner, lines),
         _ => residual_mask(img, inner),
     };
-    erase_from(img, inner, dil, hint, first, None)
+    erase_from(img, inner, dil, hint, first, None, None)
 }
 
 /// `erase_with` に、もう求めてある `residual_mask_lines` の答え（同じ範囲・同じ行の箱）と、あれば地の見立てを渡す形。
@@ -974,6 +979,7 @@ fn erase_from(
     hint: Hint,
     first: (Vec<u8>, [[f32; 3]; 3], f32, Vec<f32>),
     seen: Option<LocalGround>,
+    limit: Option<&[u8]>,
 ) -> Erased {
     let (w, h) = (img.w, img.h);
     let (m_res, pl, sigma, res) = first;
@@ -1078,6 +1084,12 @@ fn erase_from(
         }
         m.iter_mut().zip(&theirs).for_each(|(m, theirs)| *m &= u8::from(*theirs == 0));
     }
+    // 試験設定。縁やにじみを足したあとで制限し、最初の塗りと更新時のマスクを一致させる。
+    if let Some(limit) = limit {
+        for (pixel, &allowed) in m.iter_mut().zip(limit) {
+            *pixel &= allowed;
+        }
+    }
     let (grain, cv) = band_texture(img, &m);
     let mut class = classify(sigma, grain, cv);
     // 面で塗るのは、消す所のすぐ外も面に乗っているときだけ。sigma は面の色に近い画素だけで測るので、色の境目をまたぐ
@@ -1129,8 +1141,57 @@ pub fn clear_lines(img: &Rgb, inner: Bx, lines: &[Bx], near: usize, button: bool
         }
     }
     let ink = first.0.clone();
-    let er = erase_from(img, inner, 1, Hint::Lines(lines, near), first, seen);
+    let er = erase_from(img, inner, 1, Hint::Lines(lines, near), first, seen, None);
     Cleared { out: er.out, mask: er.mask, ink: er.colour.unwrap_or(ink), plane, sigma, face: None }
+}
+
+/// 写真や絵の上の OCR 用。別の行の字色に引っ張られないよう、行ごとに周囲を含めて色を見積もる。
+/// 字色を絞れない行でも、離れた所までつながった模様を行ごと消さないようにする。
+fn ink_limit(img: &Rgb, lines: &[Bx]) -> Vec<u8> {
+    let mut seed = vec![0; img.w * img.h];
+    for &(x0, y0, x1, y1) in lines {
+        let (x1, y1) = (x1.min(img.w), y1.min(img.h));
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        let pad = (y1 - y0).clamp(4, 16);
+        let (l, t) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
+        let (r, b) = ((x1 + pad).min(img.w), (y1 + pad).min(img.h));
+        let patch = Rgb {
+            w: r - l,
+            h: b - t,
+            px: (t..b).flat_map(|y| img.px[y * img.w + l..y * img.w + r].iter().copied()).collect(),
+        };
+        // OCR が「chance」の c のように端の一字を落とすことがある。字色の推定は元の箱のまま、
+        // はっきり字色と合う画素だけ左右に半文字ほど探す。元の消去候補に無い物は消さない。
+        let reach = ((y1 - y0) / 2).clamp(2, 12);
+        let ink = text_colour_mask_with_edge(&patch, &[(x0 - l, y0 - t, x1 - l, y1 - t)], reach);
+        let extra = if ink.is_some() { reach } else { 0 };
+        for y in y0..y1 {
+            for x in x0.saturating_sub(extra)..(x1 + extra).min(img.w) {
+                if ink.as_ref().is_none_or(|pixels| pixels[(y - t) * patch.w + x - l] != 0) {
+                    seed[y * img.w + x] = 1;
+                }
+            }
+        }
+    }
+    // 色が混ざった字の縁と細い影を残さないための余白。訳の下地の形とは独立。
+    dilate(&seed, img.w, img.h, 2)
+}
+
+pub fn clear_tight(img: &Rgb, inner: Bx, lines: &[Bx], near: usize) -> Cleared {
+    let limit = ink_limit(img, lines);
+    let first = residual_mask_lines(img, inner, lines);
+    let (plane, sigma) = (first.1, first.2);
+    let mut ink = first.0.clone();
+    let er = erase_from(img, inner, 1, Hint::Lines(lines, near), first, None, Some(&limit));
+    if let Some(colour) = er.colour {
+        ink = colour;
+    }
+    for (pixel, &allowed) in ink.iter_mut().zip(&limit) {
+        *pixel &= allowed;
+    }
+    Cleared { out: er.out, mask: er.mask, ink, plane, sigma, face: None }
 }
 
 /// 塊のまわりの画素のうち、面から外れていても面に乗っているとみなす割合（%）。字の端が罫線・ボタンの縁に近いだけの塊。
@@ -1648,6 +1709,54 @@ pub fn free_extent(img: &Rgb, pl: &[[f32; 3]; 3], sigma: f32, inner: Bx, max: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tight_erase_keeps_picture_touching_line_and_clears_ink() {
+        let (img, clean, line) = written(
+            |x, y| if x >= 290 && y >= 52 { [85.0, 65.0, 45.0] } else { [25.0; 3] },
+            [235.0; 3],
+            0.0,
+            |_, _, _| ([0.0; 3], 0.0),
+        );
+        let tight = clear_tight(&img, line, &[line], 4);
+        let mut letters = 0;
+        for (i, px) in img.px.iter().enumerate() {
+            let (x, y) = (i % img.w, i / img.w);
+            if x > 298 || y > 68 {
+                assert_eq!(tight.mask[i], 0);
+                assert_eq!(tight.out.px[i], *px);
+            }
+            if px[0] > 220.0 && clean.px[i][0] < 50.0 {
+                letters += 1;
+                assert_eq!(tight.mask[i], 1, "{x} {y}");
+                assert!(tight.out.px[i][0] < 170.0);
+            }
+        }
+        assert!(letters > 100);
+    }
+
+    #[test]
+    fn tight_limit_includes_a_missed_first_letter_but_not_a_distant_picture() {
+        let mut img = Rgb { w: 108, h: 40, px: vec![[32.0; 3]; 108 * 40] };
+        for y in 12..27 {
+            for x in [3, 14, 23, 34, 45, 56, 67, 78] {
+                img.px[y * 108 + x..y * 108 + x + 3].fill([238.0; 3]);
+            }
+        }
+        let m = ink_limit(&img, &[(23, 10, 83, 30)]);
+        assert_eq!(m[18 * 108 + 14], 1);
+        assert_eq!(m[18 * 108 + 3], 0);
+    }
+
+    #[test]
+    fn tight_limit_falls_back_per_line_without_filling_the_gap() {
+        let img = Rgb { w: 40, h: 30, px: vec![[90.0; 3]; 1200] };
+        let m = ink_limit(&img, &[(0, 0, 20, 8), (12, 20, 40, 30), (8, 9, 8, 15)]);
+        assert_eq!(m[0], 1);
+        assert_eq!(m[1199], 1);
+        assert_eq!(m[14 * 40 + 15], 0);
+        assert_eq!(m[4 * 40 + 26], 0);
+    }
 
     #[test]
     fn shaded_button_preserves_gaps_and_tracks_the_current_surface() {

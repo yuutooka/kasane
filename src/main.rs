@@ -63,6 +63,9 @@ mod uia;
 mod w1data;
 mod wgc;
 
+// 配布版にはビルド元の絶対パスを埋め込まず、評価結果の記録には組み立て時のコミットを使う。
+const DIST_COMMIT: Option<&str> = option_env!("KASANE_DIST_COMMIT");
+
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -228,7 +231,7 @@ fn open_panel(args: &[String]) -> i32 {
     use std::path::{Path, PathBuf};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let executable = std::env::current_exe().ok();
-    let roots = panel_path::roots(executable.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    let roots = panel_path::app_roots(executable.as_deref());
     let env = std::env::var("KASANE_PANEL").ok().filter(|v| !v.is_empty());
     let godot_dir = env
         .as_deref()
@@ -239,7 +242,7 @@ fn open_panel(args: &[String]) -> i32 {
                 .iter()
                 .map(|root| root.join("panel"))
                 .find(|dir| dir.join("project.godot").is_file())
-                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("panel"))
+                .unwrap_or_else(|| roots.last().cloned().unwrap_or_default().join("panel"))
                 .to_string_lossy()
                 .into_owned()
         });
@@ -1284,7 +1287,7 @@ impl App {
             return;
         }
         println!("見本の窓に重ねます");
-        self.names.insert(w, "見本の窓（操作パネル）".to_string());
+        self.names.insert(w, "英文で試す窓（操作パネル）".to_string());
         self.overlays.start(h);
         if let Some(feeder) = self.overlays.feeder(h) {
             self.readers.start(h, feeder);
@@ -1416,6 +1419,7 @@ impl App {
                     || new.match_original_size != old.match_original_size
                     || new.tilted_text != old.tilted_text
                     || new.temporal_ground != old.temporal_ground
+                    || new.tight_erase != old.tight_erase
                     || new.stake_keep != old.stake_keep
                     || new.fit != old.fit
                     || new.style != old.style

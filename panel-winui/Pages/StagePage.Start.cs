@@ -245,7 +245,7 @@ public sealed partial class StagePage
         var engine = Live.Str(Live.Settings, "engine", "deepl");
         if (Doing is { } doing) return (doing, null, null);
         if (!Running) return ("いまは止まっている", null, "押すと、起動する");
-        if (Live.Str(Status, "state", "") == "error") return (Named(Turns, engine), Locked(engine) == true ? "API キーが要る" : "使えない", Short(Live.Str(Status, "message", "")));
+        if (Live.Str(Status, "state", "") == "error") return (Named(Turns, engine), Locked(engine) == true ? Want(engine) : "使えない", Short(Live.Str(Status, "message", "")));
         if (Live.Str(Status, "loading", "") is { Length: > 0 } loading) return (Named(Turns, loading), "読み込み中", null);
         return Covered.Length > 0 ? ($"{Covered.Length} つの窓を翻訳中", null, Titles) : ("訳す窓を待っている", null, "訳したい窓の上で、Ctrl+Alt+T を押す");
     }
@@ -561,7 +561,7 @@ public sealed partial class StagePage
         Cue.Kinds.Keys => ("カーソルの下の窓を訳す", null, "もう一度押すと、やめる"),
         Cue.Kinds.Windows => ($"{Covered.Length} つの窓を翻訳中", null, _first ? "この窓は、閉じておいてよい" : string.Join("、", Covered) is var all && all.Length > 24 ? all[..23] + "…" : all), // 上の文にかぶらないように、1 行だけ
         Cue.Kinds.Wait => (Named(Turns, Live.Str(Status, "loading", "")), "読み込み中", null),
-        Cue.Kinds.Trouble when Locked(Live.Str(Live.Settings, "engine", "deepl")) == true => (Named(Turns, Live.Str(Live.Settings, "engine", "deepl")), "API キーが要る", null),
+        Cue.Kinds.Trouble when Locked(Live.Str(Live.Settings, "engine", "deepl")) == true => (Named(Turns, Live.Str(Live.Settings, "engine", "deepl")), Want(Live.Str(Live.Settings, "engine", "deepl")), null),
         Cue.Kinds.Trouble => (Named(Turns, Live.Str(Live.Settings, "engine", "deepl")), "使えない", Short(Live.Str(Status, "message", ""))),
         Cue.Kinds.Failed => ("起動できない", null, Short(Failed ?? "")),
         Cue.Kinds.Run => ("起動中", null, null),

@@ -1,8 +1,6 @@
 //! `kasane check`: この PC で kasane が動く用意ができているかを出す（配った PC で流して、出た文を貼って返してもらう用）。
 //! 鍵の中身は出さない（あるか無いかだけ）。直す物は「[--]」の行に、どうすればよいかを添える。
 
-use std::path::Path;
-
 use crate::{k2, keys, local, marian, ocr, panel, panel_path};
 
 fn line(ok: bool, name: &str, detail: impl AsRef<str>) {
@@ -91,8 +89,14 @@ pub fn run() -> i32 {
         "鍵なしで訳せる local-light のモデル",
         if local::light_ready() { "あり" } else { "なし" },
     );
+    // 同梱しない物: 無くても困らないので、[--] ではなく、ただ書く
+    let more: Vec<&str> = ["local", "local-npu", "local-quality"].into_iter().filter(|e| local::ready(e)).collect();
+    println!(
+        "あとから足したローカルのエンジン: {}",
+        if more.is_empty() { "なし（操作パネルの「翻訳エンジン」からダウンロードできます）".into() } else { more.join("・") }
+    );
 
-    let roots = panel_path::roots(exe.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    let roots = panel_path::app_roots(exe.as_deref());
     match panel_path::winui(&roots) {
         Some(p) => line(true, "操作パネル", p.display().to_string()),
         None => line(false, "操作パネル", "見つかりません"),

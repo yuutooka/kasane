@@ -26,7 +26,9 @@ public static class LayoutCheck
         try
         {
             await Task.Delay(1500);
-            foreach (var (page, steps) in Plan(window))
+            // KASANE_LAYOUT_PAGE=engine のように、1 つの頁だけにもできる
+            var only = Environment.GetEnvironmentVariable("KASANE_LAYOUT_PAGE");
+            foreach (var (page, steps) in Plan(window).Where(p => string.IsNullOrEmpty(only) || p.Item1 == only))
             {
                 window.Go(page);
                 await Settle();
@@ -60,7 +62,9 @@ public static class LayoutCheck
                     if (Math.Abs(scroller.VerticalOffset - offset) > 0.5) moved.Insert(0, $"スクロール位置 {offset:0}→{scroller.VerticalOffset:0}");
                     offset = scroller.VerticalOffset;
                     report.Add($"{page} / {step.Name}: {(moved.Count == 0 ? "動いた要素なし" : $"{moved.Count} 個が動いた: " + string.Join("; ", moved.Take(6)))}（操作 {busy:0.0} ms）");
-                    await Shot(pageRoot, Path.Combine(outDir, $"{page}-{n++:00}-{step.Name}.png"));
+                    // 「タブ: …」の : は NTFS では別ストリームになる。全操作を通常の画像に残す。
+                    var fileName = string.Join("_", step.Name.Split(Path.GetInvalidFileNameChars()));
+                    await Shot(pageRoot, Path.Combine(outDir, $"{page}-{n++:00}-{fileName}.png"));
                     before = after;
                 }
             }
@@ -180,8 +184,8 @@ public static class LayoutCheck
             new("表示モード", Do(() => Find<ComboBox>("home", "Mode").SelectedIndex = 2)),
             new("起動の失敗", Do(() => { })),
         ]);
-        var engines = ((Kasane.Panel.Pages.EnginePage)w.PageElements.First(p => (string)p.Tag == "engine")).Rows;
-        yield return ("engine", engines.Select((r, i) => new Step($"エンジン{i + 1}", Do(() => r.IsChecked = true)))
+        var engines = (Kasane.Panel.Pages.EnginePage)w.PageElements.First(p => (string)p.Tag == "engine");
+        yield return ("engine", Engines.All.Select((e, i) => new Step($"エンジン{i + 1}", Do(() => engines.Choose(e.Id))))
             .Append(new Step("読み込み中", Set(RunningStatus("local", three, "loading", "deepl"))))
             .Append(new Step("失敗", Set(RunningStatus("local", three, "error", null, "DEEPL_API_KEY がありません"))))
             .Append(new Step("停止中", Set(new JsonObject())))

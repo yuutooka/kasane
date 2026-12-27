@@ -92,11 +92,22 @@ public sealed partial class StagePage
             Scene.Ground => new Zones(_set, _cells, Shapes) { SelectionOnly = true },
             Scene.Text => new Zones(_set, _cells, Modes) { Quiet = true },
             Scene.Read => new Zones(_set, _cells, Tongues, Board.Columns, make: (choice, _) => new Speech(_set, choice.Id == "auto" ? ["en", "ko", "zh-Hans", "zh-Hant"] : [choice.Id])) { Now = TongueNow },
-            _ => new Zones(_set, _cells, Turns, Board.Route, way: WayOf) { Now = EngineNow, Locked = Locked },
+            _ => new Zones(_set, _cells, Turns, Board.Route, way: WayOf) { Now = EngineNow, Locked = Locked, Key = id => LocalEngines.Lacking(id) ? "のモデルを入れる" : Locked(id) == true ? "の API キーを入れる" : "の API キーを替える" },
         };
         if (scene == Scene.Turn)
         {
-            choices.Wanted += (id, spot) => Keys.Show(Engines.All.First(e => e.Id == id), spot, Have);
+            choices.Wanted += (id, spot) =>
+            {
+                if (!LocalEngines.Lacking(id))
+                {
+                    if (Engines.All.First(e => e.Id == id) is { KeyVariables.Length: > 0 } engine) Keys.Show(engine, spot, Have);
+                    else choices.Release(false); // 開いている間に、モデルが入った
+                    return;
+                }
+                // モデルは、前のパネルの「翻訳エンジン」で落とす（容量・配布元・ライセンスを見てから）
+                choices.Release(false);
+                if (LocalEngines.Of(id) == ModelState.Missing) Lacked?.Invoke(id);
+            };
             choices.Moved += spot => Keys.Lay(spot);
         }
         choices.Picked += id => Live.Set(key, id);
@@ -112,7 +123,11 @@ public sealed partial class StagePage
     /// <summary>API キー・Windows の OCR の有無を、場面を開くたびに確かめ直す（窓を開いたまま、外で足した・消したときのため）。</summary>
     void Check(Scene scene, Zones choices)
     {
-        if (scene == Scene.Turn) Engines.RefreshVariables(DispatcherQueue, () => { choices.Remark(); Say(); });
+        if (scene == Scene.Turn)
+        {
+            Engines.RefreshVariables(DispatcherQueue, () => { choices.Remark(); Say(); });
+            LocalEngines.Refresh(DispatcherQueue);
+        }
         if (scene == Scene.Read) OcrPacks.Refresh(DispatcherQueue, choices.Remark);
     }
 
@@ -151,7 +166,8 @@ public sealed partial class StagePage
     }
 
     static bool Have(string name) => Given.Contains(name) || !Bare && Engines.Present(name) != false; // まだ確かめていない間は、ある物として見せる
-    static bool? Locked(string id) => Engines.All.FirstOrDefault(e => e.Id == id)?.KeyVariables is { Length: > 0 } names ? names.Any(name => !Have(name)) : null;
+    /// <summary>足りない物があるか（要らない物なら null）: API キーか、ローカルのモデル。</summary>
+    static bool? Locked(string id) => LocalEngines.Lacking(id) ? true : Engines.All.FirstOrDefault(e => e.Id == id)?.KeyVariables is { Length: > 0 } names ? names.Any(name => !Have(name)) : null;
 
     async Task<string?> Save(Engine engine, IReadOnlyList<(string Name, string Value)> given)
     {
@@ -173,10 +189,30 @@ public sealed partial class StagePage
         return null;
     }
 
+    /// <summary>何が足りないか（Locked のとき）。</summary>
+    static string Want(string id) => LocalEngines.Lacking(id) ? "モデルが要る" : "API キーが要る";
+
+    /// <summary>前に見た、使えないローカルのエンジン。</summary>
+    string _lacking = "";
+
+    /// <summary>ローカルのモデルの有無が変わったときだけ、合わせ直す（落としている間の進みは、ここには出さない）。</summary>
+    void Modelled()
+    {
+        var now = string.Join(' ', Engines.All.Select(e => e.Id).Where(LocalEngines.Lacking));
+        if (now == _lacking) return;
+        _lacking = now;
+        if (_choices.TryGetValue(Scene.Turn, out var turns)) turns.Remark();
+        Say();
+    }
+
+    /// <summary>モデルの入っていないエンジンが選ばれた（前のパネルで、入れる所を開いてもらう）。</summary>
+    public event Action<string>? Lacked;
+
     /// <summary>翻訳エンジンの、いまの様子。</summary>
     (string? State, string? Told) EngineNow(string id)
     {
-        if (Locked(id) == true) return ("API キーが要る", null);
+        if (LocalEngines.Of(id) == ModelState.Unsupported) return ("この PC では使えない", "AMD Ryzen AI の NPU（XDNA2）が要る");
+        if (Locked(id) == true) return (Want(id), LocalEngines.Lacking(id) ? "押すと、入れる所を開く" : null);
         if (Live.Str(Live.Settings, "engine", "deepl") != id || Status is not { } status) return (null, null);
         if (Live.Str(status, "loading", "") == id) return ("読み込み中", null);
         if (Live.Str(status, "state", "") == "error") return ("使えない", Short(Live.Str(status, "message", "")));

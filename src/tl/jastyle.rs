@@ -227,28 +227,47 @@ pub fn normalize(ja: &str, src: &str, role: &str, house: House) -> String {
 
 /// 原文の符号つきの数（ゲームの「Money-20」「HP +5」）の符号が訳で落ちていたら戻す（訳すと「お金 20」になり、
 /// 減ったのか増えたのか分からなくなる）。符号の前が数字の物（範囲 10-20・日付 2026-10-30）は符号ではないので見ない。
-fn keep_signs(t: &str, src: &str) -> String {
+pub(crate) fn keep_signs(t: &str, src: &str) -> String {
     let cs: Vec<char> = src.chars().collect();
     let mut out = t.to_string();
     for i in 0..cs.len() {
         let sign = cs[i];
-        if !matches!(sign, '-' | '+' | '\u{2212}') || i > 0 && cs[i - 1].is_ascii_digit() {
+        if !matches!(sign, '-' | '+' | '\u{2212}')
+            || i > 0 && cs[i - 1].is_ascii_digit()
+            || sign == '-' && unit_range(&cs, i)
+        {
             continue;
         }
-        let digits: String = cs[i + 1..].iter().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() || cs.get(i + 1 + digits.len()).is_some_and(|c| c.is_ascii_digit()) {
+        let digits = &cs[i + 1..number_end(&cs, i + 1)];
+        if digits.is_empty() {
             continue;
         }
-        // 訳の中の同じ数（前後が数字でない所）。前に符号があれば済み
+        // 小数や版番号の一部には付けない。複数の候補があるときは語順から符号を推測しない。
+        // 「-10 と +10」では、両方の文に残っている逆符号の数を除けば対象を一つに絞れる。
+        let unique = |text: &[char]| {
+            let (mut found, mut at, mut opposite) = (None, 0, 0);
+            while at < text.len() {
+                let end = number_end(text, at);
+                // 「-5」の符号を「.5」の途中に挿入しない。
+                if &text[at..end] == digits && (at == 0 || !matches!(text[at - 1], '.' | '．')) {
+                    let before = text[..at].iter().rev().find(|c| !c.is_whitespace());
+                    if sign != '+' && matches!(before, Some('+' | '＋')) {
+                        opposite += 1;
+                    } else if found.replace(at).is_some() {
+                        return None;
+                    }
+                }
+                at = end.max(at + 1);
+            }
+            found.map(|pos| (pos, opposite))
+        };
+        let Some((pos, count)) = unique(&cs) else { continue };
         let ts: Vec<char> = out.chars().collect();
-        let n = digits.chars().count();
-        let at = (0..ts.len().saturating_sub(n - 1)).find(|&j| {
-            ts[j..j + n].iter().copied().eq(digits.chars())
-                && !(j > 0 && ts[j - 1].is_ascii_digit())
-                && !ts.get(j + n).is_some_and(|c| c.is_ascii_digit())
-        });
-        let Some(j) = at else { continue };
-        let before = if j > 0 { Some(ts[j - 1]) } else { None };
+        let Some((j, matched)) = unique(&ts) else { continue };
+        if pos != i + 1 || count != matched {
+            continue;
+        }
+        let before = ts[..j].iter().rev().copied().find(|c| !c.is_whitespace() && !matches!(*c, '$' | '€' | '£' | '¥'));
         if matches!(before, Some('-' | '+' | '\u{2212}' | '\u{ff0d}' | '\u{ff0b}')) {
             continue;
         }
@@ -353,216 +372,296 @@ pub fn digit_runs(text: &str) -> Vec<String> {
     digit_runs_with(text.chars().map(|c| (c, 1.0))).into_iter().map(|(r, _)| r).collect()
 }
 
-/// 訳が原文の数を変えていないか（設計 wave3 §2: 訳す側が数を変えた・落とした訳は描かない）。原文の数字の並びの数
-/// （3 桁ごとの「,」は外し、`:` `/` `.` で分け、頭の 0 は外す: 「09:37」→ 9・37）が、どれも訳の中にある（同じ数だけ）か。
-/// 並ぶ順は見ない（日付・時刻は和文で順が変わる: 「Nov 14, 2026」→「2026年11月14日」、「09:37」→「9時37分」）。
-/// 訳にだけある数（月の名前が数になる）はかまわない。全角の数字・記号は半角にしてから比べる。
-/// 桁の語で言い換えた数は、値で比べる（「3 billion」→「30億」、「150k」→「15万」、「1.5 million」→「150万」: 前は
-/// 「3」が訳に無いとみなして、正しい訳を捨て、英語のまま残していた。2026-12-07 の Web ページの見出し）。
+/// 数の順は問わない（日付など）。訳にだけある数は許すが、同じ訳の数を二度は使わない。
 pub fn numbers_kept(src: &str, ja: &str) -> bool {
-    let (scaled, rest) = scaled_numbers(src);
-    if scaled.is_empty() {
-        return digits_kept(src, ja) || values_kept(src, ja);
-    }
-    // 桁の語の付いた数は値で（「3 billion」→「3万」は、数字の並びでは「3」が残って見える）、ほかの数はこれまでどおり
-    // 数字の並びで比べる（OCR が「15th」を「1 5th」と読んでも、並びなら「15」になる。値で比べると 1 と 5 になり、
-    // 段落ごと訳を捨てていた: 2026-12-07 の Web ページ）
-    let mut have = number_values(ja).0;
-    let values_ok = scaled.into_iter().all(|n| match have.iter().position(|h| *h == n) {
-        Some(i) => {
-            have.swap_remove(i);
-            true
-        }
-        None => false,
-    });
-    values_ok && digits_kept(&rest, ja)
+    number_gap(src, ja) == NumberGap::default()
 }
 
-/// 英語の桁の語の付いた数の値（`number_values` の決まり）と、その数を除いた残りの文。
-fn scaled_numbers(src: &str) -> (Vec<i128>, String) {
-    let chars: Vec<char> = src.chars().collect();
-    let unit_en = |w: &str| match w {
-        "k" | "K" | "thousand" | "thousands" => Some(1e3),
-        "M" | "mn" | "million" | "millions" => Some(1e6),
-        "B" | "bn" | "billion" | "billions" => Some(1e9),
-        "T" | "tn" | "trillion" | "trillions" => Some(1e12),
-        _ => None,
-    };
-    let (mut values, mut rest) = (Vec::new(), String::new());
-    let mut i = 0;
-    while i < chars.len() {
-        if !chars[i].is_ascii_digit() || (i > 0 && (chars[i - 1].is_ascii_digit() || chars[i - 1] == '.')) {
-            rest.push(chars[i]);
-            i += 1;
+/// どこにも無い数を優先し、次に回数の足りない数を比べる。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NumberGap {
+    pub lost: usize,
+    pub fewer: usize,
+}
+
+pub fn number_gap(src: &str, ja: &str) -> NumberGap {
+    if !src.chars().any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c)) {
+        return NumberGap::default();
+    }
+    let gap = compare_numbers(src, ja);
+    if gap == NumberGap::default() {
+        return gap;
+    }
+    // OCR が区切りの前後に空白を挟んだ場合だけ、詰め直して同じ規則で照合する。
+    let (a, b) = (repair_number_spacing(src), repair_number_spacing(ja));
+    if (a.is_some() || b.is_some())
+        && compare_numbers(a.as_deref().unwrap_or(src), b.as_deref().unwrap_or(ja)) == NumberGap::default()
+    {
+        return NumberGap::default();
+    }
+    gap
+}
+
+fn repair_number_spacing(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut last = 0;
+    let mut chars = text.char_indices().peekable();
+    let digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+    let punctuation = ['.', ',', '．', '，'];
+    while let Some((i, c)) = chars.next() {
+        // 先頭の 0 を略した小数と「0.5」の照合。箇条書きやファイル名にある点を一律に小数点にしない。
+        if matches!(c, '.' | '．')
+            && chars.peek().is_some_and(|(_, d)| digit(*d))
+            && (i == 0
+                || text[..i].ends_with(['$', '-', '−'])
+                || text[..i].ends_with(char::is_whitespace) && !text[..i].trim_end().ends_with(digit))
+        {
+            out.push_str(&text[last..i]);
+            out.push('0');
+            last = i;
             continue;
         }
-        let start = i;
-        let mut j = i;
-        while j < chars.len()
-            && (chars[j].is_ascii_digit()
-                || (matches!(chars[j], ',' | '.') && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit())))
-        {
-            j += 1;
+        if !matches!(c, ' ' | '　' | '\u{a0}' | '\u{202f}') {
+            continue;
         }
-        let num: String = chars[start..j].iter().filter(|c| **c != ',').collect();
-        let mut k = j;
-        while k < chars.len() && chars[k] == ' ' {
-            k += 1;
+        while chars.peek().is_some_and(|(_, c)| matches!(c, ' ' | '　' | '\u{a0}' | '\u{202f}')) {
+            chars.next();
         }
-        let word: String = chars[k..].iter().take_while(|c| c.is_ascii_alphabetic()).collect();
-        match (num.parse::<f64>(), unit_en(&word)) {
-            (Ok(n), Some(u)) => {
-                values.push((n * u).round() as i128);
-                i = k + word.chars().count();
-            }
-            _ => {
-                rest.extend(&chars[start..j]);
-                i = j;
-            }
+        let Some(&(j, _)) = chars.peek() else { break };
+        let left = &text[..i];
+        let right = &text[j..];
+        let near_point = left.ends_with(digit)
+            && right.strip_prefix(punctuation).is_some_and(|s| s.trim_start().starts_with(digit))
+            || right.starts_with(digit)
+                && left.strip_suffix(punctuation).is_some_and(|s| s.trim_end().ends_with(digit));
+        // 桁区切りは 3 桁に限る。単に「10 10」を「1010」にしてはいけない。
+        let grouped = left.ends_with(digit)
+            && right.starts_with(digit)
+            && left.chars().rev().take(4).take_while(|&c| digit(c)).count() <= 3
+            && right.chars().take(4).take_while(|&c| digit(c)).count() == 3;
+        if near_point || grouped {
+            out.push_str(&text[last..i]);
+            last = j;
         }
     }
-    (values, rest)
-}
-
-/// `numbers_kept` の、数字の並びで比べる方。
-fn digits_kept(src: &str, ja: &str) -> bool {
-    fn numbers(text: &str) -> Vec<String> {
-        let half: String = text
-            .chars()
-            .map(|c| match c {
-                '\u{ff10}'..='\u{ff19}' | '\u{ff0c}' | '\u{ff0e}' | '\u{ff0f}' | '\u{ff1a}' | '\u{ff05}' => {
-                    char::from_u32(c as u32 - 0xfee0).unwrap()
-                }
-                c => c,
-            })
-            .collect();
-        let mut out = Vec::new();
-        for run in digit_runs(&half) {
-            let cs: Vec<char> = run.chars().collect();
-            // 3 桁ごとの「,」（後ろにちょうど 3 桁の数字が続く物）は外す
-            let joined: String = (0..cs.len())
-                .filter(|&i| {
-                    !(cs[i] == ','
-                        && cs[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count() == 3)
-                })
-                .map(|i| cs[i])
-                .collect();
-            for n in joined.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()) {
-                let t = n.trim_start_matches('0');
-                out.push(if t.is_empty() { "0".to_string() } else { t.to_string() });
-            }
-        }
-        out
+    if out.is_empty() {
+        return None;
     }
-    let mut have = numbers(ja);
-    numbers(src).into_iter().all(|n| match have.iter().position(|h| *h == n) {
-        Some(i) => {
-            have.swap_remove(i);
-            true
+    out.push_str(&text[last..]);
+    Some(out)
+}
+
+fn compare_numbers(src: &str, ja: &str) -> NumberGap {
+    let mut gap = NumberGap::default();
+    let mut have = std::collections::HashMap::new();
+    for (value, _) in number_values(ja) {
+        *have.entry(value).or_insert(0usize) += 1;
+    }
+    // 09:37 → 9時37分のように部分ごとに照合するが、時刻全体が欠けても損失は 1 件。
+    let mut missing = false;
+    for (value, continuation) in number_values(src) {
+        if !continuation {
+            missing = false;
         }
-        None => false,
-    })
-}
-
-/// `numbers_kept` の、値で比べる方: 原文の数の値（英語の桁の語 k・thousand・million・mn・M・billion・bn・B・
-/// trillion・tn を掛けた値）が、どれも訳の数の値（千・万・億・兆を掛け、「3億5000万」のように続く物は足した値）に
-/// ある（同じ数だけ）か。
-fn values_kept(src: &str, ja: &str) -> bool {
-    let mut have = number_values(ja).0;
-    let want = number_values(src).0;
-    !want.is_empty()
-        && want.into_iter().all(|n| match have.iter().position(|h| *h == n) {
-            Some(i) => {
-                have.swap_remove(i);
-                true
+        match have.get_mut(&value) {
+            None if !missing => {
+                gap.lost += 1;
+                missing = true;
             }
-            None => false,
-        })
+            None => {}
+            Some(0) => gap.fewer += 1,
+            Some(left) => *left -= 1,
+        }
+    }
+    gap
 }
 
-/// 文の中の数の値（桁の語・桁の字を掛けた値。小数は値にしてから整数に丸める）と、英語の桁の語があったか。
-fn number_values(text: &str) -> (Vec<i128>, bool) {
-    let half: Vec<char> = text
+/// 桁の語の終わりと 10 の指数。小文字の m、b、t は距離や重さと区別できないので扱わない。
+fn scale_at(chars: &[char], end: usize) -> (usize, usize) {
+    let mut j = end;
+    while chars.get(j).is_some_and(|c| c.is_whitespace()) {
+        j += 1;
+    }
+    match chars.get(j) {
+        Some('千') => return (j + 1, 3),
+        Some('万') => return (j + 1, 4),
+        Some('億') => return (j + 1, 8),
+        Some('兆') => return (j + 1, 12),
+        _ => {}
+    }
+    let word: String = chars[j..].iter().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let power = match word.as_str() {
+        "k" | "K" => 3,
+        "M" => 6,
+        "B" => 9,
+        "T" => 12,
+        _ => match word.to_ascii_lowercase().as_str() {
+            "thousand" | "thousands" => 3,
+            "mn" | "million" | "millions" => 6,
+            "bn" | "billion" | "billions" => 9,
+            "tn" | "trillion" | "trillions" => 12,
+            _ => return (end, 0),
+        },
+    };
+    (j + word.len(), power)
+}
+
+/// 浮動小数に丸めず小数点を移す。桁の語がないときは小数や版番号の末尾の 0 も残す。
+fn scaled_value(raw: &str, power: usize) -> String {
+    let raw = raw.trim_start_matches('0');
+    let mut value = if raw.is_empty() || raw.starts_with('.') { format!("0{raw}") } else { raw.to_string() };
+    if power == 0 || value.matches('.').count() > 1 {
+        return value;
+    }
+    let pos = value.find('.').unwrap_or(value.len()) + power;
+    value.retain(|c| c != '.');
+    if pos >= value.len() {
+        value.push_str(&"0".repeat(pos - value.len()));
+    } else {
+        value.insert(pos, '.');
+        value.truncate(value.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    scaled_value(&value, 0)
+}
+
+/// 「10%-20%」「30 fps - 60 fps」のように同じ単位を挟むハイフンは範囲記号。
+fn unit_range(chars: &[char], dash: usize) -> bool {
+    let unit_char =
+        |c: char| c.is_ascii_alphabetic() || matches!(c, '%' | '％' | '°' | '℃' | '度' | '秒' | '分' | '円');
+    let mut left = chars[..dash].iter().rev().copied().skip_while(|c| c.is_whitespace()).peekable();
+    let mut unit = Vec::new();
+    while left.peek().is_some_and(|c| unit_char(*c)) {
+        unit.push(left.next().unwrap());
+    }
+    if unit.is_empty() || !left.find(|c| !c.is_whitespace()).is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut right = chars[dash + 1..].iter().copied().skip_while(|c| c.is_whitespace()).peekable();
+    if !right.peek().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    right
+        .skip_while(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| unit_char(*c))
+        .eq(unit.into_iter().rev())
+}
+
+/// 「7-10」「2026-12-26」の区切りは負号ではない。-$10 や $-10 も読む。
+fn negative(chars: &[char], start: usize) -> bool {
+    let pos = chars[..start].iter().rposition(|c| !c.is_whitespace() && !matches!(*c, '$' | '€' | '£' | '¥'));
+    let Some(i) = pos else { return false };
+    match chars[i] {
+        '−' => true,
+        '-' => {
+            !chars[..i].iter().rev().find(|c| !c.is_whitespace()).is_some_and(|c| c.is_ascii_digit())
+                && !unit_range(chars, i)
+        }
+        _ => false,
+    }
+}
+
+/// 先頭の 0 を略した小数の点か。単独の数・金額・符号・明確な単位は初回から小数で照合する。
+/// 「v.5」「...5」や OCR が離した「1 .5」の点はここでは数に含めない。
+fn fraction_at(chars: &[char], dot: usize) -> bool {
+    if !matches!(chars.get(dot), Some('.' | '．')) || !chars.get(dot + 1).is_some_and(char::is_ascii_digit) {
+        return false;
+    }
+    if dot > 0 {
+        match chars[dot - 1] {
+            '$' | '€' | '£' | '¥' | '-' | '−' | '+' | '(' | '[' | '（' => return true,
+            c if c.is_whitespace() => {}
+            _ => return false,
+        }
+    }
+    let left = chars[..dot].iter().rev().find(|c| !c.is_whitespace());
+    if left.is_some_and(char::is_ascii_digit) {
+        return false;
+    }
+    let end = dot + 1 + chars[dot + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let tail = &chars[end..];
+    if left.is_none() && tail.iter().all(|c| c.is_whitespace()) {
+        return true;
+    }
+    if matches!(tail.first(), Some('%' | '°' | '℃' | '秒' | '円')) || scale_at(chars, end).1 > 0 {
+        return true;
+    }
+    let word: String =
+        tail.iter().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_alphabetic()).collect();
+    matches!(word.to_ascii_lowercase().as_str(), "s" | "ms" | "second" | "seconds")
+}
+
+/// 桁と符号を含めた値、時刻・日付の続きか。英語・日本語とも同じ規則で読む。
+fn number_values(text: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = text
         .chars()
         .map(|c| match c {
-            '\u{ff10}'..='\u{ff19}' | '\u{ff0c}' | '\u{ff0e}' => char::from_u32(c as u32 - 0xfee0).unwrap(),
-            c => c,
+            '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+            _ => c,
         })
         .collect();
-    let unit_ja = |c: char| match c {
-        '千' => Some(1e3),
-        '万' => Some(1e4),
-        '億' => Some(1e8),
-        '兆' => Some(1e12),
-        _ => None,
-    };
-    let unit_en = |w: &str| match w {
-        "k" | "K" | "thousand" | "thousands" => Some(1e3),
-        // 小文字 1 字の m・b・t は単位（メートル・トン）のことが多いので、桁の語とみなさない
-        "M" | "mn" | "million" | "millions" => Some(1e6),
-        "B" | "bn" | "billion" | "billions" => Some(1e9),
-        "T" | "tn" | "trillion" | "trillions" => Some(1e12),
-        _ => None,
-    };
-    let mut out: Vec<i128> = Vec::new();
-    let mut scaled = false;
-    // 和文の「3億5000万」: 前の桁の字のすぐあとに続く、より小さい桁の数は足す
-    let mut acc: Option<(f64, f64, usize)> = None; // (値, 最後の桁, 終わった位置)
-    let mut i = 0;
-    while i < half.len() {
-        if !half[i].is_ascii_digit() {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let (mut i, mut previous_end, mut previous_power) = (0, 0, 0);
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() && !fraction_at(&chars, i) {
             i += 1;
             continue;
         }
         let start = i;
         let mut num = String::new();
-        let mut dot = false;
-        while i < half.len() {
-            let c = half[i];
-            if c.is_ascii_digit() {
-                num.push(c);
-            } else if c == ',' && half[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count() == 3 {
-                // 3 桁ごとの「,」
-            } else if c == '.' && !dot && half.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
-                dot = true;
-                num.push('.');
+        while i < chars.len() {
+            let next_digit = chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+            match chars[i] {
+                c if c.is_ascii_digit() => num.push(c),
+                '.' if next_digit => num.push('.'),
+                ',' if chars[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count() == 3 => {}
+                // OCR が序数を「1 5th」と分けた場合だけつなぐ。別々の 1 と 5 は消費しない。
+                ' ' if next_digit
+                    && matches!(chars.get(i + 2..i + 4), Some(['s', 't'] | ['n', 'd'] | ['r', 'd'] | ['t', 'h'])) => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        let (end, power) = scale_at(&chars, i);
+        let mut value = scaled_value(&num, power);
+        i = end;
+        // 3億5000万、-1万5000 のように、桁が小さくなる場合は同じ数。
+        let joined = || {
+            let a = out.last()?.0.parse::<i128>().ok()?;
+            let b = value.parse::<i128>().ok()?;
+            if a < 0 {
+                a.checked_sub(b)
             } else {
-                break;
+                a.checked_add(b)
             }
-            i += 1;
-        }
-        let Ok(n) = num.parse::<f64>() else { continue };
-        // 桁の字・桁の語（空白をはさんでよい）
-        let mut j = i;
-        while j < half.len() && half[j] == ' ' {
-            j += 1;
-        }
-        let mut unit = 1.0;
-        if let Some(u) = half.get(i).copied().and_then(unit_ja) {
-            unit = u;
-            i += 1;
+        };
+        if let Some(total) = (start == previous_end && previous_power > power).then(joined).flatten() {
+            out.last_mut().unwrap().0 = total.to_string();
         } else {
-            let word: String = half[j..].iter().take_while(|c| c.is_ascii_alphabetic()).collect();
-            if let Some(u) = unit_en(&word) {
-                unit = u;
-                scaled = true;
-                i = j + word.chars().count();
+            if negative(&chars, start) {
+                value.insert(0, '-');
             }
+            let continuation = start > 1 && matches!(chars[start - 1], ':' | '/') && chars[start - 2].is_ascii_digit();
+            out.push((value, continuation));
         }
-        let value = n * unit;
-        match acc {
-            Some((total, last, end)) if end == start && unit < last => acc = Some((total + value, unit, i)),
-            Some((total, _, _)) => {
-                out.push(total.round() as i128);
-                acc = Some((value, unit, i));
-            }
-            None => acc = Some((value, unit, i)),
-        }
+        previous_end = end;
+        previous_power = power;
     }
-    if let Some((total, _, _)) = acc {
-        out.push(total.round() as i128);
+    out
+}
+
+/// `i` から始まる数（数字と、間の「:/.,」）の終わり。数字で始まらなければ `i`。
+fn number_end(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len()
+        && (chars[i].is_ascii_digit()
+            || (i > 0
+                && chars[i - 1].is_ascii_digit()
+                && matches!(chars[i], ':' | '/' | '.' | ',')
+                && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())))
+    {
+        i += 1;
     }
-    (out, scaled)
+    i
 }
 
 /// 画面の札によく出る 1〜2 語の英語の、決まった訳（2026-11-16: 軽い翻訳モデルが札の語を文の語として訳した:
@@ -636,20 +735,37 @@ pub fn mask_numbers(src: &str) -> Option<(String, char, Vec<String>)> {
     let (mut out, mut nums) = (String::new(), Vec::new());
     let mut i = 0;
     while i < chars.len() {
-        if !chars[i].is_ascii_digit() {
+        let fraction = fraction_at(&chars, i);
+        let end = number_end(&chars, i + usize::from(fraction));
+        if end == i {
             out.push(chars[i]);
             i += 1;
             continue;
         }
-        let start = i;
-        while i < chars.len()
-            && (chars[i].is_ascii_digit()
-                || (matches!(chars[i], ':' | '/' | '.' | ',')
-                    && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())))
+        // 訳し直すときだけ、明確な桁の語も数と一緒に保護する。M や K は単位にもなるので訳し手に残す。
+        let raw: String = if fraction {
+            format!("0.{}", chars[i + 1..end].iter().collect::<String>())
+        } else {
+            chars[i..end].iter().collect()
+        };
+        let (after, power) = scale_at(&chars, end);
+        let long_scale = chars[end..after].iter().filter(|c| c.is_ascii_alphabetic()).count() >= 6;
+        let value = raw.replace(',', "");
+        if long_scale && !raw.contains([':', '/']) && raw.matches('.').count() <= 1
+            && raw.split(',').skip(1).all(|s| s.split('.').next().unwrap().len() == 3)
         {
-            i += 1;
+            let (places, suffix) = match power {
+                12 => (12, "兆"),
+                9 => (8, "億"),
+                6 => (4, "万"),
+                _ => (3, "千"),
+            };
+            nums.push(format!("{}{suffix}", scaled_value(&value, power - places)));
+            i = after;
+        } else {
+            nums.push(raw);
+            i = end;
         }
-        nums.push(chars[start..i].iter().collect::<String>());
         out.push(mark);
         out.push_str(&nums.len().to_string());
     }
@@ -658,6 +774,23 @@ pub fn mask_numbers(src: &str) -> Option<(String, char, Vec<String>)> {
 
 /// `mask_numbers` の目印を、訳 `ja` の中で元の数に戻す。目印が 1 つでも欠けた・余った訳は None（全角の目印も読む）。
 pub fn unmask_numbers(ja: &str, mark: char, nums: &[String]) -> Option<String> {
+    let (out, seen) = unmask(ja, mark, nums)?;
+    seen.iter().all(|&c| c == 1).then_some(out)
+}
+
+/// `unmask_numbers` と同じ。ただし、目印が欠けた・2 回出た訳も、残った目印を数に戻して返す（ほかに良い訳が無いときに
+/// 比べる: `number_gap`）。数に戻せない目印（番号の無い `X`・知らない番号）が残る訳は None。
+pub fn unmask_some_numbers(ja: &str, mark: char, nums: &[String]) -> Option<String> {
+    let (out, seen) = unmask(ja, mark, nums)?;
+    let full = char::from_u32(mark as u32 + 0xfee0).unwrap_or(mark);
+    let bare = |t: &str| t.chars().filter(|c| *c == mark || *c == full).count();
+    let back: usize = seen.iter().sum();
+    // 戻した数は字を足さないので、目印の字が残っていれば、番号の落ちた目印
+    (back > 0 && bare(ja) == back && bare(&out) == 0).then_some(out)
+}
+
+/// 目印を数に戻した訳と、目印ごとの出た回数。知らない番号があれば None。
+fn unmask(ja: &str, mark: char, nums: &[String]) -> Option<(String, Vec<usize>)> {
     let full = char::from_u32(mark as u32 + 0xfee0).unwrap_or(mark);
     let chars: Vec<char> = ja.chars().collect();
     let digit = |c: char| match c {
@@ -686,7 +819,7 @@ pub fn unmask_numbers(ja: &str, mark: char, nums: &[String]) -> Option<String> {
         out.push(chars[i]);
         i += 1;
     }
-    seen.iter().all(|&c| c == 1).then_some(out)
+    Some((out, seen))
 }
 
 #[cfg(test)]
@@ -747,6 +880,18 @@ mod tests {
     }
 
     #[test]
+    fn retry_keeps_scale_words_with_their_values() {
+        let src = "1.5 million views and 120 comments";
+        let (masked, mark, nums) = mask_numbers(src).unwrap();
+        assert_eq!(masked, "X1 views and X2 comments");
+        let ja = unmask_numbers("X2件のコメントとX1回の再生", mark, &nums).unwrap();
+        assert_eq!(ja, "120件のコメントと150万回の再生");
+        assert!(numbers_kept(src, &ja));
+        assert_eq!(mask_numbers("1.6 million views").unwrap().2, ["160万"]);
+        assert_eq!(mask_numbers("3 billion and 5 m").unwrap().2, ["30億", "5"]);
+    }
+
+    #[test]
     fn translations_must_keep_the_numbers() {
         assert!(numbers_kept("Willpower : 95 / 100", "意志力 : 95 / 100"));
         assert!(numbers_kept("P.M. 09:37 Residential Area", "午後9時37分 住宅街"));
@@ -776,6 +921,141 @@ mod tests {
     }
 
     #[test]
+    fn broken_number_spacing_and_ranges_keep_their_values() {
+        for (src, right) in [
+            ("v1 .7. 2", "バージョン1.7.2"),
+            ("Price 19. 99", "価格19.99"),
+            ("19.99", "１９． ９９ドル"),
+            ("1, 200 points", "1200ポイント"),
+            ("1 200 points", "1,200ポイント"),
+            ("Wait .5 seconds", "0.5秒待つ"),
+            ("10% - 20%", "10〜20%"),
+            ("30 fps - 60 fps", "30〜60 fps"),
+            ("5 km - 10 km", "5〜10キロ"),
+        ] {
+            assert!(numbers_kept(src, right), "{src} -> {right}");
+        }
+        for (src, wrong) in [
+            ("19. 99", "20.00"),
+            ("v1 .7. 2", "1.7.3"),
+            ("10 10", "1010"),
+            ("10. 5", "10.5万"),
+            ("10% - 20%", "10%〜30%"),
+            ("Temperature: - 10 degrees", "気温は+10度"),
+            ("1. 2 million views, 120 comments", "120万回再生"),
+        ] {
+            assert!(!numbers_kept(src, wrong), "{src} -> {wrong}");
+        }
+        assert_eq!(keep_signs("10〜20%", "10%-20%"), "10〜20%");
+    }
+
+    #[test]
+    fn decimal_without_leading_zero_is_not_an_integer() {
+        for (src, ja) in [
+            (".5", "0.5"),
+            ("Wait .5 seconds", "0.5秒待つ"),
+            ("Wait .25 hours", "0.25時間待つ"),
+            (". 5 items", ".5個"),
+            ("−.5°C", "-0.5度"),
+            ("$.50", "0.50ドル"),
+            ("(.5 million)", "50万"),
+            ("－．５", "−0.5"),
+            ("v.5", "第5版"),
+            ("1 .5", "1.5"),
+        ] {
+            assert!(numbers_kept(src, ja), "{src} -> {ja}");
+        }
+        for (src, ja) in [(".5", "5"), ("Wait .5 seconds", "5秒待つ"), ("5", ".5"), ("-.5", "0.5"), ("$.50", "50ドル")] {
+            assert!(!numbers_kept(src, ja), "{src} -> {ja}");
+        }
+        assert_eq!(keep_signs(".5", "-5"), ".5");
+        assert_eq!(mask_numbers("Cost $.5 or .5 million").unwrap().2, ["0.5", "50万"]);
+    }
+
+    #[test]
+    fn scales_signs_and_repeated_values_must_each_match_once() {
+        for (src, wrong) in [
+            ("10 dollars", "10万ドル"),
+            ("10 dollars", "10 万ドル"),
+            ("−10 degrees", "＋10度"),
+            ("-10°C", "10℃"),
+            ("-$10", "10ドル"),
+            ("1.2 million views and 120 comments", "120万回再生"),
+            ("1.2 million views and 1200000 comments", "120万回再生"),
+            ("1.5 million views", "160万回再生"),
+            ("1.5000001 million", "150万"),
+            ("1.5 dollars", "1.5万ドル"),
+            ("10/10", "10"),
+        ] {
+            assert!(!numbers_kept(src, wrong), "{src} -> {wrong}");
+        }
+        for (src, right) in [
+            ("1.2 million views and 120 comments", "120件のコメントと120万回再生"),
+            ("1.6 Million views", "１６０万回再生"),
+            ("-1.5 million", "−150万"),
+            ("-10 degrees", "－１０度"),
+            ("-$10", "−10ドル"),
+            ("7-10%", "7〜10％"),
+            ("2026-12-26", "2026年12月26日"),
+            ("09:37", "9時37分"),
+        ] {
+            assert!(numbers_kept(src, right), "{src} -> {right}");
+        }
+    }
+
+    #[test]
+    fn decimals_and_versions_are_whole_numbers_for_comparison() {
+        for (src, wrong) in [
+            ("Version 1.7", "バージョン1.8"),
+            ("v1.7", "v1.6.7"),
+            ("v1.7.2", "v1.2.7"),
+            ("2.2x", "2.4倍"),
+            ("Price 19.99", "価格20.00"),
+            ("Price 20", "価格19.99"),
+            ("Price 1.20", "価格20.1"),
+            ("10,000 users on 1.7", "1.8 の利用者は1万人"),
+        ] {
+            assert!(!numbers_kept(src, wrong), "{src} -> {wrong}");
+            assert_eq!(number_gap(src, wrong).lost, 1, "{src} -> {wrong}");
+        }
+        assert!(numbers_kept("v1.7.2 for 19.99", "１９．９９で v１．７．２"));
+        assert!(numbers_kept("10,000 users on 1.7", "1.7 の利用者は1万人"));
+    }
+
+    #[test]
+    fn the_translation_with_the_closer_numbers_wins() {
+        let gap = |lost, fewer| NumberGap { lost, fewer };
+        let save = "Savegames: Your 1.6 savegames will load on 1.7, and 1.7 saves also work if you go back to 1.6.";
+        assert_eq!(number_gap(save, "1.6 のセーブは 1.7 で読め、1.7 のセーブも 1.6 に戻して使えます。"), gap(0, 0));
+        // 1 回にまとめた訳は、後半を落とした訳より合っている
+        assert_eq!(number_gap(save, "1.6 のセーブは 1.7 で読め、1.6 に戻しても使えます。"), gap(0, 1));
+        assert_eq!(number_gap(save, "Savegames: 1.6のSavegameは1.7でロードされる。"), gap(0, 2));
+        assert_eq!(number_gap(save, "セーブデータは新しい版でロードされる。"), gap(4, 0));
+        let stress = "In our stress tests, a late-game colony ran at 2.2x better performance on 1.7 compared to 1.6, \
+            and a modpack with 1500 mods (!) went from 14 minutes to 6 minutes to load.";
+        assert_eq!(number_gap(stress, "1.6.7よりも2.2倍で動作し、1500 modsは14分から6分にロードされました。"), gap(2, 0));
+        assert_eq!(number_gap(stress, "1.7 は 1.6 の 2.2 倍で動き、1500 個の mod は 14 分から 6 分になりました。"), gap(0, 0));
+        // 時刻・桁の語・3 桁ごとの「,」は、書き方が変わっても同じ数
+        assert_eq!(number_gap("From 09:37 to 10:00, 3 times", "9時37分から10時まで"), gap(2, 0));
+        assert_eq!(number_gap("10,000 users and 3 billion views in 7 days", "1万人と30億回の再生"), gap(1, 0));
+        assert_eq!(number_gap("Willpower : 95 / 100", "意志力 : 59 / 100"), gap(1, 0));
+        assert_eq!(number_gap("At 09:37, 9 people", "9時37分に人が"), gap(0, 1));
+        assert!(gap(0, 9) < gap(1, 0));
+    }
+
+    #[test]
+    fn a_partly_kept_mask_is_still_restored_for_comparison() {
+        let (m, mark, nums) = mask_numbers("Your 1.6 saves load on 1.7, and 1.7 saves work on 1.6.").unwrap();
+        assert_eq!(m, "Your X1 saves load on X2, and X3 saves work on X4.");
+        assert_eq!(unmask_some_numbers("X1 のセーブは Ｘ2 で動く。", mark, &nums).as_deref(), Some("1.6 のセーブは 1.7 で動く。"));
+        assert_eq!(unmask_numbers("X1 のセーブは X2 で動く。", mark, &nums), None);
+        // 番号の無い目印・知らない番号・目印の無い訳は使わない
+        assert_eq!(unmask_some_numbers("X1 のセーブは X で動く。", mark, &nums), None);
+        assert_eq!(unmask_some_numbers("X1 のセーブは X9 で動く。", mark, &nums), None);
+        assert_eq!(unmask_some_numbers("セーブは動く。", mark, &nums), None);
+    }
+
+    #[test]
     fn signs_dropped_from_numbers_are_put_back() {
         assert_eq!(keep_signs("お金20 力を得る", "Money-20 Gain Strength"), "お金-20 力を得る");
         assert_eq!(keep_signs("体力5", "HP+5"), "体力+5");
@@ -787,6 +1067,14 @@ mod tests {
         assert_eq!(keep_signs("お金が減った", "Money-20"), "お金が減った");
         // 同じ数字が別の数の一部（120）なら、そこには付けない
         assert_eq!(keep_signs("120 のうち 20", "120 of -20"), "120 のうち -20");
+        assert_eq!(keep_signs("気温は - 10度", "Temperature -10"), "気温は - 10度");
+        assert_eq!(keep_signs("今は - 10度、昨日は + 10度", "Now -10, yesterday +10"), "今は - 10度、昨日は + 10度");
+        assert_eq!(keep_signs("10 と 10", "-10 and +10"), "10 と 10");
+        assert_eq!(keep_signs("昨日は+ 10度、今は10度", "Now -10, yesterday +10"), "昨日は+ 10度、今は-10度");
+        assert_eq!(keep_signs("昨日は+ 10度", "Now -10, yesterday +10"), "昨日は+ 10度");
+        assert_eq!(keep_signs("価格は19.99ドル", "Price -19"), "価格は19.99ドル");
+        assert_eq!(keep_signs("気温は10.5度", "Temperature -10.5"), "気温は-10.5度");
+        assert_eq!(keep_signs("価格は−$10", "Price -10"), "価格は−$10");
     }
 
     #[test]

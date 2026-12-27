@@ -149,6 +149,8 @@ public sealed partial class StagePage : UserControl
         Live.Changed += Say;
         Say();
         Engines.RefreshVariables(DispatcherQueue, Say); // 起動できない訳が「API キーが要る」なのかを、いちばん手前でも言えるように
+        LocalEngines.Changed += Modelled; // 同じく「モデルが要る」
+        LocalEngines.Refresh(DispatcherQueue);
         Loaded += (_, _) =>
         {
             Titled?.Invoke("kasane", false);

@@ -30,6 +30,8 @@
         <SolidColorBrush x:Key="RingBrush" Color="#99FFFFFF" />
         <SolidColorBrush x:Key="CautionBrush" Color="#E3B27A" />
         <SolidColorBrush x:Key="MarkNewBrush" Color="#93D66C" />
+        <SolidColorBrush x:Key="MarkNew1Brush" Color="#B9BE72" />
+        <SolidColorBrush x:Key="MarkNew2Brush" Color="#B59D7E" />
         <SolidColorBrush x:Key="MarkMoveBrush" Color="#F0C541" />
         <!-- 行にマウスを乗せたとき、字から離れた操作へ伸びる線の色（RowLink。色は Look） -->
         <SolidColorBrush x:Key="RowLinkBrush" Color="#99E8B070" />
@@ -141,6 +143,8 @@
         <SolidColorBrush x:Key="RingBrush" Color="#99FFFFFF" />
         <SolidColorBrush x:Key="CautionBrush" Color="#E3B27A" />
         <SolidColorBrush x:Key="MarkNewBrush" Color="#93D66C" />
+        <SolidColorBrush x:Key="MarkNew1Brush" Color="#B9BE72" />
+        <SolidColorBrush x:Key="MarkNew2Brush" Color="#B59D7E" />
         <SolidColorBrush x:Key="MarkMoveBrush" Color="#F0C541" />
         <!-- 行にマウスを乗せたとき、字から離れた操作へ伸びる線の色（RowLink。色は Look） -->
         <SolidColorBrush x:Key="RowLinkBrush" Color="#99E8B070" />

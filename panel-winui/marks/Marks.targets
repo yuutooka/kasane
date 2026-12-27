@@ -1,0 +1,46 @@
+<Project>
+  <!--
+    新しい項目の新芽。項目を足して組み立てると、見出しの右に自動で付き、版が進むと枯れて、期限で消える（しくみは Marks.cs）。
+
+    ・設定の行（SettingRow）、翻訳エンジン、表示モード、settings.json の一覧: 書く物は無い
+    ・行の外に足した操作: 自動では置けないので、警告が出る。そばに <c:RowMark Item="その x:Name" /> を置く
+      （いくつかまとめて 1 つにするなら、囲みの x:Name を書く。中の操作の警告も止まる）
+    ・付けないとき: 理由を書く。XAML は c:RowMark.Skip="理由"（囲みに書けば、中の全部に効く）、コードの一覧は行の終わりに「// 新芽なし: 理由」
+    ・公開する版を作る前: Cargo.toml の版を上げてから、下の RecordMarks で items.txt に書き足して、いっしょにコミットする
+  -->
+  <PropertyGroup>
+    <!-- 枯れていく新芽を、何版前の項目まで残すか。3 にすると三つ前まで残る（色は Services/Look.cs の MarkNew*Brush） -->
+    <MarksKeep Condition="'$(MarksKeep)' == ''">2</MarksKeep>
+    <MarksItems Condition="'$(MarksItems)' == ''">$(MSBuildThisFileDirectory)items.txt</MarksItems>
+    <MarksStrict Condition="'$(MarksStrict)' == ''">false</MarksStrict>
+    <_MarksPanel>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</_MarksPanel>
+    <_MarksCargo>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../Cargo.toml'))</_MarksCargo>
+  </PropertyGroup>
+
+  <UsingTask TaskName="PanelMarks" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <Task>
+      <Code Type="Class" Language="cs" Source="$(MSBuildThisFileDirectory)Marks.cs" />
+    </Task>
+  </UsingTask>
+
+  <Target Name="PanelMarks" BeforeTargets="BeforeBuild">
+    <PropertyGroup>
+      <_MarksTable>$(IntermediateOutputPath)FreshTable.g.cs</_MarksTable>
+    </PropertyGroup>
+    <PanelMarks Panel="$(_MarksPanel)" Items="$(MarksItems)" Cargo="$(_MarksCargo)" Keep="$(MarksKeep)" Strict="$(MarksStrict)" Table="$(_MarksTable)" />
+    <ItemGroup>
+      <Compile Include="$(_MarksTable)" />
+      <FileWrites Include="$(_MarksTable)" />
+    </ItemGroup>
+  </Target>
+
+  <!-- 組み立てずに点検だけ: dotnet msbuild panel-winui -t:CheckMarks（公開する版は -p:MarksStrict=true） -->
+  <Target Name="CheckMarks">
+    <PanelMarks Panel="$(_MarksPanel)" Items="$(MarksItems)" Cargo="$(_MarksCargo)" Keep="$(MarksKeep)" Strict="$(MarksStrict)" />
+  </Target>
+
+  <!-- 増えた項目を、今の版の物として記録する: dotnet msbuild panel-winui -t:RecordMarks -->
+  <Target Name="RecordMarks">
+    <PanelMarks Panel="$(_MarksPanel)" Items="$(MarksItems)" Cargo="$(_MarksCargo)" Keep="$(MarksKeep)" Record="true" />
+  </Target>
+</Project>

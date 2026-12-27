@@ -180,7 +180,7 @@ impl Paint {
             Missed::new(Miss::NoFit, "translation_overlap", "ほかの文字と重なるため、その場には描かない", detail)
         };
         // 置き場所をいくつ試しても、消す処理と書式の見立ては 1 度で済ませる（訳の置き場所では変わらない）
-        let studies = render::Studies::default();
+        let studies = render::Studies::new(i.options.tight_erase && i.block.ocr);
         if i.options.fit.fallback != crate::panel::Fallback::Normal {
             let r = self.block_at(i, None, i.options.fit.fallback == crate::panel::Fallback::Here, &studies)?;
             return if i.options.fit.fallback == crate::panel::Fallback::Here || !conflict(r.footprint) {
@@ -426,7 +426,8 @@ impl Paint {
         // OCR が行の終わりの語・句読点を読み落とすと、その字は行の箱の外に残る（「…in the Keep slot.」の「slot.」）。
         // 行の箱の右に、語の間くらいの隙間（0.6 em）で字の画素が続いていれば、そこまで消す箱を広げる（背景を推し量る
         // 範囲の中で、隣の文字の箱の手前まで。和文を置く所は変えない）
-        let boxes: Vec<_> = if b.ocr {
+        // 絵を行末の続きと取り違えて塗りつぶさないよう、試験設定では延長しない。
+        let boxes: Vec<_> = if b.ocr && !i.options.tight_erase {
             let analysis_right = rel(standard).2;
             boxes
                 .into_iter()

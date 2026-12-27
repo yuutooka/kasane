@@ -51,13 +51,15 @@ public sealed partial class MainWindow : Window
         // 読み込みが済んでから戻し、それまでの開け閉めは残さない
         Nav.Loaded += (_, _) => DispatcherQueue.TryEnqueue(() =>
         {
+            if (_closed || !Nav.IsLoaded || _paneReady) return;
             _narrow = Narrow;
             if (_narrow) Nav.PaneDisplayMode = NavigationViewPaneDisplayMode.LeftCompact;
             Nav.IsPaneOpen = Prefs.PaneOpen && !_narrow;
+            StillPane();
             _paneReady = true;
         });
-        Root.SizeChanged += (_, _) => FitPane();
-        Root.SizeChanged += (_, _) => RedrawIconsLater();
+        Root.SizeChanged += (_, _) => SchedulePaneUpdate();
+        EnginePage.DialogClosed += SchedulePaneUpdate;
         // 確かめる用: --hover-text 字。その字の行を見える所へ出し、マウスを乗せたときと同じ見せ方をする（画像を撮るため。
         // 本物のカーソルは動かさない）
         if (Arg("--hover-text") is { } hover) HoverLater(hover);
@@ -65,18 +67,23 @@ public sealed partial class MainWindow : Window
         FitPagePadding();
 
         Live.Start(DispatcherQueue);
-        // 見本の窓（表示の頁の「見本の窓」を入れたとき、パネルが前にある間だけ横に出す英文の窓）
-        SamplePreview.Attach(this);
+        // 表示の頁の「英文で試す」で横に出す、英文の窓
+        SamplePreview.Attach(this, Root, Pages);
         // 配った形のスタートメニュー・インストールの終わりから: 本体が動いていなければ、いっしょに起動する
         if (_args.Contains("--starting")) HomePage.PreviewStarting(); // 起動を待つ見た目だけ（本体は起動しない）
         if (Arg("--sweep") is { } every) HomePage.PreviewSweep(int.Parse(every)); // 起動のボタンの切り替わりだけ（同じく）
         if (_args.Contains("--start")) Starter.StartIfStopped();
         Root.Loaded += (_, _) =>
         {
-            if (Nav.SelectedItem is NavigationViewItem item) item.Focus(FocusState.Programmatic);
+            if (TestScreenAt() is null && Nav.SelectedItem is NavigationViewItem item) item.Focus(FocusState.Programmatic);
         };
         Closed += (_, _) =>
         {
+            _closed = true;
+            _paneReady = false;
+            _paneTimer?.Stop();
+            _iconTimer?.Stop();
+            EnginePage.DialogClosed -= SchedulePaneUpdate;
             SaveBounds();
             DisplayPage.CloseFloat();
             // 黒い窓が残ると、パネルは動き続ける。見えなくなった頁の、記録を読むなどの繰り返しを止める
@@ -106,20 +113,21 @@ public sealed partial class MainWindow : Window
     /// <summary>前に閉じたときの位置と大きさ（無ければ 1040×720 を画面の中ほどに）。</summary>
     void PlaceWindow()
     {
+        // 確かめる用: 試しの画面（tools/with-test-screen.ps1 が KASANE_TEST_AT に左上を入れる）があれば、最初からそこに開く。
+        // 主画面に開いてから動かすと、その間ユーザーの画面に見えてしまう（2026-12-10）。
+        // 最小の大きさより先に動かす（主画面の拡大率のままだと、試しの画面で 420 まで狭くできない）
+        var test = TestScreenAt();
+        if (test is { } screen) AppWindow.Move(screen);
         if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
             var scale = DisplayScale();
             presenter.PreferredMinimumWidth = (int)(MinWidthDip * scale);
             presenter.PreferredMinimumHeight = (int)(MinHeightDip * scale);
         }
-        // 確かめる用: 試しの画面（tools/with-test-screen.ps1 が KASANE_TEST_AT に左上を入れる）があれば、最初からそこに開く。
-        // 主画面に開いてから動かすと、その間ユーザーの画面に見えてしまう（2026-12-10）
-        var test = TestScreenAt();
         // 確かめる用: --size 幅x高さ（DIP）。前の位置と大きさは使わない
         if (Arg("--size") is { } size && size.Split('x') is [var sw, var sh]
             && int.TryParse(sw, out var tw) && int.TryParse(sh, out var th))
         {
-            if (test is { } t) AppWindow.Move(t);
             var sc = DisplayScale();
             var a = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
             var at = test ?? new PointInt32(a.X + 40, a.Y + 40);
@@ -128,7 +136,6 @@ public sealed partial class MainWindow : Window
         }
         if (test is { } point)
         {
-            AppWindow.Move(point);
             var ts = DisplayScale();
             AppWindow.MoveAndResize(new RectInt32(point.X, point.Y, (int)(1040 * ts), (int)(720 * ts)));
             return;
@@ -250,6 +257,8 @@ public sealed partial class MainWindow : Window
     }
 
     bool _paneReady;
+    bool _closed;
+    Microsoft.UI.Dispatching.DispatcherQueueTimer? _paneTimer;
     bool _narrow;
     bool _autoPane;
 
@@ -276,6 +285,26 @@ public sealed partial class MainWindow : Window
     /// <summary>確かめる用（full-shots の sizes.txt）。</summary>
     public string PaneState => $"{Nav.PaneDisplayMode} open={Nav.IsPaneOpen} root={Root.ActualWidth:0}";
 
+    // 最大化中の SizeChanged で PaneDisplayMode を直接変えると WinUI 側で落ちることがある。
+    // 確認画面を閉じ、サイズ変更が一段落してから、最後の幅だけを使う。
+    void SchedulePaneUpdate()
+    {
+        if (_closed) return;
+        _paneTimer?.Stop();
+        _iconTimer?.Stop();
+        if (EnginePage.DialogOpen) return;
+        RedrawIconsLater();
+        if (!_paneReady || Narrow == _narrow) return;
+        if (_paneTimer is null)
+        {
+            _paneTimer = DispatcherQueue.CreateTimer();
+            _paneTimer.Interval = TimeSpan.FromMilliseconds(100);
+            _paneTimer.IsRepeating = false;
+            _paneTimer.Tick += (_, _) => FitPane();
+        }
+        _paneTimer.Start();
+    }
+
     /// <summary>
     /// 狭いときは、左の列をアイコンだけにして、本文を左端まで使う。列は自分で開け閉めでき、開くと本文の上に重なる
     /// （本文は押されない。頁を選ぶと閉じる）。広くなったら、前に選んでいた形（並べて開く・アイコンだけ）に戻す。
@@ -283,7 +312,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void FitPane()
     {
-        if (!_paneReady) return;
+        if (!_paneReady || !Nav.IsLoaded || EnginePage.DialogOpen || Root.ActualWidth <= 0 || Root.ActualHeight <= 0) return;
         var narrow = Narrow;
         if (narrow == _narrow) return;
         _narrow = narrow;
@@ -298,6 +327,26 @@ public sealed partial class MainWindow : Window
         {
             _autoPane = false;
         }
+    }
+
+    /// <summary>
+    /// 左の列を開け閉めしたとき、本文をすぐ新しい位置に置く。既定では、列の幅の分だけ頁が丸ごと横に滑り、列を閉じて広くなった頁に
+    /// 縦長の見本が出るとき、左の見本も下の設定も、一緒に右から入ってくるように見えた（2026-12-26、ユーザー）。
+    /// 滑らせているのは、NavigationView の中の SplitView の、並べて開く状態とアイコンだけの状態の間の動き（ContentTransform）なので、
+    /// それだけを外す。狭い窓で本文の上に開く列の動きは、本文を動かさないので残す。
+    /// </summary>
+    void StillPane()
+    {
+        static SplitView? Find(DependencyObject from)
+        {
+            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(from); i++)
+                if (VisualTreeHelper.GetChild(from, i) is { } child && (child as SplitView ?? Find(child)) is { } found) return found;
+            return null;
+        }
+        if (Find(Nav) is not { } split || VisualTreeHelper.GetChildrenCount(split) == 0 || VisualTreeHelper.GetChild(split, 0) is not FrameworkElement frame) return;
+        foreach (var group in VisualStateManager.GetVisualStateGroups(frame))
+            foreach (var move in group.Transitions.Where(t => t.From is "OpenInlineLeft" or "ClosedCompactLeft" && t.To is "OpenInlineLeft" or "ClosedCompactLeft").ToList())
+                group.Transitions.Remove(move);
     }
 
     void OnPaneOpening(NavigationView sender, object args)
@@ -396,6 +445,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void RedrawIcons()
     {
+        if (_closed || !Nav.IsLoaded || EnginePage.DialogOpen) return;
         var icons = new List<FontIcon>();
         foreach (var item in Nav.MenuItems.Concat(Nav.FooterMenuItems).OfType<NavigationViewItem>())
         {
@@ -409,6 +459,7 @@ public sealed partial class MainWindow : Window
         if (icons.Count == 0) return;
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
+            if (_closed) return;
             foreach (var icon in icons) icon.ClearValue(IconElement.ForegroundProperty);
         });
     }
@@ -436,7 +487,7 @@ public sealed partial class MainWindow : Window
         timer.Start();
     }
 
-    /// <summary>確かめる用: 見本の題の帯を「横,縦」だけ引いて放す。「;」で区切ると 2.5 秒おきに続ける。</summary>
+    /// <summary>確かめる用: 見本の題の帯を「横,縦」だけ引いて放す（「横,縦,tall」なら縦長の見本）。「;」で区切ると 2.5 秒おきに続ける。</summary>
     void DragLater(string drags)
     {
         var steps = new Queue<string>(drags.Split(';'));
@@ -444,7 +495,7 @@ public sealed partial class MainWindow : Window
         timer.Tick += (_, _) =>
         {
             if (!steps.TryDequeue(out var step)) { timer.Stop(); return; }
-            if (step.Split(',') is [var dx, var dy]) DisplayPage.PreviewDrag(int.Parse(dx), int.Parse(dy));
+            if (step.Split(',') is [var dx, var dy, .. var rest]) DisplayPage.PreviewDrag(int.Parse(dx), int.Parse(dy), rest is ["tall"]);
         };
         timer.Start();
     }

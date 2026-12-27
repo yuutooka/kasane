@@ -32,8 +32,14 @@ Step '本体'
 # C の実行環境を組み込む（まっさらな Windows に VCRUNTIME140.dll は無い）。パスにユーザー名が残らないように置き換える
 $cargoHome = $env:CARGO_HOME ?? "$HOME\.cargo"
 $rustupHome = $env:RUSTUP_HOME ?? "$HOME\.rustup"
-$env:CARGO_ENCODED_RUSTFLAGS = @('-Ctarget-feature=+crt-static', "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$rustupHome=rustup") -join [char]0x1f
-cargo build --locked --release --bin kasane --target-dir "$out\cargo"
+$env:CARGO_ENCODED_RUSTFLAGS = @('-Ctarget-feature=+crt-static', "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$rustupHome=rustup", "--remap-path-prefix=$root=kasane") -join [char]0x1f
+$previousCommit = $env:KASANE_DIST_COMMIT
+try {
+    $env:KASANE_DIST_COMMIT = $commit
+    cargo build --locked --release --bin kasane --target-dir "$out\cargo"
+} finally {
+    $env:KASANE_DIST_COMMIT = $previousCommit
+}
 
 Step '操作パネル（.NET と Windows App SDK を同梱）'
 dotnet publish panel-winui -c Release -r win-x64 --self-contained -p:Platform=x64 -p:DebugType=none -p:DebugSymbols=false -o "$out\panel"

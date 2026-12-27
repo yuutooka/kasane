@@ -34,6 +34,8 @@ public static class Look
     public static LookMode Mode { get; private set; } = LookMode.System;
     /// <summary>いまダークか（モードがシステム設定に従うなら、Windows の設定から）。</summary>
     public static bool Dark { get; private set; } = true;
+    /// <summary>別の面に出る窓（ContentDialog）に渡す明るさ。渡さないと Windows の設定の明るさになり、字の色と地の色が食い違う。</summary>
+    public static ElementTheme Theme => Dark ? ElementTheme.Dark : ElementTheme.Light;
 
     /// <summary>外観が変わった（面の角や間を合わせる部品が聞く）。</summary>
     public static event Action? Applied;
@@ -246,6 +248,9 @@ public static class Look
             ["CautionBrush"] = C(caution),
             // 見出しの右の目印（RowMark）: 新芽の緑と、⇋ の黄色。明るい地では、読める濃さに
             ["MarkNewBrush"] = C(text1).R > 0x80 ? C(0xFF93D66C) : C(0xFF2F7D1C),
+            // 枯れていく新芽: ひとつ前の版は黄緑、二つ前は枯れ葉の色
+            ["MarkNew1Brush"] = C(text1).R > 0x80 ? C(0xFFB9BE72) : C(0xFF77792A),
+            ["MarkNew2Brush"] = C(text1).R > 0x80 ? C(0xFFB59D7E) : C(0xFF80684A),
             ["MarkMoveBrush"] = C(text1).R > 0x80 ? C(0xFFF0C541) : C(0xFF8F6400),
             // 行に乗せたとき、字から離れた操作へ伸びる線: ほんのり暖かい色（ダークは淡い琥珀、ライトは明るい橙）
             ["RowLinkBrush"] = C(text1).R > 0x80 ? Color.FromArgb(0x8C, 0xE8, 0xB0, 0x70) : Color.FromArgb(0x99, 0xE0, 0x8A, 0x2E),
@@ -552,7 +557,7 @@ public static class Prefs
     }
 
     /// <summary>
-    /// 試作中の物（neo とその設定、表示の頁の「見本の窓」）を出すか。標準は出さない。入り切りは開発者向けの頁。
+    /// 試作中の物（neo とその設定、表示の頁の「英文で試す」）を出すか。標準は出さない。入り切りは開発者向けの頁。
     /// </summary>
     public static bool Trials
     {
@@ -560,20 +565,6 @@ public static class Prefs
         set
         {
             Change(p => p["trials"] = value);
-            Changed?.Invoke();
-        }
-    }
-
-    /// <summary>
-    /// 見本の窓（パネルの横に出す英文の窓。本体が今の設定で本当に訳す）を出すか。標準は出さない
-    /// （訳すと翻訳エンジンを使うので、入れたときだけ）。Services/SampleWindow.cs
-    /// </summary>
-    public static bool SampleWindow
-    {
-        get => Live.Bool(Read(), "sample_window", false);
-        set
-        {
-            Change(p => p["sample_window"] = value);
             Changed?.Invoke();
         }
     }
@@ -699,6 +690,56 @@ public static class Prefs
     {
         get => Live.Bool(Read(), "sample_folded", false);
         set => Change(p => p["sample_folded"] = value);
+    }
+
+    /// <summary>縦長の見本をしまっているか（左の見本とは別に選べる）。</summary>
+    public static bool TallFolded
+    {
+        get => Live.Bool(Read(), "tall_folded", false);
+        set => Change(p => p["tall_folded"] = value);
+    }
+
+    /// <summary>
+    /// 見本の帯（題・説明・3 つの印の載る所）の濃さ（%。60〜100、標準は 80）。薄いほど後ろの絵が透け、100 で透かさない。
+    /// ユーザーは 70・80・85・100 のどれも好きと言い、開発者向けの頁で変えられる形にした。標準は説明の字も載るので 80（2026-12-26）。
+    /// </summary>
+    public static int SampleBand
+    {
+        get => int.TryParse(Live.Str(Read(), "sample_band", "80"), out var percent) ? Math.Clamp(percent, 60, 100) : 80;
+        set
+        {
+            Change(p => p["sample_band"] = value.ToString());
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>「英文で試す」の窓の出る所: "side"（パネルの横。標準）・"center"（マウスのある画面の真ん中）・"mouse"（押したマウスのそば）。</summary>
+    public static string EnglishPlace
+    {
+        get => Live.Str(Read(), "english_place", "side") switch { "center" => "center", "mouse" => "mouse", _ => "side" };
+        set => Change(p => p["english_place"] = value);
+    }
+
+    /// <summary>「英文で試す」の窓を、つかんで変えた大きさ（DIP。変えていなければ null で、置き場所に合わせる）。</summary>
+    public static Windows.Graphics.SizeInt32? EnglishSize
+    {
+        get
+        {
+            if (Read()["english_size"] is not JsonArray { Count: 2 } a) return null;
+            var (w, h) = ((int)(Live.Num(a[0]) ?? 0), (int)(Live.Num(a[1]) ?? 0));
+            return w > 0 && h > 0 ? new(w, h) : null;
+        }
+        set => Change(p =>
+        {
+            if (value is { } s) p["english_size"] = new JsonArray(s.Width, s.Height);
+            else p.Remove("english_size");
+        });
+    }
+
+    public static string SamplePlace
+    {
+        get => Live.Str(Read(), "sample_place", "mouse") == "side" ? "side" : "mouse";
+        set => Change(p => p["sample_place"] = value);
     }
 
     /// <summary>表示の頁で、どのタブを見ているか: "how"（表示のしかた）・"look"（訳文の見た目）・"fit"（収まらないとき）。</summary>

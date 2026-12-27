@@ -820,7 +820,7 @@ impl Translator {
 fn serve(engine: &mut dyn engine::Engine, job: Job, refused: &Refused) {
     let (gen, reply) = (job.gen, job.reply.clone());
     let from = Instant::now();
-    // 数を落とした・変えた訳（読み手は描かない）は、すぐには送らず、数を目印にして訳し直す
+    // 数を落とした・変えた訳は、すぐには送らず、数を目印にして訳し直す
     let mut dropped: Vec<(u32, String)> = Vec::new();
     let source = |id: u32| job.req.blocks.iter().find(|b| b.id == id && !b.ctx).map(|b| b.text.as_str());
     // 名前を知らない軽いエンジンの訳は、名前を用語帳の訳にそろえる（tl::terms。名前を落とした訳は目印で訳し直す）
@@ -829,8 +829,14 @@ fn serve(engine: &mut dyn engine::Engine, job: Job, refused: &Refused) {
             refused.clear(Instant::now());
         }
         if let ([id], false) = (ids, draft) {
-            if source(*id).is_some_and(|src| !jastyle::numbers_kept(src, ja)) {
-                dropped.push((*id, ja.to_string()));
+            if let Some(src) = source(*id).filter(|src| !jastyle::numbers_kept(src, ja)) {
+                // 符号だけ戻せば済むときは、全文の訳し直しで別の語まで変わるのを避ける。
+                let fixed = jastyle::keep_signs(ja, src);
+                if fixed != ja && jastyle::numbers_kept(src, &fixed) {
+                    let _ = reply.send(ReaderMsg::Entry { gen, ids: ids.to_vec(), ja: fixed, draft });
+                } else {
+                    dropped.push((*id, ja.to_string()));
+                }
                 return;
             }
         }
@@ -848,7 +854,8 @@ fn serve(engine: &mut dyn engine::Engine, job: Job, refused: &Refused) {
 }
 
 /// 数を落とした・変えた訳（`dropped`: 番号と訳）を、数を目印（X1…）にした文で訳し直し、目印を数に戻す。戻して数が
-/// そろった訳はそれを、そろわなければ元の訳を返す（読み手が、数の変わった訳として描かない）。
+/// そろった訳はそれを、そろわなければ、元の訳と訳し直しのうち数の合い方が良い方（`jastyle::number_gap`。同じなら元の
+/// 訳）を返す。出すか原文のまま残すかは、読み手が設定 `changed_numbers` で決める（`withheld`）。
 fn retry_numbers(
     engine: &mut dyn engine::Engine,
     req: &engine::Request,
@@ -883,13 +890,31 @@ fn retry_numbers(
         .into_iter()
         .zip(masks)
         .map(|((id, first), m)| {
-            let fixed = m.and_then(|(_, mark, nums)| {
+            let closer = m.and_then(|(_, mark, nums)| {
                 let src = req.blocks.iter().find(|b| b.id == id)?.text.as_str();
-                jastyle::unmask_numbers(again.get(&id)?, mark, &nums).filter(|ja| jastyle::numbers_kept(src, ja))
+                let ja = again.get(&id)?;
+                if std::env::var_os("KASANE_DEBUG").is_some() {
+                    eprintln!("    （数の訳し直し: {first} ⇒ {ja}）");
+                }
+                jastyle::unmask_numbers(ja, mark, &nums)
+                    .or_else(|| jastyle::unmask_some_numbers(ja, mark, &nums))
+                    .filter(|ja| jastyle::number_gap(src, ja) < jastyle::number_gap(src, &first))
             });
-            (id, fixed.unwrap_or(first))
+            (id, closer.unwrap_or(first))
         })
         .collect()
+}
+
+pub(crate) fn withheld(text: &str, ja: &str, rule: crate::panel::ChangedNumbers) -> bool {
+    rule == crate::panel::ChangedNumbers::Source && !jastyle::numbers_kept(text, ja)
+}
+
+/// 画面とファイルで共通。初回と違い、差し替えでは下訳より数が悪くなる訳も避ける。
+pub(crate) fn allow_numbers(text: &str, current: Option<&str>, ja: &str, rule: crate::panel::ChangedNumbers) -> bool {
+    match current {
+        Some(old) if rule == crate::panel::ChangedNumbers::Show => jastyle::number_gap(text, ja) <= jastyle::number_gap(text, old),
+        _ => !withheld(text, ja, rule),
+    }
 }
 
 struct ReaderHandle {
@@ -4872,14 +4897,15 @@ impl Reader {
                 t.newer = Some(ja.to_string());
             }
         }
+        let rule = crate::panel::options().changed_numbers;
         let mut i = 0;
         while i < self.map.placements.len() {
             let s = &self.map.placements[i];
-            // 数を変えた訳には差し替えない（`show` と同じ）。組み直している訳は、描けてから（`newer`）
+            // 出している訳より数の合い方が悪い訳には差し替えない。組み直している訳は、描けてから（`newer`）
             if s.role != role
                 || s.text != text
                 || s.ja == ja
-                || (s.block.ocr && !jastyle::numbers_kept(text, ja))
+                || !allow_numbers(text, Some(&s.ja), ja, rule)
                 || self.tickets.iter().any(|t| t.retires() == Some(s.id))
             {
                 i += 1;
@@ -4961,10 +4987,17 @@ impl Reader {
             return Some(text.to_string());
         }
         let min = crate::tm::rank(self.translator.engine());
-        let ja = self.tm.lock().ok()?.get(&self.app, role, text, min)?;
-        let fixed = jastyle::normalize(&ja, text, role, jastyle::house_for(self.kind));
+        let tm = self.tm.lock().ok()?;
+        let fix = |ja: String| jastyle::normalize(&ja, text, role, jastyle::house_for(self.kind));
         // 数を落とした・変えた訳は使わない（覚えた後で数の決まりができた・前の版が覚えた物。訳し直してもらう）
-        (!fixed.is_empty() && jastyle::numbers_kept(text, &fixed)).then_some(fixed)
+        let kept = tm.get(&self.app, role, text, min).map(fix);
+        if let Some(ja) = kept.filter(|ja| !ja.is_empty() && jastyle::numbers_kept(text, ja)) {
+            return Some(ja);
+        }
+        // 訳し直しても数が合わなかった訳は、出す設定なら、動いている間だけ使い回す
+        let rule = crate::panel::options().changed_numbers;
+        let unsure = tm.get_unsure(&self.app, role, text, min).map(fix);
+        unsure.filter(|ja| !ja.is_empty() && !withheld(text, ja, rule))
     }
 
     /// 一度に翻訳中にしてよい依頼の数（ふつう 1。低遅延 `MAX_INFLIGHT`）
@@ -5032,17 +5065,26 @@ impl Reader {
                 if fixed.is_empty() {
                     continue;
                 }
-                // 低遅延の下訳が原文と同じ・数を変えた: 描かない（描けば、その文は「描かない文」と決まり、確定の訳まで
-                // 描かなくなる）。エンジンそのものの下訳（local-quality）は、これまでどおり
-                if lane_draft && (same_as_source(&text, &fixed) || !jastyle::numbers_kept(&text, &fixed)) {
+                let gap = jastyle::number_gap(&text, &fixed);
+                let kept = gap == jastyle::NumberGap::default();
+                // 低遅延の下訳が原文と同じ・下訳が数を変えた: 描かずに確定の訳を待つ（描けば、その文は「描かない文」と
+                // 決まり、確定の訳まで描かなくなる。数を変えた下訳を見せて、すぐ直すのも避ける）
+                if draft && !kept || lane_draft && same_as_source(&text, &fixed) {
                     continue;
                 }
-                // 数を落とした・変えた訳は覚えない（覚えると、次からは翻訳器に頼まずにその訳を出し、描かずに捨て続ける）
-                if let (Ok(mut tm), true, true) =
-                    (self.tm.lock(), jastyle::numbers_kept(&text, &fixed), !lane_draft)
-                {
-                    // 下訳は速いエンジンの訳として覚える（確定の訳が届けば質の段階が上の訳で上書きされる）
-                    tm.put(&self.app, role, &text, &fixed, if draft { "local" } else { engine });
+                // 数を落とした・変えた訳は、翻訳メモリには書かない（残ると、次からも翻訳器に頼まずにその訳を出し続ける。
+                // 数字を穴にした型から、ほかの文にも広がる）。動いている間だけ覚える
+                if let (Ok(mut tm), false) = (self.tm.lock(), lane_draft) {
+                    if kept {
+                        // 下訳は速いエンジンの訳として覚える（確定の訳が届けば質の段階が上の訳で上書きされる）
+                        tm.put(&self.app, role, &text, &fixed, if draft { "local" } else { engine });
+                    } else {
+                        tm.put_unsure(&self.app, role, &text, &fixed, engine);
+                    }
+                }
+                if !kept {
+                    let detail = format!("gen={gen} lost={} fewer={}", gap.lost, gap.fewer);
+                    trace::record(&self.app, self.frame_no(), Stage::Translate, "number_mismatch", gen, &text, None, detail);
                 }
                 ready.push((role, text, fixed));
             }
@@ -5199,8 +5241,7 @@ impl Reader {
             self.map.unit(key).gave_up = true;
             return false;
         }
-        // 訳す側が数を変えた・落とした（OCR の文の数は、2 人の読みで確かめてある: 設計 wave3 §2）: その訳は描かない
-        if b.ocr && !jastyle::numbers_kept(&b.text, ja) {
+        if !allow_numbers(&b.text, None, ja, crate::panel::options().changed_numbers) {
             self.clear_waiting(key);
             self.miss(key, "number_changed", b, String::new());
             self.map.unit(key).gave_up = true;
@@ -5391,7 +5432,7 @@ impl Reader {
         self.painter.received(done.seq);
         self.painted_at = Instant::now();
         let Some(at) = self.tickets.iter().position(|t| t.seq == done.seq) else { return };
-        let t = self.tickets.remove(at);
+        let mut t = self.tickets.remove(at);
         if !t.current_view(self.paint_epoch, self.frame, self.scale) {
             return self.dropped(&t, "stale");
         }
@@ -5403,8 +5444,14 @@ impl Reader {
                 return self.dropped(&t, "stake_read_lost");
             }
         }
-        let new_ocr = matches!(t.want, Want::Show | Want::Note)
-            && matches!(&done.out, painter::Out::Block { block, .. } | painter::Out::Note { block, .. } if block.ocr);
+        // 非同期の下訳、組み直し、吹き出しのどれも、ここから先で newer を直接使うことがある。
+        let new_ocr = match &done.out {
+            painter::Out::Block { block, .. } | painter::Out::Note { block, .. } => {
+                t.newer = t.newer.filter(|ja| allow_numbers(&t.text, Some(&t.ja), ja, crate::panel::options().changed_numbers));
+                block.ocr && matches!(t.want, Want::Show | Want::Note)
+            }
+            _ => false,
+        };
         if new_ocr && crate::panel::options().auto_display_timing {
             let Some(piece) = self.map.pieces.iter().find(|p| p.id == t.key) else { return self.dropped(&t, "gone") };
             if !self.ready_for_auto_display(&piece.block) {
@@ -6644,6 +6691,13 @@ pub(crate) fn shape_read(
     let mut dropped = [0usize; 8];
     // コードの枠（等幅の字で、コードか「キー: 値」の行が多いまとまり）の行は、1 行ずつコードに見えなくても訳さない
     let code = ocr::code_blocks(&lines, &words);
+    // 箇条書きの印は、行から外して元の絵のまま残す。外した行の本文の頭（画面の座標）は、段落の始まりに使う
+    let mut items: Vec<Rect> = Vec::new();
+    for (l, w) in lines.iter_mut().zip(&words) {
+        if ocr::split_bullet(l, w) {
+            items.push(Rect { x: l.rect.x + area.x, y: l.rect.y + area.y, ..l.rect });
+        }
+    }
     let lines: Vec<ocr::Line> = lines
         .into_iter()
         .zip(code)
@@ -6717,12 +6771,16 @@ pub(crate) fn shape_read(
     }
     // Web ページ（UIA の文書が読めず OCR で読むとき。Firefox など）は、リンクの色などで 1 行が枠に分かれるので、
     // 先に同じ行の枠をつないでから段落にまとめる
+    let starts = |l: &ocr::Line| items.iter().any(|i| i.x == l.rect.x && i.y < l.rect.y + l.rect.h && l.rect.y < i.y + i.h);
     let mut groups = if kind == "web" && documents.is_empty() {
-        ocr::group_web(&lines)
+        ocr::group_web(&lines, &starts)
     } else {
-        ocr::group_with(&lines, &|a, b| same_item(px, area, a.rect, b.rect), &|a, b| {
-            inks_differ(px, area, a.rect, b.rect)
-        })
+        ocr::group_with(
+            &lines,
+            &|a, b| same_item(px, area, a.rect, b.rect),
+            &|a, b| inks_differ(px, area, a.rect, b.rect),
+            &starts,
+        )
     };
     // 数だけ・英字が 1 字までの文・キーの名前だけの文は訳さない
     if std::env::var_os("KASANE_DEBUG").is_some() {
@@ -10883,6 +10941,85 @@ mod tests {
         assert_eq!(translator.refused(), None);
     }
 
+    /// 決めた訳を、頼まれた順に返すエンジン（1 回目の訳、数を目印にした訳し直し）
+    struct Says(std::collections::VecDeque<&'static str>);
+
+    impl engine::Engine for Says {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn translate(
+            &mut self,
+            req: &engine::Request,
+            on: &mut dyn FnMut(&[u32], &str, bool),
+        ) -> Result<(), engine::Failure> {
+            on(&[req.blocks[0].id], self.0.pop_front().expect("頼まれた数だけ用意する"), false);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn missing_sign_alone_does_not_trigger_a_second_translation() {
+        let make: MakeEngine =
+            Arc::new(|| Ok(Box::new(Says(["現在の温度:10度。昨日:+ 10度。"].into())) as Box<dyn engine::Engine>));
+        let translator = Translator::with(Translator::spawn_with(make, false).unwrap());
+        let replies =
+            translator.translate_wait(ask_for("Current temperature: -10 degrees. Yesterday: +10 degrees.")).unwrap();
+        assert_eq!(replies[0].1, "現在の温度:-10度。昨日:+ 10度。");
+    }
+
+    /// 訳し直しても数がそろわないときは、最初の訳と訳し直しのうち、数の合い方が良い方を届ける
+    #[test]
+    fn the_retry_is_used_only_when_its_numbers_are_closer() {
+        let src = "Your 1.6 saves load on 1.7, and 1.7 saves also work on 1.6.";
+        let said = |first: &'static str, again: &'static str| {
+            let says = Mutex::new(Some(Says([first, again].into())));
+            let make: MakeEngine =
+                Arc::new(move || Ok(Box::new(says.lock().unwrap().take().expect("作るのは 1 度だけ")) as Box<dyn engine::Engine>));
+            let translator = Translator::with(Translator::spawn_with(make, false).unwrap());
+            translator.translate_wait(ask_for(src)).unwrap().pop().unwrap().1
+        };
+        let all = "1.6 のセーブは 1.7 で読め、1.7 のセーブも 1.6 で動く。";
+        // 数の個数が同じで、丸めると同じ値になる誤訳でも訳し直す。
+        assert_eq!(said("1.6 は 1.8 で読め、1.7 は 1.6 で動く。", "X1 のセーブは X2 で読め、X3 のセーブも X4 で動く。"), all);
+        assert_eq!(said("1.6 のセーブは 1.7 で読める。", "X1 のセーブは X2 で読め、X3 のセーブも X4 で動く。"), all);
+        // 目印が欠けた訳し直しでも、数を 2 つ落とした最初の訳よりは近い
+        assert_eq!(said("1.6.7 で動く。", "X1 のセーブは X2 で読める。"), "1.6 のセーブは 1.7 で読める。");
+        // 同じか悪ければ、最初の訳（目印の無い、自然な文）
+        assert_eq!(said("1.6 のセーブは 1.7 で読める。", "X1 を X2 へ。"), "1.6 のセーブは 1.7 で読める。");
+        assert_eq!(said("1.6 のセーブは 1.7 で読める。", "X のセーブ。"), "1.6 のセーブは 1.7 で読める。");
+    }
+
+    #[test]
+    fn numbers_are_checked_when_a_draft_is_replaced() {
+        use crate::panel::ChangedNumbers::{Show, Source};
+        let src = "Version 1.7 costs 19.99";
+        let right = "1.7 は 19.99 です";
+        let wrong = "1.8 は 19.99 です";
+        assert!(!allow_numbers(src, None, wrong, Source));
+        assert!(allow_numbers(src, None, wrong, Show));
+        for rule in [Show, Source] {
+            assert!(!allow_numbers(src, Some(right), wrong, rule));
+            assert!(allow_numbers(src, Some(wrong), right, rule));
+            assert!(!allow_numbers("10 dollars", Some("10ドル"), "10万ドル", rule));
+        }
+        assert!(allow_numbers(src, Some("有料"), wrong, Show));
+        assert!(!allow_numbers(src, Some("有料"), wrong, Source));
+    }
+
+    #[test]
+    fn a_translation_with_changed_numbers_is_withheld_only_by_choice() {
+        use crate::panel::ChangedNumbers::{Show, Source};
+        let (src, wrong) = ("Restores 50 HP and costs 20 gold", "HP を 20 回復する");
+        assert!(!withheld(src, wrong, Show));
+        assert!(withheld(src, wrong, Source));
+        assert!(!withheld(src, "HP を 50 回復し、20 ゴールドかかる", Source));
+        assert_eq!(crate::panel::options_from(None).changed_numbers, Show);
+        let set = serde_json::json!({ "changed_numbers": "source" });
+        assert_eq!(crate::panel::options_from(Some(&set)).changed_numbers, Source);
+    }
+
     #[test]
     fn a_new_engine_or_key_starts_without_the_old_refusal() {
         let (tell, old) = told_engine();
@@ -12708,6 +12845,39 @@ mod tests {
         );
         assert!(shaped.blocks.is_empty());
         assert_eq!(shaped.dropped[2], 1);
+    }
+
+    #[test]
+    fn bulleted_items_are_shaped_as_hanging_paragraphs() {
+        let area = Rect { x: -200, y: 40, w: 900, h: 300 };
+        let px = vec![40; 900 * 300 * 4];
+        let row = |x: i32, y: i32, right: i32, text: &str| {
+            let rect = Rect { x, y, w: right - x, h: 18 };
+            let words = match text.strip_prefix("• ") {
+                Some(rest) => vec![
+                    ocr::Word { text: "•".into(), rect: Rect { x, y: y + 6, w: 6, h: 6 }, sure: false },
+                    ocr::Word { text: rest.into(), rect: Rect { x: x + 18, w: right - x - 18, ..rect }, sure: false },
+                ],
+                None => vec![ocr::Word { text: text.into(), rect, sure: false }],
+            };
+            (ocr::Line { text: text.into(), rect }, words)
+        };
+        for kind in ["game", "web"] {
+            let (lines, words) = [
+                row(12, 27, 767, "• Mods: Most mods work on 1.7 without changes from their authors. Some"),
+                row(30, 53, 786, "will be shown in yellow as potentially unsupported. This is only because the"),
+                row(30, 79, 160, "version changed"),
+                row(12, 112, 700, "• Old PCs: The game may not run on a computer without support for the"),
+                row(30, 138, 400, "graphics interface that it needs."),
+            ]
+            .into_iter()
+            .unzip();
+            let shaped = shape_read(lines, words, None, false, &px, area, area, kind, &[], &[], &[], &[]);
+            let got: Vec<(&str, usize, i32)> =
+                shaped.blocks.iter().map(|b| (b.text.split(' ').next().unwrap(), b.lines.len(), b.bounds().x)).collect();
+            assert_eq!(got, [("Mods:", 3, 30), ("Old", 2, 30)], "{kind}");
+            assert!(shaped.blocks.iter().all(|b| b.lines.iter().all(|l| l.x == 30)), "{kind}");
+        }
     }
 
     #[test]

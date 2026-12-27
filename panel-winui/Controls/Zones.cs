@@ -316,6 +316,8 @@ public sealed partial class Zones : UserControl
     /// <summary>API キーが要る物か（要らなければ null）、要るならまだ無いか。まだ無い物を押すか、錠の印を押すと、選ぶ代わりに Wanted が呼ばれる（場所は、印のすぐ下）。</summary>
     public Func<string, bool?>? Locked { get; set; }
     public event Action<string, KeyEntry.Spot>? Wanted;
+    /// <summary>錠の印の、読み上げの名前（物の名前のあとに続ける）。</summary>
+    public Func<string, string> Key { get; set; } = _ => "の API キーを入れる";
     /// <summary>窓の大きさが変わって、鍵を入れる場所が動いた。</summary>
     public event Action<KeyEntry.Spot>? Moved;
 
@@ -1266,7 +1268,7 @@ public sealed partial class Zones : UserControl
                     Canvas.SetLeft(key.Picture, zone.Sign.Wide + pitch * 2.4);
                     zone.Spot.Children.Add(key.Picture);
                     zone.Unlock ??= Unlock(zone);
-                    AutomationProperties.SetName(zone.Unlock, $"{zone.Choice.Name} の API キーを{(shut ? "入れる" : "替える")}");
+                    AutomationProperties.SetName(zone.Unlock, zone.Choice.Name + Key(zone.Choice.Id));
                 }
                 zone.Spot.Tag = kind;
             }

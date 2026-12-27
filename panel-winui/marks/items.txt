@@ -1,0 +1,238 @@
+# 操作パネルの項目が、どの版で増えたか（新しい項目の新芽の元）。新しい版が上。
+# 項目を足したときは、書かなくてよい。公開する版を作る前に、次の 1 行で書き足す:
+#   dotnet msbuild panel-winui -t:RecordMarks
+
+[0.2.3]
+DeveloperPage.TightErase	原文を消す範囲を文字の近くに限る（試験的）
+DeveloperPage.SampleBand	見本の帯の濃さ
+DeveloperPage.SamplePlace	切り離した見本の出る所
+DeveloperPage.EnglishPlace	「英文で試す」の窓の出る所
+EnginePage.LocalTab	この PC で翻訳
+EnginePage.NetTab	インターネットで翻訳
+RecognitionPage.ChangedNumbers	訳文の数が原文と合わないとき
+settings.changed_numbers
+settings.tight_erase
+
+[0.2.1]
+
+[0.2.0]
+DeveloperPage.NeoTools	開発用のアイコンを表示
+
+[前から]
+MainWindow.home	ホーム
+MainWindow.engine	翻訳エンジン
+MainWindow.display	表示
+MainWindow.reader	読み上げ
+MainWindow.recognition	文字認識
+MainWindow.learning	学習データ
+MainWindow.developer	開発者向け
+MainWindow.StatusItem
+DeveloperPage.KasanePartItem	kasane の動き
+DeveloperPage.PanelPartItem	このパネルの見た目・配置
+DeveloperPage.NeoPartItem	neo の設定
+DeveloperPage.Judge	表示の自己チェック（問題のある画面を保存）
+DeveloperPage.Tilted	傾いた文字の翻訳（試験的）
+DeveloperPage.StakeKeep	原文の明暗が変わっても訳を保つ
+DeveloperPage.CleanReading	行頭にかかる物や飾りを、文字と読み違えないようにする（試験的）
+DeveloperPage.SaveSnapshot	右ダブルクリックのとき、元の画面と状態を保存
+DeveloperPage.StakeShadow	追跡の判定を記録
+DeveloperPage.SrFrontOnly	読み上げソフトに自動で出すとき、前面の窓にだけ出す
+DeveloperPage.Pid	プロセス ID
+DeveloperPage.State	状態
+DeveloperPage.Exe	起動するファイル
+DeveloperPage.データのフォルダー	データのフォルダー
+DeveloperPage.OpenLog	ログを開く
+DeveloperPage.Trials	試作中のものを表示
+DeveloperPage.StageChoice	小さな窓の後ろ
+DeveloperPage.NotesAlways	説明をいつも出す
+DeveloperPage.SampleHover	背景の形の見本にポイントしたとき
+DeveloperPage.SampleColor	作り直した所の色
+DeveloperPage.PaneOverlay	狭いときに開く左の列の地
+DeveloperPage.PaneShape	狭いときに開く左の列の形
+DeveloperPage.PaneLabels	狭いときに開く左の列の字
+DeveloperPage.RowHover	設定の行にマウスを乗せたとき
+DeveloperPage.RowLineDelay	乗せてから出るまでの待ち
+DeveloperPage.RowLineFrom	線の伸び方
+DeveloperPage.RowLineMarks	線の両端の小さな四角
+DeveloperPage.RowLineBar	帯（スライダー）へ引く線の終わり
+DeveloperPage.RowLineBarGap	帯と「[」の間
+DeveloperPage.RowLineAll	操作が一つだけの行にも線を引く
+DeveloperPage.NeoOpen	neo を開く
+DeveloperPage.NeoTop	常に手前に表示
+DeveloperPage.NeoPress	画面を押して起動
+DeveloperPage.NeoStart	訳し始めの動き
+DeveloperPage.NeoFollow	名札が付いてくる
+DeveloperPage.NeoCall	キーで呼び出す
+DeveloperPage.NeoKey	呼び出すキー
+DisplayPage.SampleWindowSwitch
+DisplayPage.HowItem	表示のしかた
+DisplayPage.LookItem	訳文の見た目
+DisplayPage.FitItem	収まらないとき
+DisplayPage.RangeSwitch	範囲
+DisplayPage.Compare	訳す前
+DisplayPage.Peek	ポイントして待つと原文を透かす
+DisplayPage.PeekWait	透かすまでの待ち時間
+DisplayPage.StyleChoice	表示スタイル
+DisplayPage.MotionChoice	スクロール時の追従
+DisplayPage.FineMotion	小さな動きも追う
+DisplayPage.FadeOut	訳文をフェードアウトする
+DisplayPage.RightClickWithoutFocus	別の窓が前面でも右ダブルクリックで訳し直す
+DisplayPage.Rub	なぞった所だけ訳す（試験的）
+DisplayPage.ChooseReading	読み取りの違いを見比べて選ぶ（試験的）
+DisplayPage.AutoDisplayTiming	訳を出すタイミングを自動調整（試験的）
+DisplayPage.TemporalGround	過去のフレームを使って背景を復元（試験的）
+DisplayPage.InlineColor	原文の強調色を訳文に反映する（試験的）
+DisplayPage.ShapeSoft	字形
+DisplayPage.ShapeRect	矩形
+DisplayPage.ShapeBrush	広く覆う
+DisplayPage.ShapeSlip	札
+DisplayPage.SlipToneChoice	札の色
+DisplayPage.SlipOpacity	札の濃さ
+DisplayPage.Scale	大きさ
+DisplayPage.MatchSize	和文の大きさを英字に合わせる
+DisplayPage.FontChoice	和文の書体
+DisplayPage.OutlineChoice	縁取り
+DisplayPage.Pending	翻訳待ちの印を表示する
+DisplayPage.PendingStyleChoice	翻訳待ちの印の形
+DisplayPage.PendingToneChoice	薄い矩形の色
+DisplayPage.PendingToneAuto	薄い矩形の色を背景の明るさで選ぶ
+DisplayPage.Shrink	縮小する
+DisplayPage.MinScale	最小倍率
+DisplayPage.Extend	余白まで広げる
+DisplayPage.Wrap	下の余白で折り返す
+DisplayPage.Fallback	それでも収まらない場合
+DisplayPage.PriorityShrink	縮める
+DisplayPage.PriorityWrap	改行する
+DisplayPage.PriorityWiden	横に広げる
+DisplayPage.PriorityShift	枠の中でずらす
+DisplayPage.PriorityOverflow	枠の外へはみ出す
+EnginePage.KeyButton	入力…
+EnginePage.ContextSwitch	画面の文脈を翻訳に添える
+HomePage.StartStop
+HomePage.Mode	表示モード
+HomePage.Follow	上に開いたウィンドウも翻訳
+HomePage.Private	プライベート
+HomePage.Refresh	すべて再翻訳
+HomePage.ClearMemory	翻訳メモリを消去…
+HomePage.カーソルの下のウィンドウを翻訳 / 翻訳をやめる	カーソルの下のウィンドウを翻訳 / 翻訳をやめる
+HomePage.すべて再翻訳	すべて再翻訳
+HomePage.表示モードを切り替え	表示モードを切り替え
+HomePage.StyleChoice	スタイル
+HomePage.ModeChoice	色のモード
+HomePage.BounceSwitch	ボタンの弾む動き
+InsidePage.Back	ホームへ戻る
+InsidePage.List	一覧で見る
+InsidePage.Moving	画面の動き
+LearningPage.Learn	学習データを保存する
+LearningPage.Usage	保存する量の上限
+LearningPage.Chat	チャットアプリも保存する
+LearningPage.保存先	保存先
+LearningPage.NewApp	アプリを追加
+LearningPage.W1Collect	動きの判定を学ぶ材料を貯める
+LearningPage.置き場所	置き場所
+ReaderPage.ScreenReader	読み上げソフトに出す（UIA）
+ReaderPage.ScreenReaderText	出す字
+ReaderPage.ScreenReaderSay	新しい字が出たときに読ませる
+ReaderPage.ScreenReaderAuto	重ねている窓に自動で出す
+ReaderPage.SrNewApp	出すアプリを追加
+RecognitionPage.SourceLang	読む言語（韓国語・中国語は試験的）
+RecognitionPage.Uia	UI オートメーションで読む
+RecognitionPage.ProtectInputs	入力欄とパスワード欄を読まない
+RecognitionPage.K2	NPU で文字を検出する
+RecognitionPage.ReadWhileMoving	動いている間も読んで訳す
+RecognitionPage.Prefetch	先読み翻訳
+RecognitionPage.Capture	画面キャプチャに翻訳を含める
+RecognitionPage.Speed	処理の速さ
+RecognitionPage.Numbers	数を含む文の訳し方
+RecognitionPage.W1Veto	背景だけの変化では訳文を隠さない
+RecognitionPage.NewSkip	飛ばすアプリを追加
+SheetsPage.見比べる	見比べる
+SheetsPage.More	…
+TouchPage.Back	ホームへ戻る
+TouchPage.List	一覧で見る
+TouchPage.Larger	大きな窓で開く
+TouchPage.Shut	閉じる
+TouchPage.Scale	字の大きさ
+TouchPage.FontChoice	書体
+engine.deepl	DeepL
+engine.claude	Claude Haiku
+engine.sarashina	Sarashina（無料ベータ）
+engine.azure	Azure Translator
+engine.local	ローカル（高速）
+engine.local-light	ローカル（最軽量・CPU）
+engine.local-npu	ローカル（NPU のみ）
+engine.local-quality	ローカル（高品質）
+mode.replace	翻訳を表示（ポイントで原文）
+mode.always	常に翻訳
+mode.hover	ポイントしたときだけ翻訳
+mode.off	原文のみ
+settings.engine
+settings.context
+settings.mode
+settings.private
+settings.follow
+settings.modes
+settings.style
+settings.shape
+settings.slip_tone
+settings.slip_opacity
+settings.motion
+settings.fine_motion
+settings.occlusion
+settings.auto_display_timing
+settings.fade_out
+settings.pending
+settings.pending_style
+settings.pending_tone
+settings.pending_tone_auto
+settings.peek
+settings.peek_after_ms
+settings.scale
+settings.match_original_size
+settings.font
+settings.outline
+settings.shrink
+settings.min_scale
+settings.extend
+settings.wrap
+settings.fallback
+settings.priority_shrink
+settings.priority_wrap
+settings.priority_widen
+settings.priority_shift
+settings.priority_overflow
+settings.source_lang
+settings.uia
+settings.protect_inputs
+settings.k2
+settings.choose_reading
+settings.read_while_moving
+settings.right_click_without_focus
+settings.rub
+settings.inline_color
+settings.prefetch
+settings.capture
+settings.all_out
+settings.low_latency
+settings.w1_veto
+settings.numbers
+settings.pick_skip
+settings.screen_reader
+settings.screen_reader_text
+settings.screen_reader_say
+settings.screen_reader_apps
+settings.screen_reader_auto
+settings.screen_reader_front_only
+settings.learn
+settings.learn_cap_mb
+settings.learn_exclude
+settings.learn_chat
+settings.w1_collect
+settings.judge
+settings.tilted_text
+settings.stake_keep
+settings.clean_reading
+settings.snapshot
+settings.snapshot_cap_mb
+settings.stake_shadow
+settings.temporal_ground

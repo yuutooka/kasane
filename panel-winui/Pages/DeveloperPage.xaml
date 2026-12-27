@@ -17,16 +17,8 @@
             <SelectorBar x:Name="Part" Margin="-12,10,0,0" SelectionChanged="OnPart">
                 <SelectorBarItem x:Name="KasanePartItem" Text="kasane の動き" />
                 <SelectorBarItem x:Name="PanelPartItem" Text="このパネルの見た目・配置" />
-                <SelectorBarItem x:Name="NeoPartItem" AutomationProperties.Name="neo の設定（neo に移動予定です）">
-                    <!-- 字の右に目印を置くので、字も自分で置く -->
-                    <SelectorBarItem.Child>
-                        <StackPanel Orientation="Horizontal" Spacing="10" Margin="12,10,12,7" Grid.ColumnSpan="2">
-                            <TextBlock Text="neo の設定" />
-                            
-                            <c:RowMark Kind="move" Told="この項目は neo に移動予定です" IsTabStop="False" />
-                        </StackPanel>
-                    </SelectorBarItem.Child>
-                </SelectorBarItem>
+
+                <SelectorBarItem x:Name="NeoPartItem" Text="neo の設定" />
             </SelectorBar>
 
             <StackPanel x:Name="KasanePart">
@@ -37,6 +29,9 @@
                 </c:SettingRow>
                 <c:SettingRow Header="傾いた文字の翻訳（試験的）" Description="開発途中の機能です。NPU での文字検出と、背景の形の「字形」が必要です。">
                     <ToggleSwitch x:Name="Tilted" />
+                </c:SettingRow>
+                <c:SettingRow Header="原文を消す範囲を文字の近くに限る（試験的）" Description="文字に重なる人物や背景を残しやすくします。文字の縁や読み落とした行末が残ることがあります。「背景の形」はそのまま使えます。">
+                    <ToggleSwitch x:Name="TightErase" />
                 </c:SettingRow>
                 <c:SettingRow Header="原文の明暗が変わっても訳を保つ" Description="文字の形を杭で確かめます。スクロール中や翻訳を待っている間も、原文を追って訳を表示する試験機能です。">
                     <ToggleSwitch x:Name="StakeKeep" />
@@ -117,16 +112,35 @@
             <TextBlock Style="{StaticResource Caption}" Margin="0,14,0,10"
                        Text="このパネルのウィンドウだけの見た目と配置です。kasane の動きや訳の表示には効きません。" />
             <c:SettingGroup Margin="0,0,0,12">
-                <c:SettingRow Header="試作中のものを表示" Description="新しいパネル「neo」とその設定、表示の頁の「見本の窓」です。">
+                <c:SettingRow Header="試作中のものを表示" Description="新しいパネル「neo」とその設定、表示の頁の「英文で試す」です。">
                     <ToggleSwitch x:Name="Trials" />
                 </c:SettingRow>
             </c:SettingGroup>
             <c:SettingGroup>
-                <c:SettingRow Header="小さな窓の後ろ" Description="表示の頁の、見本の窓の後ろです。">
+                <c:SettingRow Header="小さな窓の後ろ" Description="表示の頁の、見本の後ろです。">
                     <ComboBox x:Name="StageChoice" Width="300">
                         <x:String>少しだけ暗くする（標準）</x:String>
                         <x:String>何も敷かない</x:String>
                         <x:String>後ろを透かす</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="見本の帯の濃さ" Description="表示の頁の見本で、題や説明が載る帯です。薄いほど後ろの絵が透けます。100% では透けません。">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Slider x:Name="SampleBand" Width="200" Minimum="60" Maximum="100" StepFrequency="5" VerticalAlignment="Center" />
+                        <TextBlock x:Name="SampleBandText" Width="56" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow Header="切り離した見本の出る所" Description="表示の頁の見本を □ で切り離したときの場所です。次に切り離すときから変わります。">
+                    <ComboBox x:Name="SamplePlace" Width="300">
+                        <x:String>押したマウスのそば（標準）</x:String>
+                        <x:String>パネルの横</x:String>
+                    </ComboBox>
+                </c:SettingRow>
+                <c:SettingRow Header="「英文で試す」の窓の出る所" Description="次に出すときから変わります。">
+                    <ComboBox x:Name="EnglishPlace" Width="300">
+                        <x:String>パネルの横（標準）</x:String>
+                        <x:String>画面の真ん中</x:String>
+                        <x:String>押したマウスのそば</x:String>
                     </ComboBox>
                 </c:SettingRow>
                 <c:SettingRow Header="説明をいつも出す" Description="表示の頁の説明を、ポイントしなくても行の中に出します。">
@@ -238,7 +252,7 @@
                 <c:SettingRow x:Name="NeoKeyRow" Header="呼び出すキー">
                     <Button x:Name="NeoKey" MinWidth="180" />
                 </c:SettingRow>
-                <c:SettingRow Header="開発用のアイコンを表示" Description="neo の上の帯に、見た目を切り替えて比べるアイコンを並べます。" Marks="new">
+                <c:SettingRow Header="開発用のアイコンを表示" Description="neo の上の帯に、見た目を切り替えて比べるアイコンを並べます。">
                     <ToggleSwitch x:Name="NeoTools" />
                 </c:SettingRow>
             </c:SettingGroup>

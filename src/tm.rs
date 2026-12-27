@@ -20,11 +20,16 @@ use crate::tl::tmkey;
 pub struct Tm {
     /// キー → (訳, 訳したエンジンの質の段階)
     map: HashMap<String, (String, u8)>,
+    /// 数が原文と合わないまま出している訳（`put_unsure`）。ファイルには書かず、kasane を閉じれば忘れる
+    unsure: HashMap<String, (String, u8)>,
     file: Option<File>,
     /// 世代（全部忘れるたびに 1 増える）。翻訳メモリから作った物（用語帳）が、消す前の物かを見分ける。鍵を取らずに読めるよう、
     /// 読む側と分け合う（`generation`）
     generation: Arc<AtomicU64>,
 }
+
+/// `put_unsure` で覚える数の上限（超えたら忘れてから覚える）
+const MAX_UNSURE: usize = 1000;
 
 /// エンジンの質の段階（調査 B の点数の順）。古い行（エンジンの記録が無い）は DeepL と同じに扱う。
 pub fn rank(engine: &str) -> u8 {
@@ -61,7 +66,7 @@ impl Tm {
     }
 
     pub fn in_memory() -> Self {
-        Self { map: HashMap::new(), file: None, generation: Arc::default() }
+        Self { map: HashMap::new(), unsure: HashMap::new(), file: None, generation: Arc::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -116,6 +121,23 @@ impl Tm {
         }
     }
 
+    /// 数が原文と合わない訳を、動いている間だけ覚える（設定 `changed_numbers` = show で出した訳。スクロールで戻るたびに
+    /// 頼み直さない）。ファイルには書かず、数字を穴にした型も作らない（ほかの文に間違った数を広げない）。
+    pub fn put_unsure(&mut self, app: &str, role: &str, text: &str, ja: &str, engine: &str) {
+        if crate::panel::private() {
+            return;
+        }
+        if self.unsure.len() >= MAX_UNSURE {
+            self.unsure.clear();
+        }
+        self.unsure.insert(tmkey::exact_key(app, role, text), (ja.to_string(), rank(engine)));
+    }
+
+    /// `put_unsure` で覚えた訳（質の段階が `min` 以上のものだけ）。
+    pub fn get_unsure(&self, app: &str, role: &str, text: &str, min: u8) -> Option<String> {
+        self.unsure.get(&tmkey::exact_key(app, role, text)).filter(|(_, r)| *r >= min).map(|(ja, _)| ja.clone())
+    }
+
     /// 世代の数（全部忘れるたびに 1 増える）を分け合う物。鍵を取らずに読める。
     pub fn generation(&self) -> Arc<AtomicU64> {
         self.generation.clone()
@@ -124,6 +146,7 @@ impl Tm {
     /// 全部忘れる（ファイルも空にする）。世代を 1 進める（消す前の訳から作った用語帳を捨てさせる）。
     pub fn clear(&mut self) {
         self.map.clear();
+        self.unsure.clear();
         self.generation.fetch_add(1, Ordering::AcqRel);
         if self.file.is_some() {
             if let Some(path) = path() {
@@ -166,6 +189,20 @@ mod tests {
         tm.clear();
         assert_eq!(generation.load(Ordering::Acquire), before + 1);
         assert!(tm.rows("mail.exe", 0).is_empty());
+    }
+
+    /// 数の合わない訳は、同じ文にだけ、動いている間だけ使う（ファイル・型・用語帳には入れない）
+    #[test]
+    fn translations_with_changed_numbers_are_not_kept_for_good() {
+        let mut tm = Tm::in_memory();
+        tm.put_unsure("a.exe", "line", "Load 1.6 saves on 1.7", "1.6.7 で読む", "local-light");
+        assert_eq!(tm.get("a.exe", "line", "Load 1.6 saves on 1.7", 0), None);
+        assert_eq!(tm.get_unsure("a.exe", "line", "Load 1.6 saves on 1.7", 1).as_deref(), Some("1.6.7 で読む"));
+        assert_eq!(tm.get_unsure("a.exe", "line", "Load 2.6 saves on 2.7", 1), None);
+        assert_eq!(tm.get_unsure("a.exe", "line", "Load 1.6 saves on 1.7", rank("deepl")), None);
+        assert!(tm.rows("a.exe", 0).is_empty());
+        tm.clear();
+        assert_eq!(tm.get_unsure("a.exe", "line", "Load 1.6 saves on 1.7", 0), None);
     }
 
     #[test]

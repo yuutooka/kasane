@@ -22,16 +22,30 @@ assert not bad,bad
 # 名前と鍵が紛れていないか。照らす名前は、手元だけにある private-names.txt と、組み立てた人のユーザー名（CI の runneradmin は見ない）
 names=dist/'private-names.txt'
 who=names.read_text(encoding='utf-8').split() if names.exists() else []
-if not os.environ.get('GITHUB_ACTIONS'):who.append(os.environ['USERNAME'])
-pats=[w.lower().encode(c) for w in who for c in ('utf-8','utf-16-le')]
+local_user=os.environ.get('USERNAME') if not os.environ.get('GITHUB_ACTIONS') else None
+pats=[(w.lower().encode(c),0) for w in who for c in ('utf-8','utf-16-le')]
+if local_user:
+    pats.extend((local_user.lower().encode(c),len('a'.encode(c))) for c in ('utf-8','utf-16-le'))
+
+def name_hit(low,w,width):
+    # 外部 DLL の英字の識別子の途中に手元の短いユーザー名が現れることがある。
+    # パスや独立した名前は検出し、同じ DLL の後続の一致も調べる。明示した非公開名は常に部分一致。
+    i=low.find(w)
+    while i>=0 and width:
+        j=i+len(w)
+        left,right=low[max(0,i-width):i],low[j:j+width]
+        if not all(len(s)==width and s[:1].isalpha() and not any(s[1:]) for s in (left,right)):
+            break
+        i=low.find(w,i+1)
+    return i>=0
 key=re.compile(rb'(?<![\w-])(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AIza[\w-]{30,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:fx)')
 found=[]
 for p in files:
     b=p.read_bytes();low=b.lower()
-    for w in pats:
-        i=low.find(w)
-        if i>=0:found.append(('名前',str(p.relative_to(st)),b[max(0,i-30):i+40]))
-    found+=[('鍵',str(p.relative_to(st)),m[0][:12]) for m in list(key.finditer(b))[:3]]
+    external=p.name in ('onnxruntime.dll','Microsoft.Windows.SDK.NET.dll','System.Data.Common.dll')
+    for w,width in pats:
+        if name_hit(low,w,width if external else 0):found.append(('名前',str(p.relative_to(st))))
+    if key.search(b):found.append(('鍵',str(p.relative_to(st))))
 assert not found,found
 with zipfile.ZipFile(out/name,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as f:
     for p in files:f.write(p,'kasane/'+p.relative_to(st).as_posix())

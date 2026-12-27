@@ -21,6 +21,9 @@
 //!   37 点、ElanMT は 32〜39 点、quickmt は 51 点で、FuguMT（54〜56 点）より下。短い札は opus-mt-tc-base が強い（ボタン 95）
 //!
 //! サーバーはジョブオブジェクトに入れ、kasane が落ちても一緒に終わるようにする。
+//!
+//! `local-light` のほかのモデルと、動かすソフト（llama.cpp・FastFlowLM）は同梱しない。操作パネルの「翻訳エンジン」から、
+//! 配布元の物をデータの置き場所へ落とせる（panel-winui/Services/LocalModels.cs。名前と探す順は、ここと同じにする）。
 
 use std::collections::{HashSet, VecDeque};
 use std::os::windows::io::AsRawHandle;
@@ -61,6 +64,10 @@ const LFM: &str = "lfm2-enjp-q8.gguf";
 /// FastFlowLM のモデル名と、置き場所（`flm_models\models\` の下）のフォルダ名。
 const NPU_MODEL: &str = "hy-mt2-flash:1.8b";
 const NPU_MODEL_DIR: &str = "Hy-MT2-1.8B-NPU2";
+/// 重みのファイル（これがあれば、モデルが入っているとみなす）。
+const NPU_WEIGHTS: &str = "model.q4nx";
+/// 足りないときに添える言葉。
+const HOW_TO_GET: &str = "操作パネルの「翻訳エンジン」からダウンロードできます";
 /// NPU に渡す system 文。1 字でも変えると、前の計算が使い回されず毎回 0.45 秒遅くなる（調査）。
 const NPU_SYSTEM: &str = "Translate the user's text from a Windows app or web page into Japanese. Note that you \
                           should only output the translated result without any additional explanation.";
@@ -98,15 +105,14 @@ struct Light {
 
 impl Light {
     fn open() -> Result<Self, String> {
-        let dir = models_dir();
-        let text_dir = dir.join(LIGHT_TEXT);
+        let text_dir = model(LIGHT_TEXT);
         if let Some(m) = crate::marian::missing(&text_dir) {
             return Err(format!(
                 "軽い翻訳のモデルがありません: {}",
                 m.display()
             ));
         }
-        let label_dir = dir.join(LIGHT_LABELS);
+        let label_dir = model(LIGHT_LABELS);
         let use_labels = crate::marian::missing(&label_dir).is_none();
         println!(
             "ローカルの軽い翻訳モデル（CPU: {LIGHT_TEXT}{}）を読み込んでいます…",
@@ -164,17 +170,17 @@ impl Local {
             "local" => ("local", vec![HY_SMALL, LFM], false),
             "local-npu" if npu_ok => ("local-npu", vec![], true),
             "local-npu" => {
-                return Err(format!(
-                    "NPU の翻訳（FastFlowLM と Hy-MT2-1.8B）がありません: {}",
-                    crate::panel::dir().join("flm").display()
-                ))
+                return Err(format!("NPU 用のモデルとソフトが入っていません。{HOW_TO_GET}"))
             }
             "local-quality" => ("local-quality", vec![HY_LARGE], npu_ok),
             other => return Err(format!("知らないエンジンです: {other}")),
         };
-        let paths: Vec<String> = gpu_files.iter().map(|f| models_dir().join(f).display().to_string()).collect();
+        let paths: Vec<String> = gpu_files.iter().map(|f| model(f).display().to_string()).collect();
         if let Some(missing) = paths.iter().find(|p| !Path::new(p).exists()) {
-            return Err(format!("モデルがありません: {missing}"));
+            return Err(format!("モデルが入っていません。{HOW_TO_GET}（{missing}）"));
+        }
+        if !gpu_files.is_empty() && !server_exe().exists() {
+            return Err(format!("llama.cpp が入っていません。{HOW_TO_GET}（{}）", server_exe().display()));
         }
         let mut what: Vec<String> = gpu_files.iter().map(|f| format!("GPU: {f}")).collect();
         if use_npu {
@@ -480,18 +486,36 @@ fn style(kind: &str) -> &'static str {
     }
 }
 
-/// GPU のモデルの置き場所（環境変数 KASANE_MODELS があればそこ）。
-fn models_dir() -> PathBuf {
-    std::env::var("KASANE_MODELS")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| crate::panel::bundled("models"))
-        .unwrap_or_else(|| crate::panel::dir().join("models"))
+/// モデル 1 つ（ファイルかフォルダー）の場所: 環境変数 KASANE_MODELS のフォルダー、同梱（exe の隣の `models`）、データの
+/// 置き場所の `models` の順で、あった所。1 つずつ探す: 配った形では同梱の `models` に `local-light` だけがあり、後から
+/// 落とした物はデータの置き場所にある。どこにも無ければ、置かれるはずの所（データの置き場所）。
+fn model(name: &str) -> PathBuf {
+    let home = crate::panel::dir().join("models");
+    let given = std::env::var("KASANE_MODELS").ok().map(PathBuf::from);
+    first_with(given.into_iter().chain(crate::panel::bundled("models")).chain([home.clone()]), name)
+        .unwrap_or_else(|| home.join(name))
+}
+
+/// `name` のある最初のフォルダーの、その `name`。
+fn first_with(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.exists())
 }
 
 /// `local-light` のモデル（文章のほう）があるか（初めて起動したときに、鍵が無くても訳せるエンジンを選ぶため）。
 pub fn light_ready() -> bool {
-    models_dir().join(LIGHT_TEXT).is_dir()
+    model(LIGHT_TEXT).is_dir()
+}
+
+/// 要る物がそろっていて、選べば動くはずのエンジンか（`kasane check` で出す。NPU のドライバーまでは見ない）。
+pub fn ready(name: &str) -> bool {
+    let gpu = |files: &[&str]| server_exe().exists() && files.iter().all(|f| model(f).exists());
+    match name {
+        "local" => gpu(if Npu::available() { &[LFM] } else { &[HY_SMALL, LFM] }),
+        "local-npu" => Npu::available(),
+        "local-quality" => gpu(&[HY_LARGE]),
+        "local-light" => light_ready(),
+        _ => false,
+    }
 }
 
 /// llama-server の場所（環境変数 KASANE_LLAMA があればそれ）。配った形に足すモデルの束（exe の隣の `llama`）が
@@ -618,7 +642,7 @@ impl Npu {
 
     /// FastFlowLM とモデルがあるか（NPU のドライバーは起動してみて確かめる）。
     fn available() -> bool {
-        Self::exe().exists() && Self::models().join("models").join(NPU_MODEL_DIR).exists()
+        Self::exe().exists() && Self::models().join("models").join(NPU_MODEL_DIR).join(NPU_WEIGHTS).exists()
     }
 
     fn start() -> Result<Self, String> {
@@ -627,6 +651,8 @@ impl Npu {
         let mut cmd = Command::new(Self::exe());
         cmd.args(["serve", NPU_MODEL, "--port", &port.to_string(), "--host", "127.0.0.1", "--quiet"])
             .env("FLM_MODEL_PATH", Self::models())
+            // 起動のたびに GitHub へ新しい版を見に行くのを止める（ローカルのエンジンは、訳すときにネットに出ない）
+            .env("FLM_DISABLE_UPDATE_CHECK", "1")
             .current_dir(Self::exe().parent().unwrap_or(Path::new(".")));
         let mut proc = Proc::spawn(cmd, &log, "FastFlowLM")?;
         // FastFlowLM に /health は無い。/api/version が返れば準備できている
@@ -701,6 +727,21 @@ fn free_port() -> Result<u16, String> {
 mod tests {
     use super::*;
 
+    /// 同梱の `models` に無い物は、次の所（データの置き場所）で見つける: 配った形の同梱は `local-light` だけ。
+    #[test]
+    fn finds_each_model_on_its_own() {
+        let root = std::env::temp_dir().join(format!("kasane-models-{}", std::process::id()));
+        let (bundled, home) = (root.join("app"), root.join("home"));
+        std::fs::create_dir_all(bundled.join(LIGHT_TEXT)).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(HY_LARGE), "").unwrap();
+        let dirs = || [bundled.clone(), home.clone()];
+        assert_eq!(first_with(dirs(), LIGHT_TEXT), Some(bundled.join(LIGHT_TEXT)));
+        assert_eq!(first_with(dirs(), HY_LARGE), Some(home.join(HY_LARGE)));
+        assert_eq!(first_with(dirs(), LFM), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn detects_runaway_answers() {
         assert!(!too_long("保存しますか?", "Save changes?"));
@@ -759,7 +800,7 @@ mod tests {
         let noise = std::env::var("KASANE_TERMS_NOISE").is_ok_and(|v| v == "1");
         let tm = crate::tm::Tm::open();
         let mut engine = Local::new(&name).unwrap();
-        let counter = crate::marian::Marian::open(&models_dir().join(LIGHT_TEXT), 1).unwrap();
+        let counter = crate::marian::Marian::open(&model(LIGHT_TEXT), 1).unwrap();
         let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
         let held_out: HashSet<(String, String)> = set.iter().map(|i| (s(i, "app"), s(i, "src"))).collect();
         let apps: BTreeSet<String> = set.iter().map(|i| s(i, "app")).collect();

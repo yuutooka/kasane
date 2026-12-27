@@ -336,6 +336,16 @@ pub enum Numbers {
     Split,
 }
 
+/// 訳し直しても数が原文と合わない訳の扱い（settings.json の `changed_numbers`。`jastyle::numbers_kept`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChangedNumbers {
+    /// 訳を出す（標準。2026-12-26 から）。最初の訳と訳し直しのうち、数の合い方が良い方
+    #[default]
+    Show,
+    /// 訳を出さず、原文のまま残す（前の作り）
+    Source,
+}
+
 /// 訳文の縁取り（settings.json の `outline`。見立てと決まりは look/outline.rs）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Outline {
@@ -523,10 +533,14 @@ pub struct Options {
     pub outline: Outline,
     /// 確かでない数を含む文の扱い（`numbers`: whole / split。標準は whole）
     pub numbers: Numbers,
+    /// 訳し直しても数が原文と合わない訳の扱い（`changed_numbers`: show / source。標準は show）
+    pub changed_numbers: ChangedNumbers,
     /// 開発用: K2 の形状を使って単行の傾斜描画を試す。
     pub tilted_text: bool,
     /// 固定された原文の背後で動く背景を、前の取り込みに見えていた画素から復元する。
     pub temporal_ground: bool,
+    /// OCR の消去範囲を文字の近くに限る。地の形（shape）とは独立した試験設定。
+    pub tight_erase: bool,
     /// 開発用の審判（judge.rs）: 訳を重ねた画面を K2 で見て、おかしそうな画面を残す（標準は切ってある。`capture` も要る）
     pub judge: bool,
     /// 全力（lag.rs）: ほかのプロセスを気にせず、見張り・読み直しの間隔を詰め、取り込みは毎フレーム、タイマー 1 ms・
@@ -655,15 +669,17 @@ impl Default for Options {
             read_while_moving: false,
             auto_display_timing: false,
             context: true,
-            peek: true,
+            peek: false,
             peek_after_ms: 600,
             w1_veto: W1Veto::All,
             pick_skip: Vec::new(),
             font: String::new(),
             outline: Outline::Auto,
             numbers: Numbers::Whole,
+            changed_numbers: ChangedNumbers::Show,
             tilted_text: false,
             temporal_ground: false,
+            tight_erase: false,
             judge: false,
             all_out: false,
             low_latency: false,
@@ -834,8 +850,14 @@ pub fn options_from(v: Option<&Value>) -> Options {
             Some("whole") => Numbers::Whole,
             _ => d.numbers,
         },
+        changed_numbers: match v["changed_numbers"].as_str() {
+            Some("source") => ChangedNumbers::Source,
+            Some("show") => ChangedNumbers::Show,
+            _ => d.changed_numbers,
+        },
         tilted_text: v["tilted_text"].as_bool().unwrap_or(d.tilted_text),
         temporal_ground: v["temporal_ground"].as_bool().unwrap_or(d.temporal_ground),
+        tight_erase: v["tight_erase"].as_bool().unwrap_or(d.tight_erase),
         judge: v["judge"].as_bool().unwrap_or(d.judge) || std::env::var_os("KASANE_JUDGE").is_some(),
         all_out: v["all_out"].as_bool().unwrap_or(d.all_out),
         low_latency: v["low_latency"].as_bool().unwrap_or(d.low_latency),
@@ -895,6 +917,10 @@ mod tests {
         use crate::look::ground::{Slip, SlipTone};
         // 標準は矩形。札の設定だけあっても形は変わらない。字形も、選べばそのとおりになる
         assert_eq!(options_from(None).shape, Shape::Rect);
+        assert!(!options_from(None).tight_erase);
+        assert!(!options_from(Some(&json!({"shape":"soft"}))).tight_erase);
+        assert!(options_from(Some(&json!({"tight_erase":true}))).tight_erase);
+        assert_eq!(options_from(Some(&json!({"tight_erase":true}))).shape, Shape::Rect);
         assert_eq!(options_from(Some(&json!({"slip_tone": "dark"}))).shape, Shape::Rect);
         assert_eq!(options_from(Some(&json!({"shape": "soft"}))).shape, Shape::Soft);
         assert_eq!(options_from(Some(&json!({"shape": "slip"}))).shape, Shape::Slip(Slip::default()));
@@ -1031,7 +1057,10 @@ mod tests {
     fn style_shape_and_motion_have_defaults() {
         let d = Options::default();
         assert_eq!((d.style, d.shape, d.motion), (Style::InPlace, Shape::Rect, Motion::Smooth));
-        assert_eq!((d.mode, d.modes, d.peek), (Mode::Always, vec![Mode::Always, Mode::Off], true));
+        assert_eq!((d.mode, d.modes, d.peek), (Mode::Always, vec![Mode::Always, Mode::Off], false));
+        assert!(!options_from(Some(&json!({}))).peek);
+        assert!(options_from(Some(&json!({"peek": true}))).peek);
+        assert!(!options_from(Some(&json!({"peek": false}))).peek);
         assert!(!d.match_original_size);
     }
 }

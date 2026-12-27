@@ -7,7 +7,7 @@
     <!-- 表示の頁（2026-12-15 の A 案。docs/design-panel-layout-2026-12-15.md）:
          上に見出しと小さな窓（題の帯に 3 つのタブ、中に見本）、その下だけがスクロールする。
          右の見本の列は窮屈だったのでやめ（2026-12-15）、画面の見本は上の窓、文字の大きさの見本はそのまとまりの中に置く。
-         本物の見た目は、見出しの右の「見本の窓」でパネルの横に出す英文の窓で見る（Services/SampleWindow.cs） -->
+         本物の見た目は、見出しの右の「英文で試す」でパネルの横に出す英文の窓で見る（Services/SampleWindow.cs） -->
     <Grid x:Name="PageFrame">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -18,20 +18,26 @@
         
         <StackPanel x:Name="Head">
             <Grid x:Name="NameRow" Padding="36,14,40,12">
+                <Grid.ColumnDefinitions>
+                    <!-- 切り替えの右端を、下の設定の右端とそろえる（1000 から左右の余白を引いた幅まで） -->
+                    <ColumnDefinition Width="*" MaxWidth="924" />
+                </Grid.ColumnDefinitions>
                 <TextBlock Text="表示" Style="{StaticResource PageTitle}" FontSize="22" VerticalAlignment="Center" />
-                <!-- 見本の窓: パネルの横に英文の窓を出し、本体が今の設定で本当に訳す（パネルが前にある間だけ。試作中） -->
+                <!-- 英文で試す: パネルの横に英文の窓を出し、本体が今の設定で本当に訳す（試作中）。窓が出ている間だけオン。
+                     名前は「見本の窓」だった（2026-12-26 に変えた。すぐ下にも見本の窓が 2 つあって紛らわしく、何が起きるかも分からなかった） -->
                 <ToggleSwitch x:Name="SampleWindowSwitch" HorizontalAlignment="Right" VerticalAlignment="Center" MinWidth="0"
-                              OnContent="見本の窓" OffContent="見本の窓"
-                              ToolTipService.ToolTip="パネルの横に英文の窓を出し、今の設定で実際に訳します（翻訳エンジンを使います）。パネルが前にある間だけ出ます。" />
+                              OnContent="英文で試す" OffContent="英文で試す"
+                              ToolTipService.ToolTip="英文の窓を出し、今の設定で実際に訳します（翻訳エンジンを使います）。パネルの空いた所を押すか、Esc でも閉じます。" />
             </Grid>
             <Grid x:Name="Stage" Background="{ThemeResource BandBrush}" Padding="36,16,40,22">
-                <Grid x:Name="AppWindow" HorizontalAlignment="Left" CornerRadius="8" BorderThickness="1"
+                <Grid x:Name="AppWindow" Tag="keep" HorizontalAlignment="Left" CornerRadius="8" BorderThickness="1"
                       BorderBrush="{ThemeResource MiniWindowLineBrush}" Background="{ThemeResource MiniWindowBrush}" Translation="0,0,48">
                     <Grid.Shadow><ThemeShadow /></Grid.Shadow>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="38" />
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
+                    <Canvas x:Name="TitleGround" IsHitTestVisible="False" />
                     <Grid x:Name="TitleRow" Background="Transparent">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
@@ -74,7 +80,8 @@
                       </Grid>
                     </Grid>
                     <!-- 一言: ポイントした（キーで移った）設定の説明がここに出る。高さは一定で、下の設定は動かない -->
-                    <Grid x:Name="NoteBox" Grid.Row="1" Height="46" Padding="14,0,14,0">
+                    <Canvas x:Name="NoteGround" Grid.Row="1" IsHitTestVisible="False" />
+                    <Grid x:Name="NoteBox" Grid.Row="1" Height="46" Padding="14,0,14,0" Background="Transparent">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
@@ -92,21 +99,31 @@
                     </Grid>
                     </Grid>
                 </Grid>
-                <!-- 縦長の見本: 改行の入った文（DisplayPage.Tall.cs）。右に場所があるときだけ。高さは左の窓にそろう（中身は Canvas なので、高さを決めない） -->
-                <Grid x:Name="TallWindow" HorizontalAlignment="Left" CornerRadius="8" BorderThickness="1" Visibility="Collapsed"
+
+                <Grid x:Name="TallWindow" Tag="keep" HorizontalAlignment="Left" VerticalAlignment="Top" CornerRadius="8" BorderThickness="1" Visibility="Collapsed"
                       BorderBrush="{ThemeResource MiniWindowLineBrush}" Background="{ThemeResource MiniWindowBrush}" Translation="0,0,48">
                     <Grid.Shadow><ThemeShadow /></Grid.Shadow>
-                    <Canvas x:Name="TallBox">
-                        <Grid x:Name="TallPicture">
-                            <Image x:Name="TallAfter" Stretch="Fill" />
-                            <Canvas x:Name="TallLive" Opacity="0" IsHitTestVisible="False">
-                                <Border x:Name="TallSlip"><Grid x:Name="TallText" /></Border>
-                            </Canvas>
-                            <Image x:Name="TallBefore" Stretch="Fill" Opacity="0" />
-                            <Image x:Name="TallOriginal" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
-                            <Image x:Name="TallRange" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
-                        </Grid>
-                    </Canvas>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="38" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Canvas x:Name="TallGround" IsHitTestVisible="False" />
+                    <Grid x:Name="TallTitle" Background="Transparent">
+                        <StackPanel x:Name="TallMarks" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,4,0" />
+                    </Grid>
+                    <Grid x:Name="TallSlot" Grid.Row="1">
+                        <Canvas x:Name="TallBox" VerticalAlignment="Top">
+                            <Grid x:Name="TallPicture">
+                                <Image x:Name="TallAfter" Stretch="Fill" />
+                                <Canvas x:Name="TallLive" Opacity="0" IsHitTestVisible="False">
+                                    <Border x:Name="TallSlip"><Grid x:Name="TallText" /></Border>
+                                </Canvas>
+                                <Image x:Name="TallBefore" Stretch="Fill" Opacity="0" />
+                                <Image x:Name="TallOriginal" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
+                                <Image x:Name="TallRange" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
+                            </Grid>
+                        </Canvas>
+                    </Grid>
                 </Grid>
             </Grid>
         </StackPanel>

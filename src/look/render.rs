@@ -128,7 +128,10 @@ pub struct Painted {
 /// 同じなら（取り込んだ範囲の中の位置は違ってよい）、消す処理からやり直さない。大きな塊では、この 2 つが 1 回 100 ms を
 /// 超え、置き場所の数だけくり返していた（2026-12-25 の図の斜めの文。702×207 px の塊を 6 回）。
 #[derive(Default)]
-pub struct Studies(std::cell::RefCell<Option<std::rc::Rc<Study>>>);
+pub struct Studies {
+    cached: std::cell::RefCell<Option<std::rc::Rc<Study>>>,
+    tight_erase: bool,
+}
 
 struct Study {
     /// 見立てた材料: 推し量る範囲の絵・文字の箱・行の箱・高さを測る箱・はみ出しの幅・OCR の読みか
@@ -289,6 +292,10 @@ impl Study {
 }
 
 impl Studies {
+    pub fn new(tight_erase: bool) -> Self {
+        Self { tight_erase, ..Self::default() }
+    }
+
     /// 絵 `img` の行の箱 `boxes` の字を消し、書式を見立てる。前と同じ材料なら、前の結果を返す。
     fn of(
         &self,
@@ -299,7 +306,7 @@ impl Studies {
         near: usize,
         ocr: bool,
     ) -> std::rc::Rc<Study> {
-        if let Some(s) = self.0.borrow().as_ref() {
+        if let Some(s) = self.cached.borrow().as_ref() {
             if (s.img.w, s.img.h, s.inner, s.near, s.ocr) == (img.w, img.h, inner, near, ocr)
                 && s.boxes == boxes
                 && s.line_boxes == line_boxes
@@ -308,13 +315,17 @@ impl Studies {
                 return s.clone();
             }
         }
-        let cleared = erase::clear_lines(&img, inner, &boxes, near, ocr);
+        let cleared = if self.tight_erase && !line_boxes.is_empty() {
+            erase::clear_tight(&img, inner, &line_boxes, near)
+        } else {
+            erase::clear_lines(&img, inner, &boxes, near, ocr)
+        };
         let gap_colour = cleared.face.as_ref().map_or([0.0; 3], |f| f.gap_correction(|x, y| img.at(x, y)));
         let style = style::estimate_lines(&img, &cleared.ink, inner, &line_boxes, |x, y| {
             ground_at(&img, &cleared, gap_colour, x as i32, y as i32)
         });
         let study = std::rc::Rc::new(Study { img, inner, boxes, line_boxes, near, ocr, cleared, gap_colour, style });
-        *self.0.borrow_mut() = Some(study.clone());
+        *self.cached.borrow_mut() = Some(study.clone());
         study
     }
 }

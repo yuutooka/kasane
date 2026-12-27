@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Kasane.Panel.Pages;
@@ -15,19 +16,23 @@ public sealed partial class DisplayPage
     static readonly string TallDir = Path.Combine(AppContext.BaseDirectory, "Assets");
 
     readonly Dictionary<string, WriteableBitmap?> _tallRanges = new();
-    BitmapImage? _tallDone, _tallErased;
     bool _tallHover;
 
     static string TallPath(string name) => Path.Combine(TallDir, $"tall{name}.png");
-    static BitmapImage TallImage(string name) => new(new Uri(TallPath(name)));
 
     void MakeTall()
     {
-        _tallDone = TallImage("");
-        _tallErased = TallImage("-erased");
-        TallAfter.Source = _tallDone;
-        TallBefore.Source = TallOriginal.Source = TallImage("-before");
-        TallWindow.PointerEntered += (_, _) =>
+        Swap(TallBefore, TallPath("-before"));
+        Swap(TallOriginal, TallPath("-before"));
+        TallBox.Height = FullHeight;
+        void Settle() => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => _fresh = false);
+        Loaded += (_, _) => Settle();
+        RegisterPropertyChangedCallback(VisibilityProperty, (_, _) =>
+        {
+            _fresh = true;
+            if (Visibility == Visibility.Visible) Settle();
+        });
+        TallBox.PointerEntered += (_, _) =>
         {
             _tallHover = true;
             ShowTall();
@@ -39,22 +44,16 @@ public sealed partial class DisplayPage
             ShowTall();
             Say(null);
         }
-        TallWindow.PointerExited += (_, _) => Leave();
-        TallWindow.PointerCanceled += (_, _) => Leave();
-        TallWindow.RightTapped += (_, e) =>
+        TallBox.PointerExited += (_, _) => Leave();
+        TallBox.PointerCanceled += (_, _) => Leave();
+        TallBox.RightTapped += (_, e) =>
         {
             if (_part != "look") return;
             e.Handled = true;
             SetPixels(!_pixels);
         };
-        // 高さは左の窓にそろう（しまう・切り離すと、左の窓の下の縁と一緒に上がる）。題の帯の高さまで縮んだら、もう見えない
-        TallWindow.SizeChanged += (_, e) =>
-        {
-            TallBox.Clip = new RectangleGeometry { Rect = new(0, 0, e.NewSize.Width, e.NewSize.Height) };
-            var open = Math.Clamp((e.NewSize.Height - SampleFloat.Bar - 2) / Math.Max(1, FullHeight), 0, 1);
-            TallWindow.Opacity = open;
-            TallWindow.IsHitTestVisible = open > 0.5;
-        };
+        // 絵の上の端は、帯の下（帯にはぼかした絵を敷く）
+        CutToSize(TallBox);
     }
 
     /// <summary>左の窓の右に入る大きさにする。入らなければ出さない。</summary>
@@ -64,13 +63,42 @@ public sealed partial class DisplayPage
         var full = Math.Round(height * TallRatio);
         var width = Math.Min(full, Math.Floor(room - wide - TallGap));
         var fits = width >= full * TallCut;
+        var enters = fits && TallWindow.Visibility == Visibility.Collapsed;
         TallWindow.Visibility = fits ? Visibility.Visible : Visibility.Collapsed;
+        _left.ShowMarks();
         if (!fits) return;
+        if (enters && !_fresh) EnterTall();
         TallWindow.Margin = new Thickness(wide + TallGap, 0, 0, 0);
         TallWindow.Width = width;
-        TallPicture.Width = full;
-        TallPicture.Height = height;
-        Canvas.SetLeft(TallPicture, Math.Round((width - full) * 0.3)); // 字は左寄りなので、右を多めに切る
+        if (!_tall.Floating) // 切り離している間は、切り離したときの大きさのまま
+        {
+            TallBox.Height = FullHeight;
+            TallPicture.Width = full;
+            TallPicture.Height = height;
+            Canvas.SetLeft(TallPicture, Math.Round((width - full) * 0.3)); // 字は左寄りなので、右を多めに切る
+            Canvas.SetTop(TallPicture, -SampleFloat.Bar);
+        }
+        _tall.FitSlot();
+        _tall.ShowMarks();
+    }
+
+    /// <summary>頁を出したばかりか（そのときは、縦長の見本も初めからある物として置く）。</summary>
+    bool _fresh = true;
+
+    /// <summary>頁が広くなって縦長の見本が出るとき、それだけが少し右から入ってくる（左の見本と下の設定は動かさない）。</summary>
+    void EnterTall()
+    {
+        if (!new Windows.UI.ViewManagement.UISettings().AnimationsEnabled) return;
+        var shift = new TranslateTransform();
+        TallWindow.RenderTransform = shift;
+        DoubleAnimation Move(DependencyObject what, string part, double from, double to, double ms)
+        {
+            var move = new DoubleAnimation { From = from, To = to, Duration = TimeSpan.FromMilliseconds(ms), EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+            Storyboard.SetTarget(move, what);
+            Storyboard.SetTargetProperty(move, part);
+            return move;
+        }
+        new Storyboard { Children = { Move(shift, "X", 24, 0, 240), Move(TallWindow, "Opacity", 0, 1, 180) } }.Begin();
     }
 
     /// <summary>左の見本と同じ決まりで、訳した後・訳す前・範囲を出し分ける。ポイントで替わるのは、ポイントした見本だけ。</summary>
@@ -78,10 +106,10 @@ public sealed partial class DisplayPage
     {
         var look = _part == "look";
         var ms = look ? 300 : 160;
-        TallAfter.Source = _live ? _tallErased : _tallDone;
+        Swap(TallAfter, TallPath(_live ? "-erased" : ""));
         var before = Before(_tallHover, _tallHover && !_pixels);
         var through = _tallHover && !before && (look ? _pixels
-            : _part == "how" && Live.Str(Live.Settings, "mode", "always") == "always" && Live.Bool(Live.Settings, "peek", true));
+            : _part == "how" && Live.Str(Live.Settings, "mode", "always") == "always" && Live.Bool(Live.Settings, "peek", false));
         Fade.To(TallBefore, before ? 1 : 0, ms);
         Fade.To(TallLive, _live && !before ? 1 : 0, ms);
         Fade.To(TallOriginal, through ? OriginalOpacity : 0, 300);

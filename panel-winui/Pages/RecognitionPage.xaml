@@ -64,6 +64,14 @@
                         <x:String>確かでない数を外して訳す</x:String>
                     </ComboBox>
                 </c:SettingRow>
+                <c:SettingRow Header="訳文の数が原文と合わないとき"
+                              Description="翻訳で数が抜けたり変わったりした文は、一度訳し直します。それでも合わないときの扱いです。">
+                    <ComboBox x:Name="ChangedNumbers" Width="300"
+                              ToolTipService.ToolTip="「原文のまま残す」は、体力や金額の間違った訳を見せませんが、数の多い文が英語のまま残ることがあります。">
+                        <x:String>訳文を見せる（標準）</x:String>
+                        <x:String>原文のまま残す</x:String>
+                    </ComboBox>
+                </c:SettingRow>
             </c:SettingGroup>
 
             <TextBlock Text="背景の動き" Style="{StaticResource GroupTitle}" />

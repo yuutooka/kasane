@@ -99,6 +99,7 @@ pub fn run(args: &[String]) -> i32 {
                     || new.fit != old.fit
                     || new.outline != old.outline
                     || new.temporal_ground != old.temporal_ground
+                    || new.tight_erase != old.tight_erase
                     || new.stake_keep != old.stake_keep
                 {
                     readers.restyle_all();

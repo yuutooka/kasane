@@ -871,7 +871,7 @@ pub fn union(a: Rect, b: Rect) -> Rect {
 /// 行ごとに訳して大きさも地もばらばらになっていた（architecture-next §17・M6）。ただし中央揃えで並んだメニューの
 /// 項目をつながないよう、中央・右だけでそろうときは、続きの印があるか、前の行が 5 語以上で文で終わっていないこと。
 pub fn group(lines: &[Line]) -> Vec<Vec<Line>> {
-    group_with(lines, &|_, _| false, &|_, _| false)
+    group_with(lines, &|_, _| false, &|_, _| false, &|_| false)
 }
 
 /// `group` に、画素の手がかり `same_item(上の行, 下の行)`（2 つの行が同じ 1 つの札・帯・ボタンの中にあるか）を
@@ -882,10 +882,13 @@ pub fn group(lines: &[Line]) -> Vec<Vec<Line>> {
 /// `differ(上の行, 下の行)` は、2 つの行の字の色がはっきり違うか（White Night Dream 2026-11-16: 薄い色の題「White Night
 /// Dream」と濃い色の項目「Continue」が 1 つの文になり、字の色も 2 行まとめて濃い方になった）。違えば、文の続きの印
 /// （小文字で始まる・ハイフンか読点で終わる）が無いかぎり、別の文にする。
+///
+/// `starts(行)` は、箇条書きの印のあった行か（`split_bullet`）。いつも新しい段落を始める。
 pub fn group_with(
     lines: &[Line],
     same_item: &dyn Fn(&Line, &Line) -> bool,
     differ: &dyn Fn(&Line, &Line) -> bool,
+    starts: &dyn Fn(&Line) -> bool,
 ) -> Vec<Vec<Line>> {
     let mut sorted: Vec<&Line> = lines.iter().collect();
     sorted.sort_by_key(|l| (l.rect.y, l.rect.x));
@@ -894,7 +897,8 @@ pub fn group_with(
     let mut on_item: Vec<bool> = Vec::new();
     for l in sorted {
         let mut placed = false;
-        for (g, by_item) in groups.iter_mut().zip(on_item.iter_mut()) {
+        let open = if starts(l) { 0 } else { groups.len() };
+        for (g, by_item) in groups.iter_mut().zip(on_item.iter_mut()).take(open) {
             let last = g.last().expect("groups are never empty");
             let (a, b) = (last.rect, l.rect);
             // 数だけの行・キーの名前だけの行から文は始まらない
@@ -990,6 +994,29 @@ pub fn group_with(
 /// ハングル・漢字の行どうしの、同じ段落とみなす行の送りの上限（em の倍。`group_with`）
 const WIDE_LINE_PITCH: f32 = 1.8;
 
+/// 箇条書きの印（`split_bullet`）。「-」「*」は、文の頭の記号・掛け算・符号のこともあるので入れない
+const BULLETS: [char; 13] = ['•', '◦', '▪', '▫', '‣', '⁃', '●', '○', '■', '□', '∙', '·', '・'];
+
+pub fn split_bullet(line: &mut Line, words: &[Word]) -> bool {
+    let is_mark = |t: &str| !t.is_empty() && t.chars().all(|c| BULLETS.contains(&c));
+    let text = line.text.trim_start();
+    let rest = text.trim_start_matches(BULLETS);
+    if rest.len() == text.len() || !rest.starts_with(char::is_whitespace) || !rest.chars().any(char::is_alphanumeric) {
+        return false;
+    }
+    let mut row: Vec<&Word> = words.iter().collect();
+    row.sort_by_key(|w| w.rect.x);
+    let Some(k) = row.iter().position(|w| !is_mark(w.text.trim())).filter(|k| *k > 0) else { return false };
+    let right = line.rect.x + line.rect.w;
+    let x = row[k].rect.x;
+    if x <= line.rect.x || x >= right {
+        return false;
+    }
+    line.text = rest.trim_start().to_string();
+    line.rect = Rect { x, w: right - x, ..line.rect };
+    true
+}
+
 /// 一覧の 1 行らしいか（`group_with`）: 5 語まで、頭の印（- • * ·）を除いて大文字か数字（大文字の無いハングル・漢字は
 /// その字）で始まり、文の終わり・読点・ハイフン・続く語（`hangs`）で終わらない
 fn list_item(text: &str) -> bool {
@@ -1041,7 +1068,7 @@ fn hangs(prev: &str) -> bool {
 
 /// Web ページの OCR では、リンク色などの書式境界で同じ見た目の行が複数の枠に分かれることがある。
 /// 近接して同じ高さにある枠を先に一行へまとめ、その後に折り返し行を段落化する。
-pub fn group_web(lines: &[Line]) -> Vec<Vec<Line>> {
+pub fn group_web(lines: &[Line], starts: &dyn Fn(&Line) -> bool) -> Vec<Vec<Line>> {
     let mut sorted: Vec<&Line> = lines.iter().collect();
     sorted.sort_by_key(|l| (l.rect.y, l.rect.x));
     let mut rows: Vec<Line> = Vec::new();
@@ -1051,7 +1078,7 @@ pub fn group_web(lines: &[Line]) -> Vec<Vec<Line>> {
             let min_h = row.rect.h.min(line.rect.h).max(1);
             let gap = line.rect.x - (row.rect.x + row.rect.w);
             overlap * 2 >= min_h && gap >= 0 && gap <= row.rect.h.max(line.rect.h) * 2
-                && !separate_runs(row, line)
+                && !separate_runs(row, line) && !starts(line)
         });
         if let Some(row) = row {
             append_inline(&mut row.text, &line.text);
@@ -1064,7 +1091,7 @@ pub fn group_web(lines: &[Line]) -> Vec<Vec<Line>> {
             rows.push(line.clone());
         }
     }
-    group(&rows)
+    group_with(&rows, &|_, _| false, &|_, _| false, starts)
 }
 
 fn append_inline(out: &mut String, text: &str) {
@@ -1152,7 +1179,7 @@ pub(crate) mod tests {
         assert!(joined("Investigate the", "Gang History"));
         // 同じ札の中にあると画素で分かれば、文面では決められない 2 行もつなぐ（長い行・文で終わる行はつながない）
         let on_card = |a: &str, b: &str| {
-            group_with(&[line(a, 100, 100, 200), line(b, 100, 134, 120)], &|_, _| true, &|_, _| false).len() == 1
+            group_with(&[line(a, 100, 100, 200), line(b, 100, 134, 120)], &|_, _| true, &|_, _| false, &|_| false).len() == 1
         };
         assert!(!joined("Recovered Text", "Message"));
         assert!(on_card("Recovered Text", "Message"));
@@ -1172,6 +1199,24 @@ pub(crate) mod tests {
         assert!(!joined("Nancy", "Hello there, how are you today?"));
         assert!(!joined("New Game", "Options"));
         assert!(!joined("All done.", "Next chapter"));
+    }
+
+    #[test]
+    fn a_bullet_is_split_from_its_line() {
+        let word = |t: &str, x, w| Word { text: t.into(), rect: Rect { x, y: 10, w, h: 14 }, sure: false };
+        let split = |text: &str, words: &[Word]| {
+            let mut l = Line { text: text.into(), rect: Rect { x: 71, y: 8, w: 300, h: 18 } };
+            split_bullet(&mut l, words).then_some((l.text, l.rect.x, l.rect.x + l.rect.w))
+        };
+        let row = [word("•", 71, 6), word("Mods:", 91, 51), word("work", 147, 60)];
+        assert_eq!(split("• Mods: work", &row), Some(("Mods: work".into(), 91, 371)));
+        let row = [word("○", 71, 6), word("Old", 91, 51), word("PCs", 147, 60)];
+        assert_eq!(split("○ Old PCs", &row), Some(("Old PCs".into(), 91, 371)));
+        // 印だけの行・印と本文が 1 語の行・文の中の印・符号は、そのまま
+        assert_eq!(split("•", &[word("•", 71, 6)]), None);
+        assert_eq!(split("•Mods: work", &[word("•Mods:", 71, 71), word("work", 147, 60)]), None);
+        assert_eq!(split("Home • News", &[word("Home", 71, 40), word("•", 120, 6), word("News", 140, 50)]), None);
+        assert_eq!(split("- 5 gold", &[word("-", 71, 6), word("5", 91, 10), word("gold", 110, 60)]), None);
     }
 
     #[test]
@@ -1715,7 +1760,7 @@ pub(crate) mod tests {
             l("beginning of the", 378, 128, 155),
             l("Japanese Paleolithic.", 542, 128, 210),
         ];
-        let groups = group_web(&lines);
+        let groups = group_web(&lines, &|_| false);
         assert_eq!(groups.len(), 1);
         assert_eq!(
             join(&groups[0]),
@@ -1730,7 +1775,7 @@ pub(crate) mod tests {
         let a = line("Some text in the left column", 10, 250);
         let b = line("next column continues", 290, 200);
         assert!(separate_runs(&a, &b));
-        assert_eq!(group_web(&[a.clone(), b.clone()]).len(), 2);
+        assert_eq!(group_web(&[a.clone(), b.clone()], &|_| false).len(), 2);
         assert_eq!(join_row_continuations(vec![a, b], &separate_runs).1, 0);
         assert!(separate_runs(&line("ABC", 10, 42), &line("DEF", 76, 42)));
         assert!(!separate_runs(&line("Wide text", 10, 162), &line("continues", 200, 162)));
@@ -1740,7 +1785,7 @@ pub(crate) mod tests {
     #[test]
     fn web_ocr_does_not_merge_distant_columns() {
         let l = |text: &str, x| Line { text: text.into(), rect: Rect { x, y: 100, w: 100, h: 24 } };
-        let groups = group_web(&[l("Left column text", 100), l("Right column text", 500)]);
+        let groups = group_web(&[l("Left column text", 100), l("Right column text", 500)], &|_| false);
         assert_eq!(groups.len(), 2);
     }
 

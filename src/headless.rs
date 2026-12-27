@@ -448,11 +448,12 @@ impl Renderer {
                 let Some((role, text)) = id.checked_sub(1).and_then(|i| keys.get(i as usize)) else { continue };
                 let ja = jastyle::normalize(&ja, text, role, jastyle::house_for(self.kind));
                 if std::env::var_os("KASANE_DEBUG").is_some() && !ja.is_empty() && !jastyle::numbers_kept(text, &ja) {
-                    eprintln!("    （数が合わないので描かない: {text} → {ja}）");
+                    eprintln!("    （数が合わない: {text} → {ja}）");
                 }
+                let current = translated.get(&id);
                 if !ja.is_empty()
-                    && jastyle::numbers_kept(text, &ja)
-                    && (!draft || !translated.get(&id).is_some_and(|(_, was_draft)| !was_draft))
+                    && (!draft || !current.is_some_and(|(_, was_draft)| !was_draft))
+                    && pipeline::allow_numbers(text, current.map(|(old, _)| old.as_str()), &ja, self.options.changed_numbers)
                 {
                     translated.insert(id, (ja, draft));
                 }

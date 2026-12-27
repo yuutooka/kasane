@@ -2,7 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-pub fn roots(executable: Option<&Path>, build_root: &Path) -> Vec<PathBuf> {
+pub fn app_roots(executable: Option<&Path>) -> Vec<PathBuf> {
+    if crate::DIST_COMMIT.is_some() {
+        return executable.and_then(Path::parent).map(Path::to_path_buf).into_iter().collect();
+    }
+    roots(executable, Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+fn roots(executable: Option<&Path>, build_root: &Path) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> =
         executable.and_then(Path::parent).into_iter().flat_map(Path::ancestors).map(Path::to_path_buf).collect();
     if !roots.iter().any(|root| root == build_root) {

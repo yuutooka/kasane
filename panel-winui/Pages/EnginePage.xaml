@@ -12,12 +12,29 @@
         </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="翻訳エンジン" Style="{StaticResource PageTitle}" />
-            <TextBlock Text="画面の英語を翻訳するエンジンを選びます。変更はすぐに反映されます。" Style="{StaticResource PageLead}" />
-
-            <TextBlock Text="インターネットを使う" Style="{StaticResource GroupTitle}" Margin="0,0,0,8" />
-            <c:SettingGroup x:Name="NetGroup" />
-            <TextBlock Text="この PC だけで動く" Style="{StaticResource GroupTitle}" />
-            <c:SettingGroup x:Name="LocalGroup" />
+            <StackPanel Orientation="Horizontal" Margin="-12,8,0,0" c:RowMark.Skip="既存のエンジンを分けるタブ。狭い窓では項目名を優先する">
+                <RadioButton x:Name="LocalTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="この PC で翻訳" IsChecked="True" />
+                <RadioButton x:Name="NetTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="インターネットで翻訳" />
+            </StackPanel>
+            <StackPanel x:Name="LocalPane">
+                <TextBlock Text="ローカル翻訳では、文章を外部に送信しません。" Style="{StaticResource PageLead}" />
+                <Grid x:Name="Headings" Margin="16,0,16,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="32" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="148" />
+                        <ColumnDefinition Width="160" />
+                        <ColumnDefinition Width="112" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="1" Text="エンジン" Style="{StaticResource Caption}" />
+                    <TextBlock Grid.Column="2" Text="速さの目安" Style="{StaticResource Caption}" />
+                    <TextBlock Grid.Column="3" Text="状態とダウンロード量" Style="{StaticResource Caption}" />
+                </Grid>
+                <StackPanel x:Name="LocalGroup" Spacing="2" />
+            </StackPanel>
+            <StackPanel x:Name="NetPane" Visibility="Collapsed">
+                <TextBlock Text="翻訳する文章をインターネット経由で送信します。" Style="{StaticResource PageLead}" />
+                <c:SettingGroup x:Name="NetGroup" />
 
             <!-- 選んだエンジンの説明: 高さは一定。深い青では、奥へ続く覗き窓になる -->
             <Grid x:Name="Detail" Height="146" Margin="0,20,0,0" Background="{ThemeResource DetailBrush}">
@@ -67,37 +84,39 @@
                         <RowDefinition Height="20" />
                     </Grid.RowDefinitions>
                     <Grid>
-                        <TextBlock x:Name="DetailName" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource Text1Brush}" />
-                        <TextBlock x:Name="DetailState" Width="180" TextAlignment="Right" FontSize="12.5" Foreground="{ThemeResource Text2Brush}"
-                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
+                        <TextBlock x:Name="DetailName" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource Text1Brush}" />
                     </Grid>
                     <TextBlock x:Name="DetailText" Grid.Row="2" Margin="0,6,0,0" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
                                Foreground="{ThemeResource Text2Brush}" LineHeight="22" />
-                    <TextBlock x:Name="DetailNote" Grid.Row="3" FontSize="12.5" TextTrimming="CharacterEllipsis"
+                    <TextBlock x:Name="DetailNote" Grid.Row="3" FontSize="12" TextTrimming="CharacterEllipsis"
                                Foreground="{ThemeResource CautionBrush}" />
-                    <Grid Grid.Row="1" ColumnSpacing="24">
+                    <Grid x:Name="Facts" Grid.Row="1" ColumnSpacing="24">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" MinWidth="200" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock FontSize="12.5" Foreground="{ThemeResource Text2Brush}">
+                        <TextBlock FontSize="12" Foreground="{ThemeResource Text2Brush}">
                             <Run Text="インターネットへの送信" /><Run Text="  " /><Run x:Name="FactSend" Foreground="{ThemeResource Text1Brush}" />
                         </TextBlock>
-                        <TextBlock Grid.Column="1" FontSize="12.5" Foreground="{ThemeResource Text2Brush}" TextTrimming="CharacterEllipsis">
-                            <Run Text="必要なもの" /><Run Text="  " /><Run x:Name="FactNeeds" Foreground="{ThemeResource Text1Brush}" />
-                        </TextBlock>
+                        <!-- 狭くて「必要なもの」までも入らないときは、頭の字だけを残さず、出さない -->
+                        <Grid Grid.Column="1" SizeChanged="OnNeedsRoom">
+                            <TextBlock x:Name="FactNeedsText" FontSize="12" Foreground="{ThemeResource Text2Brush}" TextTrimming="CharacterEllipsis">
+                                <Run Text="必要なもの" /><Run Text="  " /><Run x:Name="FactNeeds" Foreground="{ThemeResource Text1Brush}" />
+                            </TextBlock>
+                        </Grid>
                         <StackPanel x:Name="FactKeyLine" Grid.Column="2" Orientation="Horizontal" Spacing="8">
-                            <TextBlock x:Name="FactKeyText" FontSize="12.5" Foreground="{ThemeResource Text2Brush}" VerticalAlignment="Center">
-                                <Run Text="API キー" /><Run Text="  " /><Run x:Name="FactKey" Foreground="{ThemeResource Text1Brush}" /><Run x:Name="FactKeyWhere" FontSize="11.5" />
+                            <TextBlock x:Name="FactKeyText" FontSize="12" Foreground="{ThemeResource Text2Brush}" VerticalAlignment="Center">
+                                <Run Text="API キー" /><Run Text="  " /><Run x:Name="FactKey" Foreground="{ThemeResource Text1Brush}" /><Run x:Name="FactKeyWhere" FontSize="12" />
                             </TextBlock>
                             <!-- 行の高さを変えないよう、字だけのリンク（余白なし） -->
-                            <HyperlinkButton x:Name="KeyButton" Content="入力…" FontSize="12.5" Padding="0" MinHeight="0"
+                            <HyperlinkButton x:Name="KeyButton" Content="入力…" FontSize="12" Padding="0" MinHeight="0"
                                              VerticalAlignment="Center" Click="OnEnterKeys" />
                         </StackPanel>
                     </Grid>
                 </Grid>
             </Grid>
+            </StackPanel>
 
             <TextBlock Text="翻訳に添えるもの" Style="{StaticResource GroupTitle}" />
             <c:SettingGroup>

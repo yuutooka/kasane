@@ -36,14 +36,14 @@ public static class Engines
             "API キーとリージョン（無料枠は月 200 万文字）", ["AZURE_TRANSLATOR_KEY", "AZURE_TRANSLATOR_REGION"],
             KeyPage: "https://learn.microsoft.com/ja-jp/azure/ai-services/translator/how-to/create-translator-resource"),
         new("local", "ローカル（高速）", false, "項目 0.2 秒・文章 0.6 秒",
-            "NPU と GPU を同時に使い、この PC の中だけで翻訳します。", "NPU（ない場合は GPU のみ）", []),
+            "GPU と、あれば NPU も同時に使い、この PC の中だけで翻訳します。", "GPU（あれば NPU も）", []),
         new("local-light", "ローカル（最軽量・CPU）", false, "項目 0.04 秒・文章 0.4 秒",
             "CPU だけで、この PC の中で翻訳します。最も軽くて速い代わりに、訳文の質は少し下がります。",
             "CPU のみ（GPU・NPU は使わない。メモリ 約 400 MB）", []),
         new("local-npu", "ローカル（NPU のみ）", false, "項目 0.2 秒・文章 1.5〜3 秒",
-            "GPU を使わずに、この PC の中だけで翻訳します。ゲーム中に向いています。", "NPU", []),
+            "GPU を使わずに、この PC の中だけで翻訳します。ゲーム中に向いています。", "NPU（AMD Ryzen AI の XDNA2）", []),
         new("local-quality", "ローカル（高品質）", false, "下訳をすぐ表示・あとで置き換え",
-            "NPU の下訳をすぐに表示し、GPU の大きなモデルの訳文に置き換えます。", "NPU と GPU", []),
+            "GPU の大きなモデルで翻訳します。NPU があれば、先に下訳を表示します。", "GPU（メモリ 約 9 GB）", []),
     ];
 
     public static string Label(string id) => All.FirstOrDefault(e => e.Id == id)?.Name ?? id;

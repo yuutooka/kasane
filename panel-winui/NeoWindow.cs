@@ -211,6 +211,13 @@ public sealed partial class NeoWindow : Window
         remove => _page.Paneled -= value;
     }
 
+    /// <summary>モデルの入っていないエンジンが選ばれた（前のパネルの「翻訳エンジン」で入れる）。</summary>
+    public event Action<string>? Lacked
+    {
+        add => _page.Lacked += value;
+        remove => _page.Lacked -= value;
+    }
+
     /// <summary>中を開いているか。</summary>
     public bool Opened => _wide;
 

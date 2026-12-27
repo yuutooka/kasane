@@ -32,6 +32,8 @@ public sealed partial class RecognitionPage : UserControl
         Bind.Choice(W1Veto, "w1_veto", ["all", "major", "off"], "all");
         // 確かでない数を含む文の扱い（本体の `numbers`。pipeline::keep_numbers / guard_numbers）
         Bind.Choice(Numbers, "numbers", ["whole", "split"], "whole");
+        // 訳し直しても数が原文と合わない訳の扱い（本体の `changed_numbers`。pipeline::withheld）
+        Bind.Choice(ChangedNumbers, "changed_numbers", ["show", "source"], "show");
         // Ctrl+Alt+T で選ぶとき、カーソルの下にあっても飛ばすアプリ（本体の picker.rs。設定 pick_skip）
         _ = new AppList("pick_skip", NewSkip, AddSkip, Skipped, SkippedEmpty);
     }

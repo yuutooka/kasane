@@ -35,7 +35,11 @@ public partial class App : Application
         var given = Environment.GetCommandLineArgs().Skip(1).ToArray();
         // 確かめるときは、ユーザーの入力先を奪わない（窓が手前にあるときの動きを見る --stage-front だけは別）
         if (MainWindow.TestScreenAt() is not null && !given.Contains("--stage-front")) Quiet.Keep();
+#if MODEL_UI_TEST
+        ModelFixture.Check();
+#else
         Shortcut.Start(Call);
+#endif
         // 確かめる用: 試作の窓だけを開く。頁を選んだら、いまのパネルをその頁で開く
         if ((given.Contains("--neo") || given.Contains("--overlay")) && Prefs.Trials)
         {
@@ -53,7 +57,8 @@ public partial class App : Application
         }
         _window = new MainWindow(given);
         _window.Closed += (_, _) => { _window = null; Tidy(); };
-        _window.Activate();
+        if (MainWindow.TestScreenAt() is not null && !given.Contains("--stage-front")) _window.AppWindow.Show(false);
+        else _window.Activate();
     }
 
     /// <summary>
@@ -79,6 +84,11 @@ public partial class App : Application
         {
             _neo = new NeoWindow(size, MainWindow.TestScreenAt());
             _neo.Paneled += OpenPanel;
+            _neo.Lacked += id =>
+            {
+                OpenPage("engine");
+                _window?.PageElements.OfType<Pages.EnginePage>().First().Choose(id);
+            };
             _neo.AppWindow.Closing += (window, e) =>
             {
                 e.Cancel = true;

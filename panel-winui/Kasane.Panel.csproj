@@ -23,6 +23,14 @@
     <SatelliteResourceLanguages>ja;en</SatelliteResourceLanguages>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(ModelUiTest)' == 'true'">
+    <DefineConstants>$(DefineConstants);MODEL_UI_TEST</DefineConstants>
+    <OutputPath>bin\model-ui-test\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(ModelUiTest)' == 'true'">
+    <Compile Include="..\tools\ModelFixture.cs" Link="Services\ModelFixture.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
   </ItemGroup>
@@ -37,5 +45,11 @@
     <None Remove="design\**" />
     <Compile Remove="design\**" />
     <Content Remove="design\**" />
+    <!-- 新芽の道具と記録（下の Import が使う。アプリには入れない） -->
+    <None Remove="marks\**" />
+    <Compile Remove="marks\**" />
   </ItemGroup>
+
+  <!-- 新しい項目の新芽を、組み立てのたびに付ける -->
+  <Import Project="marks\Marks.targets" />
 </Project>

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.Json.Nodes;
 using Kasane.Panel.Controls;
 using Kasane.Panel.Services;
@@ -75,6 +76,12 @@ public sealed partial class DisplayPage : UserControl
                 GroupName = "mode",
                 Content = label,
             };
+            if (Fresh.Age("mode." + id) is not null)
+            {
+                var (title, spoken) = Fresh.Beside(new TextBlock { Text = label }, "mode." + id);
+                radio.Content = title;
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(radio, spoken);
+            }
             var cycle = new CheckBox
             {
                 HorizontalAlignment = HorizontalAlignment.Right,
@@ -121,7 +128,7 @@ public sealed partial class DisplayPage : UserControl
         Bind.Toggle(RightClickWithoutFocus, "right_click_without_focus", false);
 
         // 常に翻訳のときだけ働く。ほかの表示モードでは薄く見せる（設定は前もって変えられる）
-        Bind.Toggle(Peek, "peek", true);
+        Bind.Toggle(Peek, "peek", false);
         Bind.Slider(PeekWait, "peek_after_ms", 600, 1, shown: v => PeekWaitText.Text = $"{v / 1000:0.0#} 秒");
         Peek.Toggled += (_, _) => PeekWaitRow.IsEnabled = Peek.IsOn;
         Live.Changed += ShowPeek;
@@ -150,7 +157,7 @@ public sealed partial class DisplayPage : UserControl
         _ratio = _samples.Ratio();
         MakeLiveText();
         MakeTall();
-        SampleBox.SizeChanged += (_, e) => SampleBox.Clip = new RectangleGeometry { Rect = new(0, 0, e.NewSize.Width, e.NewSize.Height) };
+        CutToSize(SampleBox);
         _pixels = Prefs.SampleRange;
         RangeSwitch.IsChecked = _pixels;
         RangeSwitch.Checked += (_, _) => SetPixels(true);
@@ -210,15 +217,14 @@ public sealed partial class DisplayPage : UserControl
         }
         // 読み上げソフトの設定は「読み上げ」のページ（ReaderPage）へ移した
 
-        // 見本の窓（パネルの横の英文の窓を、本体が今の設定で訳す）。出し入れは Services/SampleWindow.cs
+        // 英文で試す（パネルの横の英文の窓を、本体が今の設定で訳す）。出し入れは Services/SampleWindow.cs。
+        // 切り替えは、窓が出ているかをそのまま映す（× や Esc で閉じても、必ずオフになる）
         void ShowTrials() => SampleWindowSwitch.Visibility = Prefs.Trials ? Visibility.Visible : Visibility.Collapsed;
         ShowTrials();
         Prefs.Changed += ShowTrials;
-        SampleWindowSwitch.IsOn = Prefs.SampleWindow;
-        SampleWindowSwitch.Toggled += (_, _) =>
-        {
-            if (Prefs.SampleWindow != SampleWindowSwitch.IsOn) Prefs.SampleWindow = SampleWindowSwitch.IsOn;
-        };
+        SamplePreview.Switch = SampleWindowSwitch;
+        SampleWindowSwitch.Toggled += (_, _) => SamplePreview.Shown = SampleWindowSwitch.IsOn;
+        SamplePreview.Changed += () => SampleWindowSwitch.IsOn = SamplePreview.Shown;
 
         // タブは前に見ていたものを開く。余白は頁の幅で決める
         foreach (var (tab, part) in new[] { (HowItem, "how"), (LookItem, "look"), (FitItem, "fit") })
@@ -295,20 +301,21 @@ public sealed partial class DisplayPage : UserControl
         var tall = Math.Clamp(height * 0.24, 90, 230);
         var wide = Math.Min(room, Math.Max(480, Math.Round(tall * _ratio)));
         AppWindow.Width = wide;
-        if (!_floating) // 切り離している間は、切り離したときの大きさのまま
+        if (!_left.Floating) // 切り離している間は、切り離したときの大きさのまま
         {
             Sample.Width = wide - 2;
             Sample.Height = Math.Round((wide - 2) / _ratio);
             SampleBox.Height = Math.Round(Math.Clamp(tall, Sample.Height * 0.7, Sample.Height));
             NoteBox.Height = small ? 62 : 46;
         }
-        FitSlot();
+        _left.FitSlot();
         ArrangeTall(wide, room);
+        ShowBands();
         Scale.Width = small ? 150 : 240; // 狭いときも「既定に戻す」まで入るように
         ShowLive();
         // 狭いときは、題の印を外し、右端は「しまう」だけにして 3 つのタブを入れる
         WindowMark.Visibility = wide < 460 ? Visibility.Collapsed : Visibility.Visible;
-        ShowMarks(wide);
+        _left.ShowMarks();
         Body.Padding = new Thickness(left, 4, right, small ? 32 : 40);
     }
 
@@ -381,7 +388,7 @@ public sealed partial class DisplayPage : UserControl
     {
         var included = (Live.Settings["modes"] as JsonArray)?
             .Select(m => m is JsonValue v && v.TryGetValue<string>(out var s) ? s : "").ToList();
-        if (included is null || included.Count == 0) included = ["replace", "off"];
+        if (included is null || included.Count == 0) included = ["always", "off"];
         for (var i = 0; i < _cycle.Length; i++)
         {
             var on = included.Contains(Engines.Modes[i].Id);
@@ -585,7 +592,7 @@ public sealed partial class DisplayPage : UserControl
         Fade.To(LiveLayer, _live && !before && !(look && _erased && _hovering) ? 1 : 0, look && !_live ? 300 : 160);
         if (!look)
         {
-            var peek = _part == "how" && mode == "always" && _hovering && Live.Bool(Live.Settings, "peek", true);
+            var peek = _part == "how" && mode == "always" && _hovering && Live.Bool(Live.Settings, "peek", false);
             Fade.To(SampleHover, 0, 160);
             Fade.To(SamplePixels, 0, 160);
             Fade.To(SampleErased, 0, 160);
@@ -681,21 +688,64 @@ public sealed partial class DisplayPage : UserControl
             return;
         }
         _shownSample = key;
-        SampleAfter.Source = (_live ? _samples.Load($"{shape}-erased") : null) ?? _samples.Load(shape);
-        SampleBefore.Source = _samples.Load("before");
-        SampleErased.Source = _samples.Load($"{shape}-erased");
+        var erased = _samples.PathOf($"{shape}-erased");
+        Swap(SampleAfter, (_live ? erased : null) ?? _samples.PathOf(shape));
+        Swap(SampleBefore, _samples.PathOf("before"));
+        Swap(SampleErased, erased);
         // ポイントしたとき: 標準は、いま見ている画面（訳した後か、訳す前か）のまま、作り直した所（-highlight。水色か青）。
         // 前の見せ方（訳す前に縞）も設定で選べる。重ねた広さはいつも点線で出すので、重ねた広さだけの絵（-cover）は使わない。作り直した所の絵が無い前の見本では、
         // -highlight（重ねた広さを薄く）を、作り直した所の代わりに右クリックで入り切りする
         var view = before ? $"{shape}-before" : shape;
-        var lit = _samples.Load(color == "blue" ? $"{view}-highlight-blue" : $"{view}-highlight")
-            ?? _samples.Load($"{view}-highlight") ?? _samples.Load($"{shape}-highlight");
+        var lit = _samples.PathOf(color == "blue" ? $"{view}-highlight-blue" : $"{view}-highlight")
+            ?? _samples.PathOf($"{view}-highlight") ?? _samples.PathOf($"{shape}-highlight");
         _zebraHover = zebra;
-        SampleHover.Source = zebra ? _samples.Load($"{shape}-zebra") : null;
-        SamplePixels.Source = zebra ? null : lit;
-        SampleOriginal.Source = SampleBefore.Source;
+        Swap(SampleHover, zebra ? _samples.PathOf($"{shape}-zebra") : null);
+        Swap(SamplePixels, zebra ? null : lit);
+        Swap(SampleOriginal, _samples.PathOf("before"));
         ShowRange(shape);
         ShowHover();
+    }
+
+    readonly Dictionary<string, Task<WriteableBitmap>> _pictures = [];
+    readonly Dictionary<Image, string?> _wanted = [];
+
+    /// <summary>
+    /// 見本の絵を替える。新しい絵が読み終わるまで、前の絵を残す（読む前の絵を Source に入れると、読み終わるまでの 3〜4 コマ、
+    /// 何も描かれずに見本が消える）。読んだ絵は持っておき、次からはすぐ替わる。BitmapImage は、画面から外れると描く物を捨て、
+    /// 出し直すたびに 1 コマ消えるので、画素を持ち続ける WriteableBitmap に入れる。
+    /// </summary>
+    async void Swap(Image image, string? path)
+    {
+        if (_wanted.TryGetValue(image, out var now) && now == path) return;
+        _wanted[image] = path;
+        if (path is null)
+        {
+            image.Source = null;
+            return;
+        }
+        try
+        {
+            if (!_pictures.TryGetValue(path, out var reading)) _pictures[path] = reading = Read(path);
+            var picture = await reading;
+            if (_wanted[image] == path) image.Source = picture; // 読んでいる間に、別の絵になっていなければ
+        }
+        catch (Exception)
+        {
+            _pictures.Remove(path); // 読めない絵は出さないだけ。次に選んだときに読み直す
+        }
+
+        static async Task<WriteableBitmap> Read(string path)
+        {
+            using var file = File.OpenRead(path).AsRandomAccessStream();
+            var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(file);
+            var data = await decoder.GetPixelDataAsync(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied,
+                new Windows.Graphics.Imaging.BitmapTransform(), Windows.Graphics.Imaging.ExifOrientationMode.IgnoreExifOrientation,
+                Windows.Graphics.Imaging.ColorManagementMode.DoNotColorManage);
+            var picture = new WriteableBitmap((int)decoder.PixelWidth, (int)decoder.PixelHeight);
+            using (var pixels = picture.PixelBuffer.AsStream()) pixels.Write(data.DetachPixelData());
+            picture.Invalidate();
+            return picture;
+        }
     }
 
     /// <summary>重ねた広さの点線を、「範囲」を入れているときに出す（形ごとに 1 度だけ作る。作れない見本では出さない）。</summary>

@@ -35,7 +35,10 @@ public sealed partial class SettingRow : ContentControl
         set => SetValue(DescriptionProperty, value);
     }
 
-    /// <summary>見出しの右の目印: "new"（新しい項目）・"move"（ほかの頁へ移す予定の項目）。両方なら "new move"。見た目は RowMark。</summary>
+    /// <summary>
+    /// 見出しの右の目印: "move"（ほかの頁へ移す予定の項目）。見た目は RowMark。新しい項目の新芽は、書かなくても付く（Services/Fresh.cs）。
+    /// 前の書き方の "new" は、書いてあっても何も変わらない。
+    /// </summary>
     public string Marks { get; set; } = "";
 
     /// <summary>"move" の行き先（「〜へ移す予定」の〜）。</summary>
@@ -43,12 +46,13 @@ public sealed partial class SettingRow : ContentControl
 
     void ShowMarks()
     {
-        if (Marks.Length == 0 || GetTemplateChild("MarksPart") is not StackPanel part || GetTemplateChild("HeaderColumn") is not ColumnDefinition column) return;
+        if (GetTemplateChild("MarksPart") is not StackPanel part || GetTemplateChild("HeaderColumn") is not ColumnDefinition column) return;
+        part.Children.Clear();
+        if (Fresh.Age(this) is { } age) part.Children.Add(new RowMark { Age = age });
+        if (Marks.Split(' ').Contains("move")) part.Children.Add(new RowMark { Kind = "move", Told = MoveTo + "へ移す予定" });
+        if (part.Children.Count == 0) return;
         column.Width = GridLength.Auto; // 目印は、見出しのすぐ右に
         part.Margin = new Thickness(10, 0, 0, 0);
-        part.Children.Clear();
-        foreach (var kind in Marks.Split(' '))
-            part.Children.Add(new RowMark { Kind = kind, Told = kind == "new" ? "新しい項目" : MoveTo + "へ移す予定" });
     }
 
     bool _brief;

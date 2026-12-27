@@ -37,6 +37,7 @@ public sealed partial class DeveloperPage : UserControl
         Bind.Toggle(Tilted, "tilted_text", TiltedDefault);
         Bind.Toggle(StakeKeep, "stake_keep", false);
         Bind.Toggle(CleanReading, "clean_reading", false);
+        Bind.Toggle(TightErase, "tight_erase", false);
         Bind.Toggle(SaveSnapshot, "snapshot", false);
         Bind.Toggle(StakeShadow, "stake_shadow", false);
         Bind.Toggle(SrFrontOnly, "screen_reader_front_only", true);
@@ -46,6 +47,19 @@ public sealed partial class DeveloperPage : UserControl
         {
             if (StageChoice.SelectedIndex >= 0) Prefs.Stage = stages[StageChoice.SelectedIndex];
         };
+        SampleBand.Value = Prefs.SampleBand;
+        SampleBandText.Text = $"{Prefs.SampleBand}%";
+        SampleBand.ValueChanged += (_, e) =>
+        {
+            var percent = (int)Math.Round(e.NewValue);
+            SampleBandText.Text = $"{percent}%";
+            if (percent != Prefs.SampleBand) Prefs.SampleBand = percent;
+        };
+        SamplePlace.SelectedIndex = Prefs.SamplePlace == "side" ? 1 : 0;
+        SamplePlace.SelectionChanged += (_, _) => Prefs.SamplePlace = SamplePlace.SelectedIndex == 1 ? "side" : "mouse";
+        string[] places = ["side", "center", "mouse"];
+        EnglishPlace.SelectedIndex = Array.IndexOf(places, Prefs.EnglishPlace);
+        EnglishPlace.SelectionChanged += (_, _) => { if (EnglishPlace.SelectedIndex >= 0) Prefs.EnglishPlace = places[EnglishPlace.SelectedIndex]; };
         NotesAlways.IsOn = Prefs.NotesAlways;
         NotesAlways.Toggled += (_, _) => Prefs.NotesAlways = NotesAlways.IsOn;
         Trials.IsOn = Prefs.Trials;
@@ -250,6 +264,8 @@ public sealed partial class DeveloperPage : UserControl
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
         ToolTipService.SetToolTip(where, where.Text);
+        var (title, _) = Fresh.Beside(name, "settings." + key);
+        if (title != name) (name.MaxWidth, name.TextTrimming) = (184, TextTrimming.CharacterEllipsis); // 欄（210）から新芽がはみ出さないように
         Grid.SetColumn(where, 1);
         var (editor, show) = Editor(key, item);
         // 編集の部品は、どの型でも行の上下中央に（ComboBox などは、標準では上に寄る）
@@ -267,14 +283,14 @@ public sealed partial class DeveloperPage : UserControl
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(editor, key);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(reset, $"{key} を既定に戻す");
         Grid.SetColumn(reset, 3);
-        grid.Children.Add(name);
+        grid.Children.Add(title);
         grid.Children.Add(where);
         grid.Children.Add(editor);
         grid.Children.Add(reset);
         // 並べ方は表全体で 1 つ（FitRows）。部品は作り直さず、置く場所だけ変える
         var editorWidth = editor.Width;
-        _shapes[key] = (editor, editorWidth, s => Shape(grid, name, where, editor, reset, s, editorWidth, EditorCap));
-        Shape(grid, name, where, editor, reset, _shape < 0 ? 0 : _shape, editorWidth);
+        _shapes[key] = (editor, editorWidth, s => Shape(grid, title, where, editor, reset, s, editorWidth, EditorCap));
+        Shape(grid, title, where, editor, reset, _shape < 0 ? 0 : _shape, editorWidth);
         _rows[key] = () =>
         {
             // 値が設定にあるか無いかで変わる所は、行を作り直さずにここで見せ直す
@@ -319,7 +335,7 @@ public sealed partial class DeveloperPage : UserControl
     /// 設定の行の並べ方。0: 1 行（名前・場所・編集・既定）。1: 左に名前と場所の 2 段、右に編集と既定。
     /// 2: 名前と既定、場所、編集の 3 段（とても狭いとき）。広い窓では 0 のまま（前と同じ見た目）。
     /// </summary>
-    static void Shape(Grid grid, TextBlock name, TextBlock where, FrameworkElement editor, Button reset, int shape,
+    static void Shape(Grid grid, FrameworkElement name, TextBlock where, FrameworkElement editor, Button reset, int shape,
         double editorWidth, double cap = double.PositiveInfinity)
     {
         editor.Width = shape == 1 && !double.IsNaN(editorWidth) ? Math.Min(editorWidth, NarrowEditor) : editorWidth;

@@ -882,13 +882,15 @@ fn score(args: &[String]) -> i32 {
             all[k].extend(o);
         }
     }
-    let commit = std::process::Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let commit = crate::DIST_COMMIT.map(str::to_owned).unwrap_or_else(|| {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    });
     let f = |v: Option<f64>| v.map_or("    -".to_string(), |p| format!("{p:5.1}"));
     let (n_slots, n_hard) = (all[0].len(), all[0].iter().filter(|o| !o.agreed).count());
     let n_sample = all[0].iter().filter(|o| !o.agreed && o.labeled).count();

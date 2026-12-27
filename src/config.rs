@@ -61,6 +61,7 @@ const BOOL_KEYS: &[&str] = &[
     "peek",
     "tilted_text",
     "temporal_ground",
+    "tight_erase",
     "judge",
     "all_out",
     "low_latency",
@@ -395,6 +396,10 @@ fn parse_setting_value(key: &str, raw: &str) -> Result<Value, String> {
             "whole" | "split" => Ok(json!(raw)),
             _ => Err(format!("numbers の値が不正です: {raw}（候補: whole, split）")),
         },
+        "changed_numbers" => match raw {
+            "show" | "source" => Ok(json!(raw)),
+            _ => Err(format!("changed_numbers の値が不正です: {raw}（候補: show, source）")),
+        },
         "screen_reader_text" => match crate::screen_reader::Text::from_name(raw) {
             Some(_) => Ok(json!(raw)),
             None => Err(format!("screen_reader_text の値が不正です: {raw}（候補: original, translation, both）")),
@@ -521,6 +526,8 @@ mod tests {
         assert!(parse_setting_value("source_lang", "fr").is_err());
         assert_eq!(parse_setting_value("numbers", "split").unwrap(), json!("split"));
         assert!(parse_setting_value("numbers", "half").is_err());
+        assert_eq!(parse_setting_value("changed_numbers", "source").unwrap(), json!("source"));
+        assert!(parse_setting_value("changed_numbers", "drop").is_err());
         assert_eq!(parse_setting_value("priority_wrap", "-1.5").unwrap(), json!(-1.5));
         assert!(parse_setting_value("priority_overflow", "3").is_err());
         assert!(parse_setting_value("k2_guided_ocr", "true").unwrap_err().contains("使われていません"));
