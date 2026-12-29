@@ -54,6 +54,8 @@ jobs:
           $innoDir >> $env:GITHUB_PATH
       - name: 単体テスト
         run: cargo test --locked --release --bin kasane
+      - name: パネルの開閉・表示モード・終了
+        run: ./tools/test-panel.ps1
       - name: 組み立て
         run: ./tools/dist/preview/build.ps1 -Tag $env:TAG -Wix $env:WIX_VERSION -WixEula $env:WIX_EULA
       - name: 入れる・更新する・消す・もう片方で止まる
