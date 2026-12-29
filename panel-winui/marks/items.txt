@@ -2,13 +2,15 @@
 # 項目を足したときは、書かなくてよい。公開する版を作る前に、次の 1 行で書き足す:
 #   dotnet msbuild panel-winui -t:RecordMarks
 
+[0.2.4]
+
 [0.2.3]
 DeveloperPage.TightErase	原文を消す範囲を文字の近くに限る（試験的）
 DeveloperPage.SampleBand	見本の帯の濃さ
 DeveloperPage.SamplePlace	切り離した見本の出る所
 DeveloperPage.EnglishPlace	「英文で試す」の窓の出る所
-EnginePage.LocalTab	この PC で翻訳
-EnginePage.NetTab	インターネットで翻訳
+EnginePage.LocalTab	ローカル
+EnginePage.NetTab	ネット
 RecognitionPage.ChangedNumbers	訳文の数が原文と合わないとき
 settings.changed_numbers
 settings.tight_erase
