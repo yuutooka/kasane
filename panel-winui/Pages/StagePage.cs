@@ -76,7 +76,6 @@ public sealed partial class StagePage : UserControl
         {
             if (!keyed) return;
             Glow(false);
-            if (_scene == Scene.Home) _layers.Point(false);
         };
 
         // 段の外を押すと、元の 1 枚に戻る。段は窓の端まで続くので、名前だけでなく帯のどこを押してもよい
@@ -245,7 +244,7 @@ public sealed partial class StagePage : UserControl
     }
 
     /// <summary>
-    /// いちばん手前の画面の、どこを指しているか（null は、離れた）。文の上なら、その場で訳になる。右下の印の上なら、絵が少し傾いて、押すと段に分かれることのさわりを見せる。
+    /// いちばん手前の画面の、どこを指しているか（null は、離れた）。文の上なら、表示モードに応じて訳を切り替える。右下の印の上なら、絵が少し傾いて、押すと段に分かれることのさわりを見せる。
     /// 止まっている間は、右下の印の上のほかは、どこを押しても起動する（Call）。
     /// </summary>
     void Look(Point? at)
@@ -253,7 +252,6 @@ public sealed partial class StagePage : UserControl
         if (_scene != Scene.Home || _folding) at = null;
         if (at is { } seen) _seen = seen;
         Glow(at is { } p && OnLayers(p));
-        if (_scene == Scene.Home) _layers.Point(at is not null);
         Over(at is not null);
         Read(at is { } q && _world.Has(q));
         Call(at is { } r && !OnLayers(r));
@@ -270,7 +268,7 @@ public sealed partial class StagePage : UserControl
         if (_glow == on) return;
         _glow = on;
         if (_scene != Scene.Home) return;
-        if (on) _layers.Point(true);
+        _layers.Point(on);
         Tip(_layersTip, on, "中を見る", true);
     }
 

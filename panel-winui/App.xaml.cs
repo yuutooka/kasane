@@ -35,7 +35,9 @@ public partial class App : Application
         var given = Environment.GetCommandLineArgs().Skip(1).ToArray();
         // 確かめるときは、ユーザーの入力先を奪わない（窓が手前にあるときの動きを見る --stage-front だけは別）
         if (MainWindow.TestScreenAt() is not null && !given.Contains("--stage-front")) Quiet.Keep();
-#if MODEL_UI_TEST
+#if PANEL_CHECKS
+        CheckPanel(given);
+#elif MODEL_UI_TEST
         ModelFixture.Check();
 #else
         Shortcut.Start(Call);

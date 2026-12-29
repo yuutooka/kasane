@@ -15,7 +15,7 @@ namespace Kasane.Panel.Pages;
 /// <summary>
 /// 試作の窓の、起動・停止と、そのあとの案内。押すと、まず輪郭の線だけが広がって待ち、本当に動き出したら、その線の中へ色が流れ込む。
 /// 訳している窓がまだ無い間は、下の真ん中に訳しはじめるキー（CTRL・ALT・T）を出し、はじめの 1 度だけ、矢印とキーの動きで始め方を見せる。
-/// 窓を訳しはじめると、キーは訳している窓の印に替わり、文は本物と同じ出し方（指すと原文、など）になる。訳している窓が無い間も、文を指すと、その場で訳になる。
+/// 最初の案内を再生している間を除き、訳す窓の有無にかかわらず、見本にも表示モードを適用する。
 /// </summary>
 public sealed partial class StagePage
 {
@@ -436,13 +436,18 @@ public sealed partial class StagePage
         {
             if (turn != _overs || _reading == on) return;
             _reading = on;
-            if (on && _shown) _shown = false; // 見本で出ていた訳は、ここからは、指しているかどうかで決まる
             Speak();
         }
     }
 
-    /// <summary>文に、いま訳が出ているはずか: 窓を訳している間は、訳文の出し方の設定どおり（指すと原文、など）。訳していない間は、指している間だけ。</summary>
-    bool Spoken => Covered.Length == 0 ? _reading || _shown : Live.Str(Live.Settings, "mode", "always") switch { "always" => true, "hover" => _reading, "off" => false, _ => !_reading };
+    // 案内が実際に始まるまでは、手前にない窓でも設定どおりに見せる。
+    bool Spoken => _handed ? _shown : Live.Str(Live.Settings, "mode", "always") switch
+    {
+        "hover" => _reading,
+        "replace" => !_reading,
+        "off" => false,
+        _ => true,
+    };
 
     void PlaceStoppedTip()
     {
@@ -642,6 +647,7 @@ public sealed partial class StagePage
         {
             _shown = false;
             Hand(false);
+            Speak();
             return;
         }
         if (!Motion.On) return;
@@ -654,35 +660,21 @@ public sealed partial class StagePage
                 continue;
             }
             Hand(true);
+            Speak();
             await Motion.Wait(840);
             if (!Gone()) await _cue.Push(Gone);
             if (Gone()) return;
-            _world.Speak(_shown = true);
+            _shown = true;
+            Speak();
             await Motion.Wait(3400);
             if (!Gone()) await _cue.Push(Gone);
             if (Gone()) return;
-            _world.Speak(_shown = false);
+            _shown = false;
+            Speak();
             await Motion.Wait(900);
             if (!Gone()) Teach(false);
             return;
         }
-    }
-
-    /// <summary>本物の矢印が来て、しばらくいる: 見本はやめる。出ている訳は、読めるように少し残してから、原文に戻す。</summary>
-    void Yield()
-    {
-        if (_lesson % 2 == 0) return;
-        var shown = _shown;
-        Teach(false);
-        if (!shown) return;
-        _shown = true;
-        var turn = _lesson;
-        Motion.After(1500, () =>
-        {
-            if (turn != _lesson || !_shown) return;
-            _shown = false;
-            Speak();
-        }, true);
     }
 
     // ---- 本当に押したキー ----
@@ -743,6 +735,6 @@ public sealed partial class StagePage
         if (_over == over) return;
         _over = over;
         if (_handed) Motion.Slide(_arrow, "Opacity", over ? 0 : 1, 140);
-        if (over) Motion.After(420, () => { if (_over) Yield(); }); // 通り過ぎるだけなら、続ける
+        if (over) Motion.After(420, () => { if (_over) Teach(false); }); // 通り過ぎるだけなら、続ける
     }
 }

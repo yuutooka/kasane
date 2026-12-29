@@ -31,6 +31,14 @@
     <Compile Include="..\tools\ModelFixture.cs" Link="Services\ModelFixture.cs" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(PanelChecks)' == 'true'">
+    <DefineConstants>$(DefineConstants);PANEL_CHECKS</DefineConstants>
+    <OutputPath>bin\panel-checks\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(PanelChecks)' == 'true'">
+    <Compile Include="..\tools\PanelChecks.cs" Link="PanelChecks.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
   </ItemGroup>

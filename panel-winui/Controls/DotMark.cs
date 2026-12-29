@@ -31,10 +31,8 @@ public sealed partial class DotMark : Button
     readonly float[][] _orders;
     readonly float[] _went;
     int _order;
-    /// <summary>指したとき、次の形へなりかける割合。</summary>
-    readonly float _lean;
-    /// <summary>この印の時計（秒。動いている間だけ進む）と、形が替わりはじめたとき・指したとき。</summary>
-    float _time, _turned = -9, _peeked = -9;
+    /// <summary>動いている間だけ進む時計（秒）と、形が変わり始めた時刻。</summary>
+    float _time, _turned = -9;
     float _pressUntil = -1;
     // 「閉じる」を押すと、2 枚の間隔をホームの形まで 84% 詰める。
     const float PressedGap = 0.16f;
@@ -57,19 +55,19 @@ public sealed partial class DotMark : Button
     /// <summary>起動と停止: 25 個の点。▶ は 1・3・5・7・5・3・1 個の 7 段、■ は 5 × 5。</summary>
     public static DotMark Power() => new(
         Sorted(Enumerable.Range(-3, 7).SelectMany(y => Enumerable.Range(0, 7 - 2 * Math.Abs(y)).Select(x => At(x - 3, y)))),
-        Sorted(Enumerable.Range(0, 25).Select(i => At((i % 5 - 2) * 1.18, (i / 5 - 2) * 1.18))), 0.0f, power: true);
+        Sorted(Enumerable.Range(0, 25).Select(i => At((i % 5 - 2) * 1.18, (i / 5 - 2) * 1.18))), power: true);
 
     /// <summary>中を見る: 四角 2 枚。閉じている間はほとんど重なり、開くと離れる（左上の kasane の印と同じ形）。</summary>
     public static DotMark Layers()
     {
         IEnumerable<Vector2> Two(double apart) => new[] { -1, 1 }.SelectMany(s => Enumerable.Range(0, 25).Where(i => i % 5 is 0 or 4 || i / 5 is 0 or 4).Select(i => At(i % 5 - 2 + s * apart, i / 5 - 2 + s * apart)));
-        return new([.. Two(0.55)], [.. Two(1.3)], 0.95f);
+        return new([.. Two(0.55)], [.. Two(1.3)]);
     }
 
-    DotMark(Vector2[] from, Vector2[] to, float lean, bool power = false)
+    DotMark(Vector2[] from, Vector2[] to, bool power = false)
     {
         _power = power;
-        (_from, _to, _lean, _went) = (from, to, lean, new float[from.Length]);
+        (_from, _to, _went) = (from, to, new float[from.Length]);
         (MinWidth, MinHeight, Padding, BorderThickness) = (0, 0, new Thickness(0), new Thickness(0));
         (UseSystemFocusVisuals, FocusVisualMargin) = (true, new Thickness(6));
         Template = (ControlTemplate)XamlReader.Load("<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Button'><Grid Background='#01000000'><ContentPresenter Margin='{TemplateBinding Padding}' HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}' VerticalAlignment='Center' /></Grid></ControlTemplate>");
@@ -110,12 +108,11 @@ public sealed partial class DotMark : Button
 
     // ---- 様子 ----
 
-    /// <summary>「中を見る」では次の形を予告し、「閉じる」では四角を離したまま点だけを揺らす。</summary>
+    /// <summary>右下の印は、指しただけでは開閉せず、点だけを揺らす。</summary>
     public void Point(bool near)
     {
         if (_near == near) return;
         _near = near;
-        if (near && !_on && !_busy) _peeked = _time;
         Wake();
         Near?.Invoke(near);
     }
@@ -141,7 +138,7 @@ public sealed partial class DotMark : Button
             _near = false; // 押したあとは、もう一度指し直すまで、替わった形のまま
             _order = Random.Shared.Next(_orders.Length);
         }
-        (_on, _busy, _turned, _peeked) = (on, busy, _time, -9);
+        (_on, _busy, _turned) = (on, busy, _time);
         if (animate && IsLoaded) Wake();
         else Place();
     }
@@ -155,8 +152,8 @@ public sealed partial class DotMark : Button
             if (time <= last.Time) return;
             if (time - last.Time < 120 && Vector2.Distance(at, new Vector2((float)Side / 2)) < 140 + Vector2.Distance(at, last.At))
             {
-                // 「閉じる」は素早く横切っても、点が大きく飛び出さないようにする。
-                _beads.Brush(last.At, at, (float)(time - last.Time) / 1000, 15, maxSpeed: _on ? 16 : 105);
+                // 右下の印を素早く横切っても、点が大きく飛び出さないようにする。
+                _beads.Brush(last.At, at, (float)(time - last.Time) / 1000, 15, maxSpeed: 16);
                 Wake();
             }
         }
@@ -192,27 +189,26 @@ public sealed partial class DotMark : Button
     {
         _time += passed;
         if (_power) return StepPower(passed);
-        var (turn, x) = (_time - _turned, (_time - _peeked) / 0.13f);
-        var lean = x is >= 0 and < 12 ? _lean * x * MathF.Exp(1 - x) : 0;
+        var turn = _time - _turned;
         var order = _orders[_order];
         var releasing = _time - _released < 0.32f;
         for (var i = 0; i < _dots.Length; i++)
         {
             // 離してホームに戻るときは、途中で 2 枚を開き直さず、そのまま重ねる。
             if (releasing || turn >= order[i] * 0.2f) _went[i] = _on ? 1 : 0;
-            var gap = _pressed ? PressedGap : _went[i] + (_on ? -lean : lean);
+            var gap = _pressed ? PressedGap : _went[i];
             _beads.Home[i] = Vector2.Lerp(_from[i], _to[i], gap);
         }
         (_beads.Pull, _beads.Damp) = _pressed ? (40f, 1f) : releasing ? (25f, 0.78f)
             : turn < 0.9f ? (19f, 0.5f) : (13f, 0.34f);
         // 重なりを通過するときに、別の四角の点どうしが引っかからないようにする。
         _beads.Touch = Touch && !_pressed && !releasing;
-        var sway = _near && !_pressed ? 0.85f : 0;
+        var sway = _near && !_pressed ? 0.35f : 0;
         _beads.Sway += (sway - _beads.Sway) * (1 - MathF.Exp(-passed * (sway > _beads.Sway ? 2.2f : 1.7f)));
         if (sway == 0 && _beads.Sway < 0.02f) _beads.Sway = 0;
         var moving = _beads.Advance(passed);
         Draw();
-        return moving || _busy || _near || turn < 0.3f || lean > 0.002f;
+        return moving || _busy || _near || turn < 0.3f;
     }
 
     // 待つ間は元の形を保つ。点ごとに揺らさず、先端より後ろ側を強く押し込む。

@@ -53,7 +53,7 @@ public sealed partial class MainWindow : Window
         {
             if (_closed || !Nav.IsLoaded || _paneReady) return;
             _narrow = Narrow;
-            StillPane();
+            // SplitView の遷移は WinUI に任せる。時間を 0 にすると本文の横移動が途中で止まる。
             if (_narrow) Nav.PaneDisplayMode = NavigationViewPaneDisplayMode.LeftCompact;
             Nav.IsPaneOpen = Prefs.PaneOpen && !_narrow;
             _paneReady = true;
@@ -327,28 +327,6 @@ public sealed partial class MainWindow : Window
         {
             _autoPane = false;
         }
-    }
-
-    /// <summary>
-    /// 左の列を開け閉めしたとき、本文をすぐ新しい位置に置く。既定では、列の幅の分だけ頁が丸ごと横に滑り、列を閉じて広くなった頁に
-    /// 縦長の見本が出るとき、左の見本も下の設定も、一緒に右から入ってくるように見えた（2026-12-26、ユーザー）。
-    /// 滑らせているのは、NavigationView の中の SplitView の、並べて開く状態とアイコンだけの状態の間の動き（ContentTransform）なので、
-    /// その時間だけを 0 にする。動き始めた後で Transitions から外すと、窓を閉じるときに WinUI が
-    /// 既に解放された Storyboard を最後まで進めようとして落ちる。狭い窓で本文の上に開く動きは残す。
-    /// </summary>
-    void StillPane()
-    {
-        static SplitView? Find(DependencyObject from)
-        {
-            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(from); i++)
-                if (VisualTreeHelper.GetChild(from, i) is { } child && (child as SplitView ?? Find(child)) is { } found) return found;
-            return null;
-        }
-        if (Find(Nav) is not { } split || VisualTreeHelper.GetChildrenCount(split) == 0 || VisualTreeHelper.GetChild(split, 0) is not FrameworkElement frame) return;
-        foreach (var group in VisualStateManager.GetVisualStateGroups(frame))
-            foreach (var move in group.Transitions)
-                if (move.From is "OpenInlineLeft" or "ClosedCompactLeft" && move.To is "OpenInlineLeft" or "ClosedCompactLeft" && move.Storyboard is { } story)
-                    story.Duration = TimeSpan.Zero;
     }
 
     void OnPaneOpening(NavigationView sender, object args)
