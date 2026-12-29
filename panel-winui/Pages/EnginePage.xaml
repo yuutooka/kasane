@@ -13,8 +13,8 @@
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="翻訳エンジン" Style="{StaticResource PageTitle}" />
             <StackPanel Orientation="Horizontal" Margin="-12,8,0,0" c:RowMark.Skip="既存のエンジンを分けるタブ。狭い窓では項目名を優先する">
-                <RadioButton x:Name="LocalTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="この PC で翻訳" IsChecked="True" />
-                <RadioButton x:Name="NetTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="インターネットで翻訳" />
+                <RadioButton x:Name="LocalTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="ローカル" IsChecked="True" />
+                <RadioButton x:Name="NetTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="ネット" />
             </StackPanel>
             <StackPanel x:Name="LocalPane">
                 <TextBlock Text="ローカル翻訳では、文章を外部に送信しません。" Style="{StaticResource PageLead}" />

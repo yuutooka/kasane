@@ -29,7 +29,7 @@ public sealed partial class World : UserControl
     const float Far = 3200;
     const double Head = 40, Tail = 76;
 
-    /// <summary>斜めから見る場面で、字のまわりの外をどう見せるか（見比べている。窓では F で替わる。KASANE_STAGE_FLOOR でも選べる）: lines 輪郭の線だけ残す、melt 溶かして無くす、dots 点の絵にする。</summary>
+    /// <summary>斜めから見る場面で、字のまわりの外をどう見せるか（窓では F で替わる。KASANE_STAGE_FLOOR でも選べる）。lines は輪郭と薄い元絵、melt は溶かして無くす、dots は点の絵。</summary>
     public static readonly string[] Floors = ["lines", "melt", "dots"];
     public static string Floor { get; private set; } = Environment.GetEnvironmentVariable("KASANE_STAGE_FLOOR") is { Length: > 0 } given ? given : Floors[0];
 
@@ -160,6 +160,8 @@ public sealed partial class World : UserControl
         _onset = new Onset(set, cells);
         foreach (var layer in new[] { _onset.Cover, _onset.Buds }) Follow(layer, "Opacity", $"1 - {Crop}");
         ground.Children.InsertAtTop(Window(Full(_compositor.CreateColorBrush(Neo.GroundColor), $"1 - {Crop}"), Full(set.Brush(set.Has("rest") ? "rest" : "grain"), $"0.82 * (1 - {Crop}) + 0.5 * state.Grain * {Crop} * (0.4 + 0.6 * state.L0)"), _onset.Cover,
+            // 段を開いたときだけ、輪郭のすぐ下に、字を抜いた元絵の色をわずかに残す。
+            Full(set.Brush("bare"), $"0.02 * state.Edge * {Seen}"),
             Full(set.Brush("edges"), $"0.85 * state.Edge * Max({Crop}, {Slid} * Clamp((1 - state.S) * 4, 0, 1)) * (0.4 + 0.6 * state.L0)"), embers[0], embers[1], embers[2],
             Full(Through(set.Brush("edges"), Flood(_wake)), $"wake.E * (wake.T > 0.5 ? 1 : 0) * (0.7 + 0.25 * Sin(beat.S * 3.4)) * (1 - {Crop})"), _onset.Buds,
             Full(Through(set.Brush("edges"), Flood(_state, 6)), $"0.8 * {Lit} * (state.T < 24.5 ? 1 : 0)"), Full(Pixels(Flood(_state, 2)), Lit), Full(Through(set.Brush("bare"), Flood(_state)), Lit),

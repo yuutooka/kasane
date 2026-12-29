@@ -398,6 +398,12 @@ public sealed partial class Zones : UserControl
         };
     }
 
+    internal void Halt()
+    {
+        _wait.Stop();
+        _flow.Stop();
+    }
+
     Zone Make(Choice choice, int at)
     {
         var (dots, film, box, act) = (_compositor.CreateContainerVisual(), _compositor.CreateContainerVisual(), _compositor.CreateContainerVisual(), _board == Board.Route || choice.Draw is not null ? null : _make(choice, at));

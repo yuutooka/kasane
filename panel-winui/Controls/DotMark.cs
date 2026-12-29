@@ -36,6 +36,10 @@ public sealed partial class DotMark : Button
     /// <summary>この印の時計（秒。動いている間だけ進む）と、形が替わりはじめたとき・指したとき。</summary>
     float _time, _turned = -9, _peeked = -9;
     float _pressUntil = -1;
+    // 「閉じる」を押すと、2 枚の間隔をホームの形まで 84% 詰める。
+    const float PressedGap = 0.16f;
+    bool _pressed;
+    float _released = -9;
     bool _on, _near, _keyed, _busy;
     (Vector2 At, double Time)? _passed;
 
@@ -93,6 +97,8 @@ public sealed partial class DotMark : Button
         })];
         Place();
         Content = sign;
+        // マウス・タッチ・スペースキーと、押したまま外れたときの取り消しは Button に任せる。
+        if (!power) RegisterPropertyChangedCallback(IsPressedProperty, (_, _) => PressLayers(IsPressed));
         PointerEntered += (_, _) => Point(true);
         PointerExited += (_, _) => Point(false);
         PointerCanceled += (_, _) => Point(false);
@@ -104,14 +110,22 @@ public sealed partial class DotMark : Button
 
     // ---- 様子 ----
 
-    /// <summary>指した: 次の形になりかけて、すぐ戻る。</summary>
+    /// <summary>「中を見る」では次の形を予告し、「閉じる」では四角を離したまま点だけを揺らす。</summary>
     public void Point(bool near)
     {
         if (_near == near) return;
         _near = near;
-        if (near && !_busy) _peeked = _time;
+        if (near && !_on && !_busy) _peeked = _time;
         Wake();
         Near?.Invoke(near);
+    }
+
+    internal void PressLayers(bool down)
+    {
+        if (!_on || _pressed == down) return;
+        _pressed = down;
+        if (!down) _released = _time;
+        Wake();
     }
 
     /// <summary>1 つ目の形（false）か、2 つ目の形（true）か。busy は、頼んだことがまだ終わっていない（その形になりきれない）間。</summary>
@@ -122,6 +136,8 @@ public sealed partial class DotMark : Button
         else if (_on != on) _pressUntil = -1; // 起動失敗などで元に戻った
         if (_on != on)
         {
+            if (_pressed) PressLayers(false);
+            if (on) _released = -9;
             _near = false; // 押したあとは、もう一度指し直すまで、替わった形のまま
             _order = Random.Shared.Next(_orders.Length);
         }
@@ -139,7 +155,8 @@ public sealed partial class DotMark : Button
             if (time <= last.Time) return;
             if (time - last.Time < 120 && Vector2.Distance(at, new Vector2((float)Side / 2)) < 140 + Vector2.Distance(at, last.At))
             {
-                _beads.Brush(last.At, at, (float)(time - last.Time) / 1000, 15);
+                // 「閉じる」は素早く横切っても、点が大きく飛び出さないようにする。
+                _beads.Brush(last.At, at, (float)(time - last.Time) / 1000, 15, maxSpeed: _on ? 16 : 105);
                 Wake();
             }
         }
@@ -160,7 +177,7 @@ public sealed partial class DotMark : Button
         for (var i = 0; i < _dots.Length; i++)
         {
             _went[i] = _on != _busy ? 1 : 0;
-            _beads.Home[i] = Vector2.Lerp(_from[i], _to[i], _went[i]);
+            _beads.Home[i] = Vector2.Lerp(_from[i], _to[i], _pressed ? PressedGap : _went[i]);
         }
         _beads.Rest();
         Draw();
@@ -178,14 +195,19 @@ public sealed partial class DotMark : Button
         var (turn, x) = (_time - _turned, (_time - _peeked) / 0.13f);
         var lean = x is >= 0 and < 12 ? _lean * x * MathF.Exp(1 - x) : 0;
         var order = _orders[_order];
+        var releasing = _time - _released < 0.32f;
         for (var i = 0; i < _dots.Length; i++)
         {
-            if (turn >= order[i] * 0.2f) _went[i] = _on ? 1 : 0;
-            _beads.Home[i] = Vector2.Lerp(_from[i], _to[i], _went[i] + (_on ? -lean : lean));
+            // 離してホームに戻るときは、途中で 2 枚を開き直さず、そのまま重ねる。
+            if (releasing || turn >= order[i] * 0.2f) _went[i] = _on ? 1 : 0;
+            var gap = _pressed ? PressedGap : _went[i] + (_on ? -lean : lean);
+            _beads.Home[i] = Vector2.Lerp(_from[i], _to[i], gap);
         }
-        (_beads.Pull, _beads.Damp) = turn < 0.9f ? (19, 0.5f) : (13, 0.34f);
-        _beads.Touch = Touch;
-        var sway = _near ? 0.85f : 0;
+        (_beads.Pull, _beads.Damp) = _pressed ? (40f, 1f) : releasing ? (25f, 0.78f)
+            : turn < 0.9f ? (19f, 0.5f) : (13f, 0.34f);
+        // 重なりを通過するときに、別の四角の点どうしが引っかからないようにする。
+        _beads.Touch = Touch && !_pressed && !releasing;
+        var sway = _near && !_pressed ? 0.85f : 0;
         _beads.Sway += (sway - _beads.Sway) * (1 - MathF.Exp(-passed * (sway > _beads.Sway ? 2.2f : 1.7f)));
         if (sway == 0 && _beads.Sway < 0.02f) _beads.Sway = 0;
         var moving = _beads.Advance(passed);

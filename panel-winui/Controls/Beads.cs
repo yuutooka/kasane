@@ -44,9 +44,9 @@ public sealed class Beads
     }
 
     /// <summary>何かが from から to へ、seconds の間に通り抜けた: 近くの点が引きずられ、少し押しのけられる。ゆっくりならほとんど動かず、速いほど強い。</summary>
-    public void Brush(Vector2 from, Vector2 to, float seconds, float reach)
+    public void Brush(Vector2 from, Vector2 to, float seconds, float reach, float maxSpeed)
     {
-        var (way, most) = (to - from, 105f);
+        var way = to - from;
         var length = way.Length();
         if (length < 0.01f || seconds <= 0) return;
         var hard = 0.07f + Math.Clamp((length / seconds - 350) / 1500, 0, 1);
@@ -58,7 +58,7 @@ public sealed class Beads
             if (far > reach * 2.5f) continue;
             var push = MathF.Exp(-far * far / (reach * reach)) * hard * Math.Min(length, reach * 1.8f);
             _go[i] += way / length * push * 3.4f + away / Math.Max(1, far) * push * 1.5f;
-            if (_go[i].Length() is var speed && speed > most) _go[i] *= most / speed;
+            if (_go[i].Length() is var speed && speed > maxSpeed) _go[i] *= maxSpeed / speed;
         }
     }
 

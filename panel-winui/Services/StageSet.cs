@@ -36,7 +36,7 @@ public sealed partial class StageSet
     public float[] Cuts { get; private init; } = [];
     public float[] JaCuts { get; private init; } = [];
     /// <summary>
-    /// 斜めに分けて見せるときに使う、文の後ろ半分（字を大きく見せるため）: 原文と訳文を切る横の位置、訳文を右へ寄せる量、寄せたあとの字の左と右の端。
+    /// 斜めに分けて見せるときに使う、文の後ろ半分（字を大きく見せるため）。原文と訳文を切る横の位置、字の中心をそろえる訳文の移動量、移動後の両方の字を含む左右の端。
     /// 訳文が 2 行の見本には無い。
     /// </summary>
     public (float En, float Ja, float Shift, float Left, float Right)? Half { get; private init; }

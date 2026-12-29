@@ -558,7 +558,7 @@ public sealed partial class StagePage
     /// <summary>指したときの言葉。</summary>
     (string Name, string? Value, string? Told) CueWords() => _cue.Kind switch
     {
-        Cue.Kinds.Keys => ("カーソルの下の窓を訳す", null, "もう一度押すと、やめる"),
+        Cue.Kinds.Keys => ("ウィンドウを翻訳", null, null),
         Cue.Kinds.Windows => ($"{Covered.Length} つの窓を翻訳中", null, _first ? "この窓は、閉じておいてよい" : string.Join("、", Covered) is var all && all.Length > 24 ? all[..23] + "…" : all), // 上の文にかぶらないように、1 行だけ
         Cue.Kinds.Wait => (Named(Turns, Live.Str(Status, "loading", "")), "読み込み中", null),
         Cue.Kinds.Trouble when Locked(Live.Str(Live.Settings, "engine", "deepl")) == true => (Named(Turns, Live.Str(Live.Settings, "engine", "deepl")), Want(Live.Str(Live.Settings, "engine", "deepl")), null),

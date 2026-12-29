@@ -131,10 +131,20 @@ public static class Motion
     /// <summary>鳴り終わった時計。使い回す（毎回作ると、片付けられるまでの間に溜まっていく）。</summary>
     static readonly Stack<DispatcherQueueTimer> Spare = [];
 
+    // 最後の窓を閉じる途中でも、レイアウトの更新で新たな動きが予約される。配信待ちの分も含めて止める。
+    static bool _stopped;
+    internal static void Halt()
+    {
+        _stopped = true;
+        foreach (var timer in Waiting.Keys) timer.Stop();
+        Waiting.Clear();
+    }
+
     /// <summary>少し待ってから、1 度だけ行う。鳴るまでの間は時計をここで持っておく（どこからも指されていない時計は、途中で片付けられて鳴らないことがある）。
     /// whole は、動きではなく、読むため・様子を見るための長さ（Windows で動きを切っていても縮めない）。</summary>
     public static void After(double ms, Action then, bool whole = false)
     {
+        if (_stopped) return;
         var timer = Spare.Count > 0 ? Spare.Pop() : Fresh();
         timer.Interval = TimeSpan.FromMilliseconds(On || whole ? Math.Max(1, ms) : 1);
         Waiting[timer] = then;

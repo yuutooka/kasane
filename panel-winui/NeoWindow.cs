@@ -94,7 +94,7 @@ public sealed partial class NeoWindow : Window
         {
             if (placed is not null) bar.Children.Remove(placed);
             if ((placed = _page.Knobs) is null) return;
-            placed.Margin = new Thickness(0, 0, Buttons, 0);
+            placed.RenderTransform = new TranslateTransform();
             bar.Children.Add(placed);
         }
         Knob();
@@ -161,13 +161,6 @@ public sealed partial class NeoWindow : Window
             if (e.DidSizeChange) Keep();
             _spot = AppWindow.Position;
         };
-        AppWindow.Closing += (_, _) =>
-        {
-            _page.Rest();
-            if (_moving) Finish();
-            // しまわれている・画面いっぱいのときの場所は覚えない（最後にふつうの大きさでいた所を覚える）
-            if (at is null && _spot is { } spot) Prefs.Neo = [spot.X, spot.Y, _small.Width, _small.Height, _large.Width, _large.Height];
-        };
         // 場面をゆっくり動かすのは、この窓が手前にある間だけ（試験の窓は手前に来ないので、いつも動かす。--stage-front なら、ふだんと同じ決まりで）
         var (testing, still) = (Environment.GetEnvironmentVariable("KASANE_TEST_AT") is not null && !given.Contains("--stage-front"), given.Contains("--stage-still"));
         Activated += (_, e) => Pulse.Run(!still && (testing || e.WindowActivationState != WindowActivationState.Deactivated));
@@ -178,8 +171,7 @@ public sealed partial class NeoWindow : Window
         Closed += (_, _) =>
         {
             PowerManager.EnergySaverStatusChanged -= Saver;
-            Pulse.Halt();
-            Halt();
+            PrepareToClose();
         };
         if (testing) Pulse.Run(!still);
         void Top()
@@ -220,6 +212,32 @@ public sealed partial class NeoWindow : Window
 
     /// <summary>中を開いているか。</summary>
     public bool Opened => _wide;
+
+    internal void PrepareToClose()
+    {
+        _page.Halt();
+        Pulse.Halt();
+        Halt();
+    }
+
+    internal void ResetForReuse()
+    {
+        _page.Rest();
+        if (_moving) Finish();
+    }
+
+    // 終了時は窓を動かさず、広げたときに寄せた分を引いて、たたんだ位置を保存する。
+    internal void SaveBounds()
+    {
+        if (_spot is not { } spot) return;
+        if (_moving)
+        {
+            var home = _wide ? _from : _to;
+            spot = new PointInt32(home.X, home.Y);
+        }
+        else if (_wide && !_owed) spot = new PointInt32(spot.X - _shift.X, spot.Y - _shift.Y);
+        Prefs.Neo = [spot.X, spot.Y, _small.Width, _small.Height, _large.Width, _large.Height];
+    }
 
     /// <summary>広げる（中を開く）・縮める（どの場面からでも、はじめの小さい窓へ戻る）。</summary>
     public void Turn() => _page.Widen();
@@ -304,6 +322,7 @@ public sealed partial class NeoWindow : Window
             _page.Rim((now.Width - _across) / Scale, (now.Height - _tall) / Scale);
             Hold(large.Width - edge.Width, large.Height - edge.Height);
             _moving = true;
+            if (_page.Knobs is not null) Reach();
             CompositionTarget.Rendering += Step;
         }
         _clock.Restart();
@@ -336,6 +355,7 @@ public sealed partial class NeoWindow : Window
             var soon = _wide ? part : Motion.At(Math.Min(1, time + 36.0 / Camera.Ms));
             _page.Rim((_from.Width + (_to.Width - _from.Width) * soon - _across) / Scale, (_from.Height + (_to.Height - _from.Height) * soon - _tall) / Scale);
             Caption(at.Width);
+            if (_page.Knobs is not null) Reach();
             return;
         }
         CompositionTarget.Rendering -= Step;
@@ -430,20 +450,27 @@ public sealed partial class NeoWindow : Window
         _page.Fold(null);
         Fill();
         _root.UpdateLayout();
+        if (_page.Knobs is not null) Reach();
         Limit(_wide);
     }
 
-    /// <summary>題名の帯のうち、左上の印と名前、動いているかの印だけは、つかんで動かすのではなく押せるようにする。</summary>
+    /// <summary>題名の帯で、左上の印と名前、中央の開発用ボタンを押せるようにする。</summary>
     void Reach()
     {
         if (_bar.XamlRoot is not { } root) return;
-var (left, scale) = (_page.Marks.Visibility == Visibility.Visible ? _page.Marks.Margin.Left + _page.Marks.ActualWidth : _mark.Width, root.RasterizationScale);
+        var (left, scale) = (_page.Marks.Visibility == Visibility.Visible ? _page.Marks.Margin.Left + _page.Marks.ActualWidth : _mark.Width, root.RasterizationScale);
         List<RectInt32> press = [new(0, 0, (int)(left * scale), (int)(BarHeight * scale))];
         if (_page.Knobs is { } knobs)
         {
-            knobs.Fit(_bar.ActualWidth - left - Buttons);
-            knobs.UpdateLayout();
-            if (knobs.Visibility == Visibility.Visible) press.Add(new((int)((_bar.ActualWidth - Buttons - knobs.ActualWidth) * scale), 0, (int)(knobs.ActualWidth * scale), (int)(BarHeight * scale)));
+            // 開閉中の帯は広い窓の幅のまま。見えている幅の中央まで、印と押せる場所を一緒に動かす。
+            var width = _bar.ActualWidth + (_moving ? (AppWindow.Size.Width - _across) / scale : 0);
+            knobs.Fit(width - 2 * Math.Max(left, Buttons));
+            if (knobs.Visibility == Visibility.Visible)
+            {
+                ((TranslateTransform)knobs.RenderTransform).X = (width - _bar.ActualWidth) / 2;
+                var x = (int)Math.Round((width - knobs.ActualWidth) * scale / 2);
+                press.Add(new(x, 0, (int)Math.Round(knobs.ActualWidth * scale), (int)(BarHeight * scale)));
+            }
         }
         InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, [.. press]);
     }

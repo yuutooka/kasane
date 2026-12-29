@@ -71,6 +71,7 @@ public partial class App : Application
         if (_tucked && Shortcut.Ready) return; // キーでしまった窓は、同じキーでまた出てくる
         var (neo, overlay) = (_neo, _overlay);
         (_neo, _overlay) = (null, null);
+        neo?.PrepareToClose();
         neo?.Close();
         overlay?.Close();
     }
@@ -82,7 +83,8 @@ public partial class App : Application
     {
         if (_neo is null)
         {
-            _neo = new NeoWindow(size, MainWindow.TestScreenAt());
+            var at = MainWindow.TestScreenAt();
+            var neo = _neo = new NeoWindow(size, at);
             _neo.Paneled += OpenPanel;
             _neo.Lacked += id =>
             {
@@ -91,8 +93,20 @@ public partial class App : Application
             };
             _neo.AppWindow.Closing += (window, e) =>
             {
-                e.Cancel = true;
-                window.Hide();
+                // 最後の窓はそのまま閉じる。Closing の中で縮めたり、もう一度 Close したりしない。
+                if (_window is not null || _overlay?.AppWindow.IsVisible == true)
+                {
+                    e.Cancel = true;
+                    window.Hide();
+                    neo.ResetForReuse();
+                }
+                else neo.PrepareToClose();
+                if (at is null) neo.SaveBounds();
+            };
+            neo.Closed += (_, _) =>
+            {
+                if (_neo != neo) return;
+                _neo = null;
                 Tidy();
             };
             _neo.Activated += (_, e) =>

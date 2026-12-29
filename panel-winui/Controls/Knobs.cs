@@ -8,13 +8,13 @@ using Microsoft.UI.Xaml.Markup;
 namespace Kasane.Panel.Controls;
 
 /// <summary>
-/// 作っている間だけ、題名の帯の右に並べる、見た目を切り替える印。キーで押して見くらべる物（M・T・L など）と同じ働きで、指すと、いまの見た目の名前が出る。
+/// 作っている間だけ、題名の帯の中央に並べる、見た目を切り替える印。キーで押して見くらべる物（M・T・L など）と同じ働きで、指すと、いまの見た目の名前が出る。
 /// 「neo の設定」の「開発用のアイコンを表示」を入れたときか、環境変数 KASANE_STAGE_TOOLS=1 のときだけ作る（標準では出ない）。
 /// </summary>
 public sealed partial class Knobs : StackPanel
 {
-    /// <summary>印 1 つの幅。名札の付く幅と、字だけの幅。</summary>
-    const double Wide = 24, Slim = 18;
+    /// <summary>印 1 つの幅。中央に並べる余裕が少ないときは、名札を外す前に左右の余白を詰める。</summary>
+    const double Wide = 24, Compact = 20, Slim = 18;
 
     static readonly Dictionary<char, string[]> Letters = new()
     {
@@ -37,7 +37,7 @@ public sealed partial class Knobs : StackPanel
 
     public Knobs(IEnumerable<(char Key, string Name, string Told)> what)
     {
-        (Orientation, HorizontalAlignment) = (Orientation.Horizontal, HorizontalAlignment.Right);
+        (Orientation, HorizontalAlignment) = (Orientation.Horizontal, HorizontalAlignment.Center);
         foreach (var (key, name, told) in what)
         {
             var letter = Sign.Dotted([.. Letters[key].Select(row => row.Replace('.', ' '))], 2, Neo.Ink);
@@ -57,12 +57,19 @@ public sealed partial class Knobs : StackPanel
         }
     }
 
-    /// <summary>使える幅に合わせる: 名札つき → 字だけ → 出さない（キーは、どの幅でも効く）。</summary>
+    double _buttonWidth = -1;
+
+    /// <summary>使える幅に合わせる。名札つき → 字だけ → 出さない（キーは、どの幅でも効く）。</summary>
     public void Fit(double room)
     {
-        var tagged = room >= Wide * _all.Count;
-        Visibility = room >= Slim * _all.Count ? Visibility.Visible : Visibility.Collapsed;
-        foreach (var (knob, name) in _all) (knob.Width, name.Visibility) = (tagged ? Wide : Slim, tagged ? Visibility.Visible : Visibility.Collapsed);
+        var perButton = room / _all.Count;
+        var width = perButton >= Wide ? Wide : perButton >= Compact ? Compact : perButton >= Slim ? Slim : 0;
+        if (_buttonWidth == width) return;
+        _buttonWidth = width;
+        Visibility = width > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (width == 0) return;
+        foreach (var (knob, name) in _all) (knob.Width, name.Visibility) = (width, width >= Compact ? Visibility.Visible : Visibility.Collapsed);
+        UpdateLayout();
     }
 
     sealed partial class Pushed : Button

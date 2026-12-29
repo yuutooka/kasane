@@ -100,22 +100,28 @@ sealed class Weave
         var (brush, over) = patch is null ? (_set.Brush("ground-" + shape), _set.Part) : (patch.Ground(), patch.At);
         brush.Scale = new Vector2((float)over.Width, (float)over.Height) / _grid;
         brush.Offset = new Vector2((float)(over.X - _set.Part.X), (float)(over.Y - _set.Part.Y));
+        float[] cover;
+        try
+        {
+            cover = patch is null ? await _set.Cover("ground-" + shape, _across, _rows, Cell)
+                : [.. Enumerable.Range(0, _across * _rows).Select(i => patch.Cover(_set.Part.X + i % _across * Cell, _set.Part.Y + i / _across * Cell, Cell))];
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or System.Runtime.InteropServices.COMException) { cover = []; }
+        if (_shape != shape) return;
+
+        // 色と範囲は一緒に替える。Draw は新しい範囲しか書かないので、前の形の塗りと糸先を消しておく。
         _dye.Source = brush;
         if (_tail is not null)
         {
             _first = Math.Max(0, (int)(((patch?.Inner.X ?? _set.Half!.Value.En) - _set.Part.X) / Cell));
             for (var x = 0; x < _across; x++) _far[x] = x - _first;
         }
-        try
-        {
-            var cover = patch is null ? await _set.Cover("ground-" + shape, _across, _rows, Cell)
-                : [.. Enumerable.Range(0, _across * _rows).Select(i => patch.Cover(_set.Part.X + i % _across * Cell, _set.Part.Y + i / _across * Cell, Cell))];
-            if (_shape != shape) return;
-            _in = [.. cover.Select((c, i) => (i, c)).Where(one => one.c > 0.02f && one.i % _across >= _first)];
-            Measure();
-            if (All.IsVisible && _done is null) Draw();
-        }
-        catch (Exception e) when (e is IOException or InvalidDataException or System.Runtime.InteropServices.COMException) { _in = []; }
+        Array.Clear(_a);
+        Array.Clear(_b);
+        _in = [.. cover.Select((c, i) => (i, c)).Where(one => one.c > 0.02f && one.i % _across >= _first)];
+        Measure();
+        if (All.IsVisible) Draw();
+        else Write();
     }
 
     float Lead => _ragged > 0 ? _ragged : _span * 0.16f;
@@ -168,6 +174,11 @@ sealed class Weave
         (_on, _wipe, _done, _at) = (false, false, null, 0);
         Array.Clear(_a);
         Array.Clear(_b);
+        Write();
+    }
+
+    void Write()
+    {
         _cloth.Write(_a);
         _ends.Write(_b);
     }
@@ -210,7 +221,6 @@ sealed class Weave
             if (_wipe) (cloth, end) = ((1 - cloth) * _held![at] / 255f, 0);
             (_a[at], _b[at]) = ((byte)(cloth * cover * 255), (byte)(end * cover * 255));
         }
-        _cloth.Write(_a);
-        _ends.Write(_b);
+        Write();
     }
 }

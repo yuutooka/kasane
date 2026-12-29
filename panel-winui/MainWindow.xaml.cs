@@ -53,9 +53,9 @@ public sealed partial class MainWindow : Window
         {
             if (_closed || !Nav.IsLoaded || _paneReady) return;
             _narrow = Narrow;
+            StillPane();
             if (_narrow) Nav.PaneDisplayMode = NavigationViewPaneDisplayMode.LeftCompact;
             Nav.IsPaneOpen = Prefs.PaneOpen && !_narrow;
-            StillPane();
             _paneReady = true;
         });
         Root.SizeChanged += (_, _) => SchedulePaneUpdate();
@@ -333,7 +333,8 @@ public sealed partial class MainWindow : Window
     /// 左の列を開け閉めしたとき、本文をすぐ新しい位置に置く。既定では、列の幅の分だけ頁が丸ごと横に滑り、列を閉じて広くなった頁に
     /// 縦長の見本が出るとき、左の見本も下の設定も、一緒に右から入ってくるように見えた（2026-12-26、ユーザー）。
     /// 滑らせているのは、NavigationView の中の SplitView の、並べて開く状態とアイコンだけの状態の間の動き（ContentTransform）なので、
-    /// それだけを外す。狭い窓で本文の上に開く列の動きは、本文を動かさないので残す。
+    /// その時間だけを 0 にする。動き始めた後で Transitions から外すと、窓を閉じるときに WinUI が
+    /// 既に解放された Storyboard を最後まで進めようとして落ちる。狭い窓で本文の上に開く動きは残す。
     /// </summary>
     void StillPane()
     {
@@ -345,8 +346,9 @@ public sealed partial class MainWindow : Window
         }
         if (Find(Nav) is not { } split || VisualTreeHelper.GetChildrenCount(split) == 0 || VisualTreeHelper.GetChild(split, 0) is not FrameworkElement frame) return;
         foreach (var group in VisualStateManager.GetVisualStateGroups(frame))
-            foreach (var move in group.Transitions.Where(t => t.From is "OpenInlineLeft" or "ClosedCompactLeft" && t.To is "OpenInlineLeft" or "ClosedCompactLeft").ToList())
-                group.Transitions.Remove(move);
+            foreach (var move in group.Transitions)
+                if (move.From is "OpenInlineLeft" or "ClosedCompactLeft" && move.To is "OpenInlineLeft" or "ClosedCompactLeft" && move.Storyboard is { } story)
+                    story.Duration = TimeSpan.Zero;
     }
 
     void OnPaneOpening(NavigationView sender, object args)
@@ -548,7 +550,7 @@ public sealed partial class MainWindow : Window
         // 落ちたら Windows に開き直してもらう（同じページで）。WinUI 自身がポインターの処理の中で落ちることがあり
         // （2026-12-10 までの 30 日で 51 回、Microsoft.UI.Xaml.dll）、パネルの側では止められないため。
         // 起動から 60 秒たつまでは Windows は開き直さない（すぐ落ち続けるのを防ぐ）。試験の起動では登録しない。
-        if (!_args.Any(a => a is "--layout-check" or "--full-shots" or "--engine-check" or "--a11y-check"))
+        if (TestScreenAt() is null && !_args.Any(a => a is "--layout-check" or "--full-shots" or "--engine-check" or "--a11y-check"))
             RegisterApplicationRestart($"--page {tag}", RestartNoPatch | RestartNoReboot);
     }
 
