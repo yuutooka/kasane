@@ -1,4 +1,4 @@
-# build.ps1 で作った物を実際に入れて、動く・更新できる・消える・もう片方が入っていたら止まる、を確かめる。
+# 新規インストール、同形式の更新、形式の切り替えと削除を確かめる。
 # kasane を入れたり消したりするので、Actions の使い捨ての Windows でだけ動く。
 #   pwsh tools/dist/preview/test-install.ps1 -Tag preview-2026-12-26
 [CmdletBinding()]
@@ -12,7 +12,6 @@ $app = "$env:LOCALAPPDATA\Programs\kasane"
 $data = "$env:USERPROFILE\.kasane"
 $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\kasane.lnk"
 $log = "$env:RUNNER_TEMP\install.log"
-$told = '先に今の kasane をアンインストールしてください。設定は残ります'
 $settings = '{"engine":"local-light"}'
 
 function Check([string]$what, [bool]$ok) {
@@ -106,14 +105,32 @@ foreach ($k in $kinds) {
     Check '更新できる' ((& $k.Install $k.New) -eq 0)
     Installed
 
+    $installedKind = $k
     foreach ($other in $kinds | Where-Object { $_.Name -ne $k.Name }) {
-        Write-Host "== $($k.Name) が入っているところへ、$($other.Name) を入れようとする"
-        $code = & $other.Install $other.New
-        Check "入れる前に止まる（終了コード $code）" ($code -ne 0)
-        Check "「$told」と出る" ((Get-Content $log -Raw).Contains($told))
+        Write-Host "== $($k.Name) から $($other.Name) へ切り替える"
+        $panel = Start-Process "$app\panel\kasane-panel.exe" -PassThru
+        try {
+            Start-Sleep -Seconds 3
+            Check 'パネルが起動した' (-not $panel.HasExited)
+            Check '無人更新では起動中の版を終了しない' ((& $other.Install $other.New) -ne 0 -and -not $panel.HasExited)
+            Installed
+        } finally {
+            if (-not $panel.HasExited) {
+                [void]$panel.CloseMainWindow()
+                if (-not $panel.WaitForExit(15000)) { $panel.Kill($true); throw 'パネルが終了しない' }
+            }
+        }
+        $memory = "$data\tm.jsonl"
+        Set-Content $memory '{"test":"keep"}' -NoNewline
+        $saved = Get-FileHash "$data\settings.json", $memory
+        Check '形式を切り替えられる' ((& $other.Install $other.New) -eq 0)
+        $installedKind = $other
         Installed
+        Check '削除の登録が新しい形式だけになった' ((Test-Path "$app\unins000.exe") -eq ($other.Name -eq 'setup.exe'))
+        foreach ($f in $saved) { Check "引き継ぎ $($f.Path)" ((Get-FileHash $f.Path).Hash -eq $f.Hash) }
+        Set-Content "$data\settings.json" $settings -NoNewline
     }
-    Check '消せる' ((& $k.Remove) -eq 0)
+    Check '消せる' ((& $installedKind.Remove) -eq 0)
     Gone
 }
 Write-Host '== 全部通りました'
