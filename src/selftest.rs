@@ -437,6 +437,15 @@ struct Scroll {
 /// 動く英文の行の数（GDI_TEXT の空でない行）
 pub const SCROLL_LINES: usize = 4;
 
+/// 動きの試しで、英文の下に足す行の数（`--rows N`。いっしょに動く。窓に入る分だけ描く）: 大きな窓・多い行での重さを見る
+static EXTRA_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 足す行の置き場所（中身の左上から）。`area` は使える幅と高さ、`cell` は 1 行の幅と行送り。上の段から順に、縦に並べる
+fn extra_rows(n: usize, area: (i32, i32), cell: (i32, i32)) -> Vec<(i32, i32)> {
+    let (cols, rows) = ((area.0 / cell.0).max(0), (area.1 / cell.1).max(0));
+    (0..cols).flat_map(|c| (0..rows).map(move |r| (c * cell.0, r * cell.1))).take(n).collect()
+}
+
 /// `appear` で現れる文（回ごと・行ごとに違う文。24 回で 1 巡）
 const APPEAR_TEXTS: [&str; 24] = [
     "Open the northern gate",
@@ -737,6 +746,8 @@ pub fn target() -> i32 {
         let seed = arg("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
         let profile = arg("--profile").unwrap_or_else(|| "triangle".into());
         let path = scroll_path(&profile, speed, seed, 120.0);
+        let rows = arg("--rows").and_then(|v| v.parse().ok()).unwrap_or(0);
+        EXTRA_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut f) = std::fs::File::create(log) {
             use std::io::Write;
             let start_100ns = crate::lag::now_100ns() + after.as_nanos() as i64 / 100;
@@ -771,6 +782,10 @@ pub fn target() -> i32 {
                 (xy.len() == 2).then(|| (xy[0] + 60, xy[1] + 60))
             })
             .unwrap_or((260, 220));
+        // 窓の大きさ（`--size 幅x高さ`。動きの試し）
+        let size = arg("--size")
+            .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+            .unwrap_or((900, 560));
         let Ok(h) = CreateWindowExW(
             WS_EX_LEFT,
             TARGET_CLASS,
@@ -778,8 +793,8 @@ pub fn target() -> i32 {
             WS_OVERLAPPEDWINDOW,
             origin.0,
             origin.1,
-            900,
-            560,
+            size.0,
+            size.1,
             None,
             None,
             Some(instance.into()),
@@ -787,7 +802,10 @@ pub fn target() -> i32 {
         ) else {
             return 1;
         };
-        add_controls(h, instance.into());
+        // 足した行と重なるので、部品は置かない
+        if EXTRA_ROWS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            add_controls(h, instance.into());
+        }
         // 独立診断からの起動時だけ、親が native crash で終了しても最前面の窓を残さない。
         if let Some(pid) = arg("--parent-pid").and_then(|v| v.parse::<u32>().ok()) {
             use windows::Win32::System::Threading::{OpenProcess, INFINITE, PROCESS_SYNCHRONIZE};
@@ -1073,6 +1091,18 @@ unsafe extern "system" fn target_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                         DrawTextW(back, &mut one, &mut lr, DT_LEFT | DT_SINGLELINE);
                     }
                     windows::Win32::Graphics::Gdi::SetTextColor(back, COLORREF(0));
+                }
+                // 足した行は、最後の行と同じずれで動く。下へ動いても窓に残るよう、動く分（200 px）を空けておく
+                let (qx, qy) = offs[SCROLL_LINES - 1];
+                let first = (r.left + qx.div_euclid(4), r.top + 6 * pitch + qy.div_euclid(4));
+                let area = (cw - 48, chh - 48 - 6 * pitch - 200);
+                let extra = EXTRA_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+                for (i, (x, y)) in extra_rows(extra, area, (14 * pitch, pitch * 7 / 4)).into_iter().enumerate() {
+                    let line = format!("{} ({})", APPEAR_TEXTS[i % APPEAR_TEXTS.len()], i + 1);
+                    let mut one: Vec<u16> = line.encode_utf16().collect();
+                    let (x, y) = (first.0 + x, first.1 + y);
+                    let mut lr = RECT { left: x, top: y, right: x + 14 * pitch, bottom: y + pitch };
+                    DrawTextW(back, &mut one, &mut lr, DT_LEFT | DT_SINGLELINE);
                 }
             } else {
                 DrawTextW(back, &mut text, &mut r, DT_LEFT | DT_WORDBREAK);
@@ -2274,7 +2304,7 @@ pub fn run() -> i32 {
 /// 描いた時刻ごとに比べる。2 行目の「見え方」は、目に付く所の数（`follow_score`: 等速の間の訳の速さの揺れと、
 /// 止まった後の行き過ぎの分け方・戻り方）。
 /// `kasane bench motion [--motion smooth|predict|flow|jump|leap] [--profile triangle|steps|wheel|jerky] [--all-out]
-/// [--speed 160] [--cycles 4] [--runs N]（N 回流して中央値） [--json]（数を 1 行の JSON でも出す）`
+/// [--size 幅x高さ] [--rows N]（窓の大きさと、いっしょに動く行を足す数: 重い画面） [--speed 160] [--cycles 4] [--runs N]（N 回流して中央値） [--json]（数を 1 行の JSON でも出す）`
 pub fn motion_bench(args: &[String]) -> i32 {
     use crate::overlay::MotionEvent;
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -2309,6 +2339,7 @@ pub fn motion_bench(args: &[String]) -> i32 {
         .args(["selftest-target", "--scroll", &speed.to_string(), "--start-after", &wait_ms.to_string()])
         .args(["--profile", &profile, "--seed", &seed])
         .args(args.iter().filter(|a| *a == "--busy" || *a == "--subpixel"))
+        .args(["--size", "--rows"].iter().filter_map(|n| arg(n).map(|v| [n.to_string(), v])).flatten())
         .arg("--log")
         .arg(&log)
         .spawn();
@@ -2346,7 +2377,9 @@ pub fn motion_bench(args: &[String]) -> i32 {
     // 英文の所（窓の中身の上半分）を、オーバーレイの座標で
     let client = geom::client_on_screen(t).unwrap_or_default();
     let ovr = window_rect(ov);
-    let text_bottom = (client.y + client.h / 2 - ovr.y) as f32;
+    // （行を足したときは、中身の全部が英文）
+    let text_h = if arg("--rows").is_some() { client.h } else { client.h / 2 };
+    let text_bottom = (client.y + text_h - ovr.y) as f32;
     readers.stop(t.0 as isize);
     ovs.stop(t);
     drop(child);
@@ -2586,6 +2619,7 @@ pub fn motion_bench(args: &[String]) -> i32 {
         "jerk_p90": pct(&jerks, 0.9),
         "jerk_max": pct(&jerks, 1.0),
         "glides": glides,
+        "texts": originals.len(),
         "reshows": reshows,
         "judder_p50_pct": pct(&judder.changes, 0.5) * 100.0,
         "judder_p90_pct": pct(&judder.changes, 0.9) * 100.0,
@@ -2833,5 +2867,21 @@ fn finish(rep: Report, child: KillOnDrop, hang: HANDLE, raise: HANDLE, cover: Op
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 足した行は、頼んだ数まで、使える所に入る分だけ、重ならずに並ぶ
+    #[test]
+    fn extra_rows_fit_and_do_not_overlap() {
+        let at = extra_rows(50, (1000, 300), (300, 30));
+        assert_eq!(at.len(), 30, "3 列 x 10 行まで");
+        assert!(at.iter().all(|&(x, y)| x + 300 <= 1000 && y + 30 <= 300));
+        assert!(at.iter().enumerate().all(|(i, a)| at[..i].iter().all(|b| a != b)));
+        assert_eq!(extra_rows(4, (1000, 300), (300, 30)), [(0, 0), (0, 30), (0, 60), (0, 90)]);
+        assert!(extra_rows(4, (100, -20), (300, 30)).is_empty(), "狭い窓には足さない");
     }
 }

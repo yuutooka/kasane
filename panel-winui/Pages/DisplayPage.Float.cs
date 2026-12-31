@@ -660,6 +660,7 @@ public sealed partial class SampleFloat : Window
             presenter.SetBorderAndTitleBar(true, false);
         }
         AppWindow.IsShownInSwitchers = false;
+        WindowGround.Paint(this, () => Look.Brush("MiniWindowBrush") is SolidColorBrush { Color: var color } ? color : Look.ContentColor());
     }
 
     RectInt32 _place;

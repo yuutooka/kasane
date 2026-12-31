@@ -314,6 +314,13 @@ const HALF_FRAME: i64 = 83_333;
 /// ふつう（50 ms の下限を、60 Hz のコマに丸めた長さ）
 const FRAME_FLOOR_FAST: i64 = 500_000;
 const FRAME_FLOOR: i64 = 666_667;
+/// 動いていれば、次の絵でこれだけは動いて見えたはず（px）なのに動いていない: その 1 枚で止まったとする（位置は 1 px 単位で
+/// 見るので、1 px に満たない動きは見えない回がある）
+const SURE_PX: f32 = 1.5;
+/// 先読みで追っている間は、ふつうの設定でも毎コマ見る（見る間隔の分だけ行き過ぎるため）。最後に動いてから続ける長さと、
+/// 見張りの 1 回がこれより重い窓では、しない（1 コマに収まらず、かえって遅れる）
+const CHASE_FOR: Duration = Duration::from_millis(500);
+const CHASE_PASS_MS: f32 = 10.0;
 
 /// 先読みで動かしている物の、動きの間合い（時刻は 100 ns）。止まったかを、新しい絵からも、絵が来ないことからも決める。
 #[derive(Clone, Copy, Debug)]
@@ -324,24 +331,27 @@ struct Pace {
     gap: i64,
     /// 最近の間隔のうち長いほう（急に 1 枚遅れても、止まったと取り違えないように）
     slow: i64,
+    /// 最後に見た速さ（px/秒）
+    speed: f32,
 }
 
 impl Pace {
     fn new(t: i64) -> Self {
-        Self { last: t, gap: 166_667, slow: 166_667 }
+        Self { last: t, gap: 166_667, slow: 166_667, speed: 0.0 }
     }
 
-    /// 時刻 `t` の絵で、動いたのを見た。
-    fn moved(&mut self, t: i64) {
+    /// 時刻 `t` の絵で、`px` だけ動いたのを見た。
+    fn moved(&mut self, t: i64, px: f32) {
         if self.last < t {
             let gap = (t - self.last).clamp(50_000, 1_000_000);
-            *self = Self { last: t, gap, slow: gap.max(self.gap) };
+            *self = Self { last: t, gap, slow: gap.max(self.gap), speed: px * 1e7 / gap as f32 };
         }
     }
 
     /// 時刻 `t` の新しい絵で動いていなかった。止まったか。
     fn stopped_in_frame(&self, t: i64) -> bool {
-        t - self.last >= (self.gap * 5 / 4).max(120_000)
+        let since = t - self.last;
+        since >= 120_000 && (since >= self.gap * 5 / 4 || self.speed * since as f32 / 1e7 >= SURE_PX)
     }
 
     /// 新しい絵が無いまま `now` になった。止まったか（取り込みは中身が変わったときだけ絵を届けるので、画面が止まると
@@ -1607,7 +1617,10 @@ struct Reader {
     frame_time: i64,
     /// 先読み: 動いている入れ物・訳と、最後に動いた絵の時刻・動いた間（100 ns）。この回にずらした物。新しい絵を見た回か
     moving: HashMap<Moving, Pace>,
-    moved_now: Vec<Moving>,
+    moved_now: Vec<(Moving, f32)>,
+    /// 追っている物が最後に動いた時刻と、見張りの 1 回の重さ（ms。なだらかにした物）: 毎コマ見るかを決める（`chasing`）
+    chased_at: Option<Instant>,
+    pass_ms: f32,
     pass_frame: bool,
     /// この見張りの回に、新しい絵を見たか（1 フレームあたりの手間を数える: lag.rs の `work_ms`）
     saw_frame: bool,
@@ -1792,6 +1805,8 @@ impl Reader {
             frame_time: 0,
             moving: HashMap::new(),
             moved_now: Vec::new(),
+            chased_at: None,
+            pass_ms: 0.0,
             pass_frame: false,
             saw_frame: false,
             follow_turn: 0,
@@ -2040,7 +2055,7 @@ impl Reader {
             }
             // 読み上げソフトに出す字を、重ねた字に合わせる（消えた・動いた・設定やプライベートが変わった）
             self.sync_screen_reader();
-            let wake = next.min(Instant::now() + crate::lag::pick(WATCH_INTERVAL, WATCH_FAST));
+            let wake = next.min(Instant::now() + self.watch_every());
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                 Ok(ReaderMsg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(ReaderMsg::PainterFailed(e)) => {
@@ -2149,7 +2164,7 @@ impl Reader {
             *next = Instant::now() + crate::lag::pick(SCAN_INTERVAL, SCAN_FAST);
             return true;
         }
-        if self.last_watch.elapsed() < crate::lag::pick(WATCH_INTERVAL, WATCH_FAST) {
+        if self.last_watch.elapsed() < self.watch_every() {
             return true;
         }
         self.tick(next)
@@ -2686,7 +2701,11 @@ impl Reader {
                 cap.recycle(f);
             }
         }
+        let started = Instant::now();
         let r = self.follow_inner(&mut prof);
+        if self.pass_frame {
+            self.pass_ms += (started.elapsed().as_secs_f32() * 1000.0 - self.pass_ms) / 8.0;
+        }
         if shadow {
             self.shadow_step(&before);
             prof.mark("stakes");
@@ -2770,14 +2789,29 @@ impl Reader {
         if t <= 0 {
             return;
         }
-        for m in &moved {
-            self.moving.entry(*m).or_insert(Pace::new(t)).moved(t);
+        for &(m, px) in &moved {
+            self.moving.entry(m).or_insert(Pace::new(t)).moved(t, px);
+        }
+        if !moved.is_empty() {
+            self.chased_at = Some(Instant::now());
         }
         if !crate::panel::options().motion.by_capture_time() {
             self.moving.clear();
             return;
         }
-        self.settle_where(|m, pace| !moved.contains(m) && pace.stopped_in_frame(t));
+        self.settle_where(|m, pace| !moved.iter().any(|(k, _)| k == m) && pace.stopped_in_frame(t));
+    }
+
+    /// 先読みで追っている間か（毎コマ取り込み、見張りの間も詰める）。
+    fn chasing(&self) -> bool {
+        self.chased_at.is_some_and(|t| t.elapsed() < CHASE_FOR)
+            && self.pass_ms < CHASE_PASS_MS
+            && crate::panel::options().motion.by_capture_time()
+    }
+
+    /// 見張りの間。
+    fn watch_every(&self) -> Duration {
+        if self.chasing() { WATCH_FAST } else { crate::lag::pick(WATCH_INTERVAL, WATCH_FAST) }
     }
 
     /// 先読み: 新しい絵が届かない回。次の絵が来るはずの頃を過ぎていれば、動いていた物は止まった（画面が止まると絵は
@@ -2792,7 +2826,7 @@ impl Reader {
             return;
         }
         let delivery = cap.timing().0 - self.frame_time;
-        let floor = if crate::lag::all_out() { FRAME_FLOOR_FAST } else { FRAME_FLOOR };
+        let floor = if crate::lag::all_out() || self.chasing() { FRAME_FLOOR_FAST } else { FRAME_FLOOR };
         let now = crate::lag::now_100ns();
         self.settle_where(|_, pace| pace.stopped_by_silence(now, delivery, floor));
     }
@@ -2817,8 +2851,9 @@ impl Reader {
 
     fn follow_inner(&mut self, prof: &mut crate::lag::Prof) -> bool {
         self.lag.tick();
+        let chasing = self.chasing();
         let Some(cap) = self.wgc.as_mut() else { return false };
-        cap.set_fast(crate::lag::all_out());
+        cap.set_fast(crate::lag::all_out() || chasing);
         cap.set_buffers(if crate::lag::low_latency() { LOW_LATENCY_BUFFERS } else { 2 });
         cap.poll();
         prof.mark("poll");
@@ -3608,7 +3643,7 @@ impl Reader {
             if !self.feeder.send(Cmd::ScrollContainer { id: c, dx, dy, at: self.frame_time }) {
                 continue;
             }
-            self.moved_now.push(Moving::Container(c));
+            self.moved_now.push((Moving::Container(c), (dx as f32).hypot(dy as f32)));
             moved = true;
             frame_moves.push(d);
             self.lag.moved(self.frame_time);
@@ -3664,7 +3699,7 @@ impl Reader {
             if let Some((dx, dy)) = moves[k] {
                 if self.feeder.send(Cmd::Move { key: s.id, dx, dy, at: self.frame_time }) {
                     self.lag.moved(self.frame_time);
-                    self.moved_now.push(Moving::Key(s.id));
+                    self.moved_now.push((Moving::Key(s.id), (dx as f32).hypot(dy as f32)));
                     frame_moves.push((dx, dy));
                     event("ずらす", &s.text);
                     let detail =
@@ -3699,7 +3734,7 @@ impl Reader {
                         trace::record(&app, fno, Stage::Motion, code, s.id, &s.text, Some(s.rel), detail);
                         self.w1_labels.push((s.id, crate::w1data::Label::Leaving));
                         if !s.paused {
-                            self.moved_now.push(Moving::Key(s.id));
+                            self.moved_now.push((Moving::Key(s.id), (dx as f32).hypot(dy as f32)));
                         }
                         edge::carry_by(s, dx, dy);
                         s.edge.get_or_insert_with(Instant::now);
@@ -3718,7 +3753,7 @@ impl Reader {
                     if self.feeder.send(Cmd::Move { key: s.id, dx, dy, at: self.frame_time }) {
                         let detail = format!("dx={dx} dy={dy} edge_near");
                         trace::record(&app, fno, Stage::Motion, "scroll_move", s.id, &s.text, Some(s.rel), detail);
-                        self.moved_now.push(Moving::Key(s.id));
+                        self.moved_now.push((Moving::Key(s.id), (dx as f32).hypot(dy as f32)));
                         s.move_by(dx, dy);
                         edge::settle(&self.feeder, s, frame, bounds, &app, fno);
                         continue;
@@ -3735,7 +3770,7 @@ impl Reader {
                     {
                         if self.feeder.send(Cmd::Move { key: s.id, dx, dy, at: self.frame_time }) {
                             self.lag.moved(self.frame_time);
-                            self.moved_now.push(Moving::Key(s.id));
+                            self.moved_now.push((Moving::Key(s.id), (dx as f32).hypot(dy as f32)));
                             frame_moves.push((dx, dy));
                             trace::record(&app, fno, Stage::Motion, "scroll_move", s.id, &s.text, Some(s.rel),
                                 format!("dx={dx} dy={dy} occluded"));
@@ -11123,6 +11158,24 @@ mod tests {
         assert!(r.last.duration_since(r.from) >= wait, "{:?}", r.last.duration_since(r.from));
     }
 
+    #[test]
+    fn a_frame_without_the_expected_move_means_it_stopped() {
+        let frame = 166_667i64;
+        // 1 コマに 2.7 px 動いていた字が、次の絵で動いていない: その 1 枚で止まったと分かる
+        let mut p = Pace::new(0);
+        (1..=4).for_each(|k| p.moved(k * frame, 2.7));
+        assert!(p.stopped_in_frame(5 * frame));
+        // 1 コマに 0.5 px の字は、動いていても 1 px 単位では動いて見えない回がある: 1 枚では決めない
+        let mut p = Pace::new(0);
+        (1..=4).for_each(|k| p.moved(k * 2 * frame, 1.0));
+        assert!(!p.stopped_in_frame(9 * frame));
+        assert!(p.stopped_in_frame(11 * frame));
+        // 同じ絵から続けて測った、間の短すぎる絵では決めない
+        let mut p = Pace::new(0);
+        (1..=4).for_each(|k| p.moved(k * frame, 40.0));
+        assert!(!p.stopped_in_frame(4 * frame + 50_000));
+    }
+
     /// 画面が止まると絵が届かない。次の絵が来るはずの頃を過ぎたら、止まったと決める
     #[test]
     fn silence_after_a_move_means_it_stopped() {
@@ -11131,17 +11184,17 @@ mod tests {
         // 全力: 16.7 ms おきに届く。撮ってから届くまで 7 ms。続けて 2 枚抜けて 50 ms 空くことがある（実測）ので、
         // そこまでは待つ（動いている最中に止めると、動きが荒れる）
         let mut p = Pace::new(ms(0.0));
-        p.moved(ms(16.7));
-        p.moved(ms(33.4));
+        p.moved(ms(16.7), 3.0);
+        p.moved(ms(33.4), 3.0);
         assert!(!silent(&p, 33.4 + 50.0 + 7.0, FRAME_FLOOR_FAST), "2 枚抜けただけでは、決めない");
         assert!(silent(&p, 33.4 + 68.0, FRAME_FLOOR_FAST), "4 コマのうちに気づく");
         // もっと間のあく動きは、その間だけ待つ
-        p.moved(ms(113.4));
-        p.moved(ms(130.1));
+        p.moved(ms(113.4), 3.0);
+        p.moved(ms(130.1), 3.0);
         assert!(!silent(&p, 130.1 + 80.0 + 7.0, FRAME_FLOOR_FAST));
         // ふつうの設定: 絵は 50〜67 ms おきまで。間隔が短く見えても、それより早くは決めない
         let mut p = Pace::new(ms(0.0));
-        p.moved(ms(33.4));
+        p.moved(ms(33.4), 3.0);
         assert!(!silent(&p, 33.4 + 66.7 + 7.0, FRAME_FLOOR));
         assert!(silent(&p, 33.4 + 84.0, FRAME_FLOOR));
     }

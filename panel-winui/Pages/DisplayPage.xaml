@@ -173,13 +173,12 @@
                     </c:SettingRow>
                     <c:SettingRow x:Name="MotionRow" Header="スクロール時の追従" Description="原文が動いたとき、訳文がどう追いかけるかを選びます。">
                         <ComboBox x:Name="MotionChoice" Width="300">
-                            <x:String>なめらか（先読みなし）</x:String>
-                            <x:String>先読み</x:String>
-                            <x:String>先読み・やわらか</x:String>
-                            <x:String>先読み（前の作り）</x:String>
-                            <x:String>先読み・流れるように</x:String>
-                            <x:String>すぐ跳ぶ</x:String>
-                            <x:String>先読みへ跳ぶ（試作）</x:String>
+                            <ComboBoxItem Content="なめらか" />
+                            <ComboBoxItem Content="即時" />
+                            <ComboBoxItem Content="予測" />
+                            <ComboBoxItem Content="予測（補間）" />
+                            <ComboBoxItem Content="予測（弱め）" />
+                            <ComboBoxItem Content="予測（速度もつなぐ）" />
                         </ComboBox>
                     </c:SettingRow>
                     <c:SettingRow Header="小さな動きも追う" Description="文字がわずかに揺れたり動いたりしても、訳文を合わせ続けます。">

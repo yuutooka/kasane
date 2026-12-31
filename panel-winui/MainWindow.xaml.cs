@@ -28,6 +28,7 @@ public sealed partial class MainWindow : Window
         PlaceWindow();
         Look.Flat = _args.Contains("--flat");
         Look.Init(this, Root);
+        WindowGround.Paint(this, Look.ContentColor);
         Look.Applied += ShowDeepWater;
         ShowDeepWater();
         Live.Changed += ShowStatus;
@@ -213,8 +214,10 @@ public sealed partial class MainWindow : Window
         Tip.Set(StatusItem, what);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(StatusItem, what);
         StatusDot.Data = stopped ? PlayShape() : new EllipseGeometry { Center = new(8, 8), RadiusX = 4, RadiusY = 4 };
-        Fade.To(StatusDot, state == "起動中…" ? 0.4 : 1, first ? 0 : 300);
-        if (first) return;
+        // Windows の「アニメーション効果」を切っているときは、すぐ替わるだけ
+        var still = first || !new Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        Fade.To(StatusDot, state == "起動中…" ? 0.4 : 1, still ? 0 : 300);
+        if (still) return;
         // 動き出したら一度ふくらみ、止まったら一度すぼむ
         var peak = running ? 1.6 : 0.6;
         var board = new Storyboard();

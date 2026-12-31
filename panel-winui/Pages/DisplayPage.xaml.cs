@@ -103,10 +103,11 @@ public sealed partial class DisplayPage : UserControl
         Live.Changed += ShowCycle;
 
         Bind.Choice(StyleChoice, "style", ["inplace", "note"], "inplace");
-        Bind.Choice(MotionChoice, "motion", MotionIds, "smooth");
+        Bind.Choice(MotionChoice, "motion", MotionIds, "smooth", renamed: ("predict_old", "predict"));
         // 選んでいる付いていき方の説明を、行の説明に出す（どれも 1 行に収まる長さ）
         MotionChoice.SelectionChanged += (_, _) => ShowMotion();
         ShowMotion();
+        Prefs.Changed += ShowMotion;
         Bind.Toggle(FineMotion, "fine_motion", true);
         Bind.Toggle(AutoDisplayTiming, "auto_display_timing", false);
         Bind.Toggle(TemporalGround, "temporal_ground", false);
@@ -323,22 +324,26 @@ public sealed partial class DisplayPage : UserControl
     static string PriorityLabel(double p) =>
         Math.Abs(p) < 0.05 ? "標準" : p > 0 ? $"先に +{p:0.0}" : $"後に {p:0.0}";
 
-    static readonly string[] MotionIds = ["smooth", "predict", "predict_soft", "predict_old", "flow", "jump", "leap"];
+    static readonly string[] MotionIds = ["smooth", "jump", "leap", "predict", "predict_soft", "flow"];
+
+    /// ここから後ろは、比べるための物。「試作中のものを表示」を入れたときと、いま選んでいるときだけ出す
+    const int MotionTrials = 3;
 
     static readonly string[] MotionNotes =
     [
-        "前の位置から次の位置へつなぎます。行き過ぎませんが、いちばん遅れます。",
-        "速さを測って先回りします。最も遅れず、急に止まると少し行き過ぎます。",
-        "表示の遅れの分だけ先回りし、行き過ぎやがくつきが少ない動きです。",
-        "前の作りの先読みです。新しい先読みと比べるためのものです。",
-        "速さもなめらかにつなぐ先読みです。がくつきが最も少ない動きです。",
-        "原文が動いたら、すぐその位置へ移します。",
-        "先回りした位置へすぐ移し、行き過ぎた分だけをなめらかに戻します。試作です。",
+        "動きをつないで追います。少し遅れます。",
+        "途中の動きを付けず、すぐ移します。",
+        "動きを予測して遅れを減らします。急に止まると、少し行き過ぎます。",
+        "予測した位置まで、動きをつないで追います。",
+        "予測を控えめにし、行き過ぎとがくつきを抑えます。",
+        "予測した位置へ、速さの変化もつないで追います。",
     ];
 
     void ShowMotion()
     {
         var i = MotionChoice.SelectedIndex;
+        for (var n = MotionTrials; n < MotionIds.Length; n++)
+            ((ComboBoxItem)MotionChoice.Items[n]).Visibility = Prefs.Trials || n == i ? Visibility.Visible : Visibility.Collapsed;
         MotionRow.Description = i >= 0 && i < MotionNotes.Length ? MotionNotes[i] : "原文が動いたとき、訳文がどう追いかけるかを選びます。";
     }
 

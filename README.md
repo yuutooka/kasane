@@ -6,7 +6,7 @@ Windows 用の画面翻訳オーバーレイです。対象ウィンドウをキ
 
 ![Docker Desktop の設定画面: 英語の画面に訳文が重なり、スクロールに付いて動く。右下のタスクマネージャーに、kasane の CPU とメモリの使用量が出ている](docs/images/translate.gif)
 
-エンジン: Sarashina（キャッシュあり）、動き: 先読み、NPU: なし<br>
+エンジン: Sarashina（キャッシュあり）、追従: 予測（補間）、NPU: なし<br>
 撮影: Ryzen AI 7 350、メモリ 32 GB<br>
 [**NPU あり・なしの比較**](docs/images/npu-compare.gif): NPU があると自作モデルも字を読むので、「/etc/hosts」の読み違いがなくなりました。メモリは約 270 MB 多く使います。
 

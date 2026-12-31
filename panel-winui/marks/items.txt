@@ -2,6 +2,8 @@
 # 項目を足したときは、書かなくてよい。公開する版を作る前に、次の 1 行で書き足す:
 #   dotnet msbuild panel-winui -t:RecordMarks
 
+[0.2.6]
+
 [0.2.5]
 
 [0.2.4]

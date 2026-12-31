@@ -373,11 +373,11 @@ fn parse_setting_value(key: &str, raw: &str) -> Result<Value, String> {
             )),
         },
         "motion" => {
-            if panel::Motion::from_name(raw).is_some() {
-                Ok(json!(raw))
+            if let Some(m) = panel::Motion::from_name(raw) {
+                Ok(json!(m.name()))
             } else {
                 Err(format!(
-                    "motion の値が不正です: {raw}（候補: smooth, predict, predict_soft, predict_old, flow, jump, leap）"
+                    "motion の値が不正です: {raw}（候補: smooth, jump, leap, predict, predict_soft, flow）"
                 ))
             }
         }
@@ -532,6 +532,9 @@ mod tests {
         assert!(parse_setting_value("priority_overflow", "3").is_err());
         assert!(parse_setting_value("k2_guided_ocr", "true").unwrap_err().contains("使われていません"));
         assert!(parse_setting_value("motion_hold", "on").is_err());
+        // 外した名前は、今の名前にして書く
+        assert_eq!(parse_setting_value("motion", "leap").unwrap(), json!("leap"));
+        assert_eq!(parse_setting_value("motion", "predict_old").unwrap(), json!("predict"));
         // 本体の下限に合わせる（min_scale は 0.4、learn_cap_mb は 64）
         assert!(parse_setting_value("min_scale", "0.3").is_err());
         assert!(parse_setting_value("min_scale", "0.4").is_ok());

@@ -350,7 +350,7 @@ impl Prof {
         if total >= min {
             let parts: Vec<String> =
                 self.marks.iter().filter(|m| m.1 >= 1.0).map(|(n, ms)| format!("{n}={ms:.0}")).collect();
-            eprintln!("[prof] {what} {total:.0} ms: {}", parts.join(" "));
+            eprintln!("[prof] {what} {total:.1} ms: {}", parts.join(" "));
         }
     }
 }

@@ -21,7 +21,7 @@ public static class Schema
         new("shape", Kind.Choice, "rect", "表示", ["soft", "rect", "brush", "slip"]),
         new("slip_tone", Kind.Choice, "auto", "表示（札の色: 字と逆・黒寄り・白寄り）", ["auto", "dark", "light"]),
         new("slip_opacity", Kind.Number, 0.6, "表示（札の濃さ 0.2〜0.95）"),
-        new("motion", Kind.Choice, "smooth", "表示", ["smooth", "predict", "predict_soft", "predict_old", "flow", "jump", "leap"]),
+        new("motion", Kind.Choice, "smooth", "表示", ["smooth", "jump", "leap", "predict", "predict_soft", "flow"]),
         new("fine_motion", Kind.Bool, true, "表示"),
         new("occlusion", Kind.Bool, true, "表示（手前の物に隠れた所を訳から切り抜く）"),
         new("auto_display_timing", Kind.Bool, false, "表示（訳を出すタイミングを自動調整）"),

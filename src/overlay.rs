@@ -663,6 +663,8 @@ const GLIDE_LEAD_PX: f32 = 24.0;
 const PREDICT_MAX_S: f64 = 0.1;
 /// 先読み: 速さを測るのに使う点の数と、さかのぼる長さ（100 ns）
 const PREDICT_POINTS: usize = 6;
+/// 1 px 単位で見た 2 つの位置の差に、丸めで普通に入る誤差
+const ROUNDING_PX: f32 = 0.5;
 const PREDICT_WINDOW_100NS: i64 = 1_200_000;
 /// 先読み: 見えている位置から先読みの道へ移る長さ（1 回の合成ほど）
 const CONVERGE_S: f64 = 0.016;
@@ -845,6 +847,7 @@ impl Glide {
         if dt <= 0.0 {
             return None;
         }
+        let last = ((h[n - 1].1 - h[n - 2].1) / dt as f32, (h[n - 1].2 - h[n - 2].2) / dt as f32);
         let pick = |w: f32, l: f32| {
             if w * l <= 0.0 {
                 0.0
@@ -854,7 +857,6 @@ impl Glide {
                 l
             }
         };
-        let last = ((h[n - 1].1 - h[n - 2].1) / dt as f32, (h[n - 1].2 - h[n - 2].2) / dt as f32);
         Some(((pick(fit.0, last.0), pick(fit.1, last.1)), dt))
     }
 
@@ -870,6 +872,65 @@ impl Glide {
             first = p[0].0;
         }
         ((last.0 - first) as f32 / 500_000.0).clamp(0.0, 1.0)
+    }
+
+    /// 先読みへ跳ぶ（`leap`）に使う最近の速さ（px/秒）と、測った長さ（秒）。位置は 1 px 単位でしか見えないので、1 コマの差
+    /// だけでは ±60 px/秒 揺れる: 当てはめの速さを元に、30 ms 以上前の点（無ければ、いちばん古い点）からと、直前の点からの
+    /// 動きに丸めの分を足しても届かないときだけ、届く所まで下げる（減速にはすぐ効き、等速では揺れない）。
+    /// 向きが違えば 0（折り返し）
+    fn recent(&self) -> Option<((f32, f32), f32)> {
+        let fit = self.fit()?;
+        let (new, old) = self.hist[..self.hist_n].split_last()?;
+        let from = old.iter().rfind(|p| new.0 - p.0 >= 300_000).or(old.first())?;
+        let prev = old.last()?;
+        let (s, step) = ((new.0 - from.0) as f32 / 1e7, (new.0 - prev.0) as f32 / 1e7);
+        let one = |f: f32, d: f32, last: f32| {
+            if f * d <= 0.0 || f * last <= 0.0 {
+                return 0.0;
+            }
+            // 直前の 1 コマは短く、丸めの誤差が速さに大きく出るので、いちばん悪いとき（1 px）まで見込む
+            f.signum() * f.abs().min((d.abs() + ROUNDING_PX) / s).min((last.abs() + 2.0 * ROUNDING_PX) / step)
+        };
+        (step > 0.0).then(|| {
+            ((one(fit.0, new.1 - from.1, new.1 - prev.1), one(fit.1, new.2 - from.2, new.2 - prev.2)), s)
+        })
+    }
+
+    /// 1 px 未満の位置: 動きの当てはめが言う最後の点の位置と、見えた（1 px 単位の）位置との差。丸めで説明できる差だけ
+    fn fraction(&self) -> (f32, f32) {
+        let h = &self.hist[..self.hist_n];
+        let Some(v) = self.fit().filter(|_| h.len() >= 4) else { return (0.0, 0.0) };
+        let new = h[h.len() - 1];
+        let one = |v: f32, p: fn(&(i64, f32, f32)) -> f32| {
+            let line = h.iter().map(|q| p(q) + v * (new.0 - q.0) as f32 / 1e7).sum::<f32>() / h.len() as f32;
+            let d = line - p(&new);
+            if d.abs() <= 1.0 { d.clamp(-0.5, 0.5) } else { 0.0 }
+        };
+        (one(v.0, |p| p.1), one(v.1, |p| p.2))
+    }
+
+    /// 遅くなっているとき、`ahead` 秒先までに進む長さが、最近の速さのまま進むときの何倍か（0〜1。軸ごと）。遅くなって
+    /// いなければ 1。先読みの効き具合を、減速の度合いに合わせてなだらかに変える
+    fn slowing(&self, ahead: f64) -> (f32, f32) {
+        let h = &self.hist[..self.hist_n];
+        let (Some(fit), Some((last, s))) = (self.fit(), self.recent()) else { return (1.0, 1.0) };
+        // 当てはめの速さと最近の速さが、それぞれ真ん中の時刻の速さだとみなしたときの、時刻の差
+        let apart = ((h[h.len() - 1].0 - h[0].0) as f32 / 1e7 - s) / 2.0;
+        if h.len() < 4 || apart < 0.004 {
+            return (1.0, 1.0);
+        }
+        let ahead = ahead as f32;
+        let one = |f: f32, l: f32| {
+            if l * f <= 0.0 || l.abs() >= f.abs() {
+                return 1.0;
+            }
+            let slow = (f.abs() - l.abs()) / apart;
+            // 最近の速さは `s` の真ん中の速さなので、いまの速さはもっと遅い。止まるまで（`ahead` まで）に進む長さ
+            let now = (l.abs() - slow * s / 2.0).max(0.0);
+            let t = ahead.min(now / slow);
+            ((now * t - slow * t * t / 2.0) / (l.abs() * ahead)).clamp(0.0, 1.0)
+        };
+        (one(fit.0, last.0), one(fit.1, last.1))
     }
 
     /// 覚えた位置の、撮った時刻に対する一次の当てはめの傾き（px/秒）。2 点・8 ms に満たなければ None。
@@ -983,8 +1044,8 @@ const LEAP_BACK_S: f64 = 0.09;
 fn leap_curve(from: f32, led: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32) -> Curve {
     let lead = |t: f64| (v * (h + t) as f32).clamp(-cap, cap);
     let capped = if v.abs() > 1e-3 { (cap / v.abs()) as f64 - h } else { f64::INFINITY };
-    let start = to + lead(0.0);
-    let off = from - start;
+    let path = to + lead(0.0);
+    let off = from - path;
     let off = if off.abs() <= LEAP_SMALL_PX {
         off
     } else if off * led > 0.0 {
@@ -998,7 +1059,7 @@ fn leap_curve(from: f32, led: f32, to: f32, v: f32, h: f64, coast: f64, cap: f32
     let last = to + lead(t1);
     let mut c = Curve::default();
     if t1 > 0.0 {
-        c.push(0.0, start + off, (last - start - off) / t1 as f32, 0.0);
+        c.push(0.0, path + off, (last - path - off) / t1 as f32, 0.0);
     }
     c.hermite(t1, last, 0.0, to, 0.0, LEAP_BACK_S);
     c.end = t1 + LEAP_BACK_S;
@@ -1035,7 +1096,7 @@ fn apply_glide(dcomp: &IDCompositionDesktopDevice, vs: &[&IDCompositionVisual2],
     Ok(())
 }
 
-/// `vs`（同じ位置で動く visual: 訳の和文と地など）を行き先 `to`（親からの相対）へ動かす。1 回のずれは `step`、
+/// `vs`（同じ位置で動く visual: 訳の和文と地など）を行き先 `to`（親からの相対）へ動かす。
 /// `at` はその位置を見た絵を撮った時刻（100 ns。分からなければ 0）、`until_next` は次に画面を合成するまでの秒。
 /// Commit は呼び出し側。
 #[allow(clippy::too_many_arguments)]
@@ -1044,13 +1105,12 @@ fn glide(
     vs: &[&IDCompositionVisual2],
     g: &mut Glide,
     to: (f32, f32),
-    step: (f32, f32),
     scale: f32,
     at: i64,
     until_next: f64,
 ) -> Result<()> {
     let age = if at > 0 { ((crate::lag::now_100ns() - at) as f64 / 1e7).max(0.0) } else { 0.0 };
-    *g = toward(g, crate::panel::options().motion, Instant::now(), to, step, scale, (at, age), until_next);
+    *g = toward(g, crate::panel::options().motion, Instant::now(), to, scale, (at, age), until_next);
     apply_glide(dcomp, vs, g)
 }
 
@@ -1062,7 +1122,6 @@ fn toward(
     motion: Motion,
     now: Instant,
     to: (f32, f32),
-    step: (f32, f32),
     scale: f32,
     (at, age): (i64, f64),
     until_next: f64,
@@ -1075,7 +1134,8 @@ fn toward(
     let gap = g.last.map(|l| now.duration_since(l).as_secs_f64());
     let going = gap.is_some_and(|s| s < GLIDE_GAP_S);
     let mut next = Glide { t0: Some(now), to, last: Some(now), ..Default::default() };
-    if going {
+    // 止まったと見たあと（`settled`。`last` が無い）も覚えている: 取り違えだったら、同じ速さで続ける（古い物は `remember` が捨てる）
+    if going || g.last.is_none() {
         (next.hist, next.hist_n) = (g.hist, g.hist_n);
     }
     if motion.by_capture_time() && at > 0 {
@@ -1091,10 +1151,15 @@ fn toward(
                 next.y = flow_curve(from.1, speed.1, to.1, v.1, h, coast, cap);
                 return next;
             }
-            if motion == Motion::Leap {
+            if let (Motion::Leap, Some((v, _))) = (motion, next.recent()) {
+                let v = (v.0 * next.lead_gain(v.0, |p| p.1), v.1 * next.lead_gain(v.1, |p| p.2));
                 let (coast, cap) = (gap.clamp(0.008, 0.05), GLIDE_LEAD_PX * s);
-                next.x = leap_curve(from.0, from.0 - g.to.0, to.0, v.0, h, coast, cap);
-                next.y = leap_curve(from.1, from.1 - g.to.1, to.1, v.1, h, coast, cap);
+                // 減速に合わせて先読みを弱め、位置は 1 px 未満まで見込む
+                let slow = next.slowing(h + coast);
+                let sub = next.fraction();
+                next.x = leap_curve(from.0, from.0 - g.to.0, to.0 + sub.0, v.0 * slow.0, h, coast, cap);
+                next.y = leap_curve(from.1, from.1 - g.to.1, to.1 + sub.1, v.1 * slow.1, h, coast, cap);
+                (next.x.last, next.y.last) = to;
                 return next;
             }
             // 先読み: 次の絵が届くはずの頃まで進む（届かなければ、そこで待つ）。やわらか: 画面に出るまでの分だけ先に
@@ -1124,24 +1189,6 @@ fn toward(
         return next;
     }
     let dur = if going { gap.unwrap_or(0.0).clamp(GLIDE_MIN_S, GLIDE_MAX_S) } else { 0.06 };
-    if motion == Motion::PredictOld && going {
-        // 前の作りの先読み: 同じ速さで、つなぐ時間の 8 割ぶん先へ（上限あり）進み、同じだけとどまって、届かなければ戻る
-        let cap = GLIDE_LEAD_PX * scale.max(1.0);
-        let lead = |d: f32| (d / gap.unwrap_or(1.0).max(1e-3) as f32 * (0.8 * dur) as f32).clamp(-cap, cap);
-        for (c, a, b, d) in [(&mut next.x, from.0, to.0, step.0), (&mut next.y, from.1, to.1, step.1)] {
-            let ahead = b + lead(d);
-            c.push(0.0, a, (ahead - a) / dur as f32, 0.0);
-            if ahead == b {
-                c.end = dur;
-            } else {
-                c.push(dur, ahead, 0.0, 0.0);
-                c.ease(2.0 * dur, ahead, b, GLIDE_BACK_S);
-                c.end = 2.0 * dur + GLIDE_BACK_S;
-            }
-            c.last = b;
-        }
-        return next;
-    }
     // なめらか（先読みの速さがまだ分からないときも）: 前の位置から行き先へ、前にずらしてからの時間でつなぐ
     for (c, a, b) in [(&mut next.x, from.0, to.0), (&mut next.y, from.1, to.1)] {
         c.push(0.0, a, (b - a) / dur as f32, 0.0);
@@ -1169,9 +1216,9 @@ fn settled(g: &Glide, motion: Motion, now: Instant) -> Glide {
     let to = g.to;
     if (from.0 - to.0).abs() < 0.5 && (from.1 - to.1).abs() < 0.5 {
         // 目標を通過する瞬間かもしれない。DComp に残っている将来の移動も取り消す。
-        return Glide::rest(to);
+        return Glide { hist: g.hist, hist_n: g.hist_n, ..Glide::rest(to) };
     }
-    let mut next = Glide { t0: Some(now), to, ..Default::default() };
+    let mut next = Glide { t0: Some(now), to, hist: g.hist, hist_n: g.hist_n, ..Default::default() };
     if motion == Motion::Leap {
         (next.x, next.y) = (leap_back(from.0, to.0), leap_back(from.1, to.1));
         return next;
@@ -1694,8 +1741,7 @@ impl State {
                             } else {
                                 let ground = b.layers.as_ref().map(|l| &l.ground);
                                 let vs: Vec<&IDCompositionVisual2> = std::iter::once(&b.visual).chain(ground).collect();
-                                let step = (dx as f32, dy as f32);
-                                let _ = glide(&self.gfx.dcomp, &vs, &mut b.glide, to, step, scale, at, until_next);
+                                let _ = glide(&self.gfx.dcomp, &vs, &mut b.glide, to, scale, at, until_next);
                                 let g = b.glide;
                                 log_motion(MotionEvent::Glide { t: crate::lag::now_100ns(), key, x: g.x, y: g.y });
                             }
@@ -1766,7 +1812,7 @@ impl State {
         c.oy += dy;
         let to = (c.ox as f32, c.oy as f32);
         let vs = [&c.normal.grounds, &c.normal.texts, &c.top.grounds, &c.top.texts];
-        let _ = glide(&self.gfx.dcomp, &vs, &mut c.glide, to, (dx as f32, dy as f32), scale, at, until_next);
+        let _ = glide(&self.gfx.dcomp, &vs, &mut c.glide, to, scale, at, until_next);
         let g = c.glide;
         log_motion(MotionEvent::Container { t: crate::lag::now_100ns(), id, x: g.x, y: g.y });
         for b in self.blocks.values_mut().filter(|b| b.container == id) {
@@ -2540,7 +2586,9 @@ mod tests {
         };
         let (t0, frame) = (Instant::now(), 1.0 / 60.0);
         let at = |t: f64| t0 + std::time::Duration::from_secs_f64(t);
+        // 訳の動きと、置き直した時刻・画面に出始める合成の時刻。前の物は、次の合成まで出ている
         let mut g = Glide::rest((0.0, src(0.0).round()));
+        let (mut shown_g, mut waiting) = ((g, 0.0, 0.0), None);
         let (mut next, mut seen) = (lag + 0.05, src(0.0).round());
         let mut tr = crate::follow_score::Track { step_s: 1.0 / 240.0, per_frame: 4, src: vec![], ovl: vec![], aim: vec![] };
         for k in 0..(secs * 240.0) as usize {
@@ -2551,18 +2599,21 @@ mod tests {
                 let y = src(shot).round();
                 let until = frame - (next % frame);
                 g = if y != seen {
-                    let step = (0.0, y - seen);
-                    toward(&g, motion, at(next), (0.0, y), step, 1.0, (10_000_000 + (shot * 1e7) as i64, next - shot), until)
+                    toward(&g, motion, at(next), (0.0, y), 1.0, (10_000_000 + (shot * 1e7) as i64, next - shot), until)
                 } else {
                     settled(&g, motion, at(next))
                 };
+                waiting = Some((g, next, next + until));
                 seen = y;
                 next += gap.0 + (gap.1 - gap.0) * rand();
             }
             // 画面に出ているのは、いまのコマの始めの位置
             let shown = (t / frame).floor() * frame;
             tr.src.push((0.0, src(shown).round()));
-            tr.ovl.push(Some(g.at(at(shown.max(0.0)))));
+            if let Some(w) = waiting.filter(|w| w.2 <= shown + 1e-6) {
+                (shown_g, waiting) = (w, None);
+            }
+            tr.ovl.push(Some(shown_g.0.at(at(shown_g.1 + (shown - shown_g.2).max(0.0)))));
             tr.aim.push(Some(g.to));
         }
         tr
@@ -2574,8 +2625,9 @@ mod tests {
     fn motion_table() {
         let motions = [Motion::Jump, Motion::Leap, Motion::Flow, Motion::Predict];
         for profile in ["triangle", "wheel", "jerky"] {
-            for (name, gap) in [("35-80", (0.035, 0.080)), ("16-20", (0.016, 0.020))] {
+            for (name, gap, lag) in [("毎コマ", (0.0166, 0.0168), 0.010), ("1枚抜け", (0.0166, 0.0334), 0.010), ("50-67", (0.050, 0.067), 0.012)] {
                 for m in motions {
+                    let mut jerk = vec![];
                     let (mut diff, mut jud, mut stops, mut back) = (vec![], vec![], vec![], vec![]);
                     for seed in 1..=20u64 {
                         let path = crate::selftest::scroll_path(profile, 160.0, seed, 13.0);
@@ -2583,11 +2635,12 @@ mod tests {
                             Some(p) => p[((t * 1000.0) as usize).min(p.len() - 1)],
                             None => crate::selftest::scroll_y(t, 160.0) as f32,
                         };
-                        let tr = simulate(m, &src, 12.0, gap, 0.035, seed);
+                        let tr = simulate(m, &src, 12.0, gap, lag, seed);
                         let y: Vec<(f32, f32)> = tr.src.iter().zip(&tr.ovl).map(|(s, o)| (s.1, o.unwrap().1)).collect();
                         for w in y.windows(5).step_by(4) {
                             let (ds, d) = (w[4].0 - w[0].0, w[4].1 - w[0].1);
                             diff.push((w[4].1 - w[4].0).abs());
+                            jerk.push((d - ds).abs());
                             // 字と逆へ、1 コマに動いた量
                             back.push(if ds * d < 0.0 { d.abs() } else { 0.0 });
                         }
@@ -2600,8 +2653,8 @@ mod tests {
                     };
                     let n = stops.len().max(1) as f32;
                     println!(
-                        "{profile:8} {name} {:8} 差 p50 {:4.1} p90 {:5.1} | 揺れ p50 {:3.0}% p90 {:3.0}% | 逆戻り p99 {:4.1} 最大 {:4.1} | 止まり: 行き過ぎ {:4.1} 行き来 {:.1} 戻る速さ {:4.0} 落ち着く {:3.0} ms",
-                        m.name(), q(&mut diff, 0.5), q(&mut diff, 0.9), q(&mut jud, 0.5) * 100.0, q(&mut jud, 0.9) * 100.0,
+                        "{profile:8} {name} {:8} がく p90 {:4.1} p99 {:4.1} 最大 {:4.1} | 差 p50 {:4.1} p90 {:5.1} | 揺れ p50 {:3.0}% p90 {:3.0}% | 逆戻り p99 {:4.1} 最大 {:4.1} | 止まり: 行き過ぎ {:4.1} 行き来 {:.1} 戻る速さ {:4.0} 落ち着く {:3.0} ms",
+                        m.name(), q(&mut jerk, 0.9), q(&mut jerk, 0.99), q(&mut jerk, 1.0), q(&mut diff, 0.5), q(&mut diff, 0.9), q(&mut jud, 0.5) * 100.0, q(&mut jud, 0.9) * 100.0,
                         q(&mut back, 0.99), q(&mut back, 1.0),
                         stops.iter().map(|s| s.overshoot).sum::<f32>() / n,
                         stops.iter().map(|s| s.reversals as f32).sum::<f32>() / n,
@@ -2695,6 +2748,72 @@ mod tests {
         }
         // 大きなずれは 60 ms までに戻る（遅れて見えない）
         assert_eq!(leap_back(112.0, 100.0).at(0.0601), 100.0);
+    }
+
+    /// 60 Hz で毎コマ見た字（位置は 1 px 単位）に、`leap` で付いていく。返すのは、コマごとの（字の本当の位置, 訳の位置）
+    fn chase(y: impl Fn(f64) -> f64, frames: i32) -> Vec<(f32, f32)> {
+        let (t0, frame) = (Instant::now(), 1.0 / 60.0);
+        let at = |s: f64| t0 + std::time::Duration::from_secs_f64(1.0 + s);
+        let mut g = Glide::rest((0.0, y(0.0).round() as f32));
+        let (mut out, mut moved) = (Vec::new(), 0.0);
+        for k in 1..frames {
+            // 撮って 5 ms で置き直し、次の合成（1 コマ後）で画面に出る。DComp の動きはその合成で始まる
+            let (t, seen) = (k as f64 * frame, y(k as f64 * frame).round() as f32);
+            if seen != g.to.1 {
+                g = toward(&g, Motion::Leap, at(t + 0.005), (0.0, seen), 1.0, (10_000_000 + (t * 1e7) as i64, 0.005), frame - 0.005);
+                moved = t;
+            } else if t - moved > 1.25 * frame {
+                // 来るはずの動きが来ない: 止まったとみなす（`Pace::stopped_in_frame`）
+                g = settled(&g, Motion::Leap, at(t + 0.005));
+            }
+            out.push((y(t + frame) as f32, g.at(at(t + 0.005)).1));
+        }
+        out
+    }
+
+    /// 位置は 1 px 単位でしか見えないが、同じ速さで動く字には、同じ速さで付いていく（1 コマの差だけで速さを測ると、
+    /// 2 px・3 px と交互に見えるたびに揺れる）
+    #[test]
+    fn a_leap_follows_steady_text_steadily() {
+        for v in [40.0, 160.0, 230.0] {
+            let seen = chase(|t| v * t, 40);
+            let steady = &seen[12..];
+            let step = v as f32 / 60.0;
+            let worst = steady.windows(2).map(|w| (w[1].1 - w[0].1 - step).abs()).fold(0.0, f32::max);
+            assert!(worst < 0.9, "{v} px/秒: 1 コマの進みの乱れ {worst}");
+            let far = steady.iter().map(|(y, o)| (o - y).abs()).fold(0.0, f32::max);
+            assert!(far < 1.2, "{v} px/秒: 字との差 {far}");
+        }
+    }
+
+    /// 減速している字は、いまの速さのままは進まない（ホイールの 1 段。止まりぎわに行き過ぎて戻ると、行き来に見える）
+    #[test]
+    fn a_leap_leads_slowing_text_less() {
+        let seen = chase(|t| 200.0 * (1.0 - (-t / 0.07).exp()), 30);
+        let past = seen[4..].iter().map(|(y, o)| o - y).fold(f32::MIN, f32::max);
+        // 減速を見込まなければ 9 px 近く出る。1 px 単位の位置からは、終わりの数 px は見分けられない
+        assert!(past < 5.0, "字より先に出た量 {past}");
+    }
+
+    /// 描くのが 1 コマ抜けただけの字を、止まったと取り違えても、速さを忘れずに先読みの道へ戻る（忘れると、見えた位置まで
+    /// 下がってから先読みをやり直すので、引っかかって見える）
+    #[test]
+    fn a_leap_stopped_by_mistake_goes_on_from_its_speed() {
+        for d in [-1.0f32, 1.0] {
+            let (t0, v) = (Instant::now(), 240.0 * d);
+            let at = |k: i32| t0 + std::time::Duration::from_micros(16_667 * k as u64);
+            let shot = |k: i32| 10_000_000 + 166_667 * k as i64;
+            let y = |k: i32| v * k as f32 / 60.0;
+            let mut g = Glide::rest((0.0, 0.0));
+            for k in 1..=8 {
+                g = toward(&g, Motion::Leap, at(k), (0.0, y(k)), 1.0, (shot(k), 0.01), 0.01);
+            }
+            // 9 コマ目は描かれず、止まったと見た。10 コマ目で、2 コマ分動いた
+            g = settled(&g, Motion::Leap, at(9));
+            g = toward(&g, Motion::Leap, at(10), (0.0, y(10)), 1.0, (shot(10), 0.01), 0.01);
+            let ahead = (g.at(at(10)).1 - y(10)) * d;
+            assert!(ahead > 240.0 * 0.02 * 0.8, "見えた位置より、画面に出るまでの分だけ先: {ahead}");
+        }
     }
 
     /// 「止まっている」と続けて分かっても、戻りを始めからやり直さない（16 ms おきに届くと、落ち着くまで 0.3 秒かかった）

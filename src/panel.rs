@@ -280,8 +280,6 @@ pub enum Motion {
     /// 先読み・やわらか: 画面に出るまでの分だけ先に置き、それ以上は進まない（先読みは少なめ・2 回の合成でつなぐ。
     /// 行き過ぎにくく、がくつきにくい。少し遅れる）
     PredictSoft,
-    /// 先読み（前の作り）: 届いた間隔で速さを測り、つなぐ時間の 8 割ぶん先まで進んで、届かなければ戻る
-    PredictOld,
     /// 先読み・流れるように: 先読みと同じ見立てで、位置だけでなく速さもつないで乗り換える（新しい位置が届くたびに
     /// 向きを急に変えない。止まるときも、速さを落としながら実際の位置へ寄る）。がくつきがいちばん少ない
     Flow,
@@ -293,11 +291,10 @@ pub enum Motion {
 }
 
 impl Motion {
-    pub const ALL: [Motion; 7] = [
+    pub const ALL: [Motion; 6] = [
         Motion::Smooth,
         Motion::Predict,
         Motion::PredictSoft,
-        Motion::PredictOld,
         Motion::Flow,
         Motion::Jump,
         Motion::Leap,
@@ -309,7 +306,6 @@ impl Motion {
             Motion::Smooth => "smooth",
             Motion::Predict => "predict",
             Motion::PredictSoft => "predict_soft",
-            Motion::PredictOld => "predict_old",
             Motion::Flow => "flow",
             Motion::Jump => "jump",
             Motion::Leap => "leap",
@@ -317,6 +313,8 @@ impl Motion {
     }
 
     pub fn from_name(s: &str) -> Option<Motion> {
+        // 前の作りの先読み（`predict_old`）は 2026-12-31 に外した。選んでいた設定は、今の先読みとして読む
+        let s = if s == "predict_old" { "predict" } else { s };
         Motion::ALL.into_iter().find(|m| m.name() == s)
     }
 
@@ -1062,5 +1060,13 @@ mod tests {
         assert!(options_from(Some(&json!({"peek": true}))).peek);
         assert!(!options_from(Some(&json!({"peek": false}))).peek);
         assert!(!d.match_original_size);
+    }
+
+    #[test]
+    fn a_dropped_motion_name_reads_as_its_successor() {
+        // 前の作りの先読みは外した。選んでいた人の設定は、今の先読みとして読む（標準に落とさない）
+        assert_eq!(options_from(Some(&json!({"motion": "predict_old"}))).motion, Motion::Predict);
+        assert!(Motion::ALL.iter().all(|m| Motion::from_name(m.name()) == Some(*m) && m.name() != "predict_old"));
+        assert_eq!(options_from(Some(&json!({"motion": "bogus"}))).motion, Motion::Smooth);
     }
 }

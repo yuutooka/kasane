@@ -41,7 +41,10 @@ public static class Bind
     }
 
     /// <summary>いくつかから 1 つ選ぶ項目（ComboBox）。知らない値は標準として見せる（本体と同じ読み方）。</summary>
-    public static void Choice(Selector box, string key, string[] values, string fallback, bool fit = false)
+    /// <param name="renamed">無くした値と、その代わりの値（本体と同じ読み替え。設定のファイルに古い値が残っていても、
+    /// 実際に使われる物を見せる）</param>
+    public static void Choice(Selector box, string key, string[] values, string fallback, bool fit = false,
+        (string Old, string New)? renamed = null)
     {
         box.SelectionChanged += (_, _) =>
         {
@@ -51,6 +54,7 @@ public static class Bind
         Live.Changed += () =>
         {
             var value = Live.Str(fit ? Live.FitView() : Live.Settings, key, fallback);
+            if (renamed is { } r && value == r.Old) value = r.New;
             var i = Array.IndexOf(values, value);
             if (i < 0) i = Array.IndexOf(values, fallback);
             if (box.SelectedIndex != i) box.SelectedIndex = i;

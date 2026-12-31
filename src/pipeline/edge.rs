@@ -57,7 +57,7 @@ pub(super) fn settle(feeder: &Feeder, s: &mut Placement, frame: Rect, bounds: Re
 pub(super) fn carry(
     feeder: &Feeder,
     placements: &mut [Placement],
-    moved_now: &mut Vec<Moving>,
+    moved_now: &mut Vec<(Moving, f32)>,
     seen: &Seen,
     frame: Rect,
     bounds: Rect,
@@ -101,7 +101,7 @@ pub(super) fn carry(
             trace::record(app, fno, Stage::Motion, code, s.id, &s.text, Some(s.rel), format!("dx={dx} dy={dy} edge"));
             carry_by(s, dx, dy);
             if !s.paused {
-                moved_now.push(Moving::Key(s.id));
+                moved_now.push((Moving::Key(s.id), (dx as f32).hypot(dy as f32)));
             }
             settle(feeder, s, frame, bounds, app, fno);
         }

@@ -106,6 +106,7 @@ public sealed partial class NeoWindow : Window
             Children = { _page, bar },
         };
         Content = new Canvas { Background = new SolidColorBrush(Neo.GroundColor), Children = { _root } };
+        Services.WindowGround.Paint(this, () => Neo.GroundColor);
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(bar);
         bar.SizeChanged += (_, _) => Reach();
