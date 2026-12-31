@@ -58,7 +58,7 @@ jobs:
         run: ./tools/test-panel.ps1
       - name: 組み立て
         run: ./tools/dist/preview/build.ps1 -Tag $env:TAG -Wix $env:WIX_VERSION -WixEula $env:WIX_EULA
-      - name: 入れる・更新する・消す・もう片方で止まる
+      - name: インストール・更新・形式の切り替え・削除
         run: ./tools/dist/preview/test-install.ps1 -Tag $env:TAG
       - name: どのコミットから作ったかの証明
         # 公開のリポジトリなら、どの契約でも使える（非公開では、契約によって使えない）

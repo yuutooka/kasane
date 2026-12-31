@@ -3,7 +3,7 @@
   Scope は perUserOrMachine: 標準はユーザーごと（ALLUSERS=2・MSIINSTALLPERUSER=1）で、管理者の許可は要らない。
   そのとき ProgramFiles64Folder は %LOCALAPPDATA%\Programs に振り替わる（Single Package Authoring）。
   黙って入れる: msiexec /i kasane.msi /qn  消す: msiexec /x kasane.msi /qn
-  MSI の古い版があれば上書きで更新し、setup.exe で入れた kasane（同じ場所に入る）があれば、入れる前に止める。
+  MSI の古い版があれば上書きで更新し、setup.exe 版は旧版を削除してから入れる。
   英語の OCR の確かめはしない（パネルと kasane check で知らせる）。設定・翻訳メモリ（%USERPROFILE%\.kasane）は残す。
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
@@ -13,14 +13,14 @@
     <!-- 番号が同じ版どうしでも入れ替える（プレリリースは、番号を変えずに出し直すことがある） -->
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="新しい版の kasane が入っています。" />
 
-    <!-- setup.exe（kasane.iss の AppId）が書くアンインストールの登録 -->
-    <Property Id="KASANESETUP" Secure="yes">
-      <RegistrySearch Id="KasaneSetupUser" Root="HKCU" Name="UninstallString" Type="raw"
-                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F0B7A52-3C1E-4D8B-9A47-2E5C0B1D8F63}_is1" />
-      <RegistrySearch Id="KasaneSetupMachine" Root="HKLM" Name="UninstallString" Type="raw"
-                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F0B7A52-3C1E-4D8B-9A47-2E5C0B1D8F63}_is1" />
-    </Property>
-    <Launch Condition="Installed OR NOT KASANESETUP" Message="先に今の kasane をアンインストールしてください。設定は残ります。" />
+    <!-- 更新の前に旧版を確かめる。修復・削除や、旧 MSI の自動削除では実行しない。
+         Inno の削除はファイルの有無を Windows Installer が判定する前に済ませる。 -->
+    <Binary Id="UpdateDll" SourceFile="$(UpdateDll)" />
+    <CustomAction Id="PrepareKasane" BinaryRef="UpdateDll" DllEntry="KasaneMsi" Execute="immediate" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="PrepareKasane" Before="CostInitialize"
+              Condition="NOT Installed AND NOT REMOVE AND NOT WIX_DOWNGRADE_DETECTED" />
+    </InstallExecuteSequence>
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
@@ -33,6 +33,8 @@
 
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenu">
+        <!-- 形式切り替え前からあったフォルダーも、空なら削除する。 -->
+        <RemoveFolder Id="EmptyInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
         <Shortcut Id="KasaneShortcut" Name="kasane" Description="画面の英語に日本語訳を重ねる"
                   Target="[INSTALLFOLDER]panel\kasane-panel.exe" Arguments="--start"
                   WorkingDirectory="INSTALLFOLDER" />

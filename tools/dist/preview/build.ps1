@@ -37,6 +37,9 @@ $previousCommit = $env:KASANE_DIST_COMMIT
 try {
     $env:KASANE_DIST_COMMIT = $commit
     cargo build --locked --release --bin kasane --target-dir "$out\cargo"
+    cargo test --locked --release --manifest-path "$dist\update\Cargo.toml" --target-dir "$out\cargo"
+    cargo build --locked --release --manifest-path "$dist\update\Cargo.toml" --target-dir "$out\cargo"
+    $updateDll = "$out\cargo\release\kasane_update.dll"
 } finally {
     $env:KASANE_DIST_COMMIT = $previousCommit
 }
@@ -89,7 +92,7 @@ Set-Content "$oldStage\panel\old-only.txt" 'old'
 Step 'setup.exe'
 $iscc = (Get-Command ISCC.exe).Source
 function Setup([string]$v, [string]$from, [string]$to, [string]$name) {
-    & $iscc /Q "/DAppVersion=$v" "/DCommit=$commit" "/DStageDir=$from" "/DOutputDir=$to" "/DOutputName=$name" "$dist\kasane.iss"
+    & $iscc /Q "/DAppVersion=$v" "/DCommit=$commit" "/DStageDir=$from" "/DUpdateDll=$updateDll" "/DOutputDir=$to" "/DOutputName=$name" "$dist\kasane.iss"
 }
 Setup $version $stage $out "kasane-$Tag-setup"
 $oldVersions | ForEach-Object { Setup $_ $oldStage $old "setup-$_" }
@@ -100,7 +103,7 @@ if ($Wix) {
     dotnet tool install wix --version $Wix --tool-path "$out\wix"
     $eula = if ($WixEula) { '-acceptEula', $WixEula } else { @() }
     function Msi([string]$v, [string]$from, [string]$to) {
-        & "$out\wix\wix.exe" build @eula "$dist\kasane.wxs" -arch x64 -d "StageDir=$from" -d "Version=$v" -pdbtype none -o $to
+        & "$out\wix\wix.exe" build @eula "$dist\kasane.wxs" -arch x64 -d "StageDir=$from" -d "UpdateDll=$updateDll" -d "Version=$v" -pdbtype none -o $to
     }
     Msi $version $stage "$out\kasane-$Tag.msi"
     $oldVersions | ForEach-Object { Msi $_ $oldStage "$old\kasane-$_.msi" }

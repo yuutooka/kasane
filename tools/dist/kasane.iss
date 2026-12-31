@@ -1,8 +1,8 @@
-; kasane のインストーラー（Inno Setup 7。6 でも通る書き方）。組み立ての build.ps1 が /D で中身の場所と版を渡す。
+; kasane のインストーラー（Inno Setup 7 x64）。組み立ての build.ps1 が /D で中身の場所と版を渡す。
 ;   ユーザーごとに入れる（管理者の許可は要らない）: %LOCALAPPDATA%\Programs\kasane
 ;   スタートメニューの「kasane」は操作パネルを開き、本体も起動する（--start）
 ;   設定・翻訳メモリ（%USERPROFILE%\.kasane）は入れる物ではないので、消すときも残す
-;   同じ setup.exe の古い版があれば上書きで更新し、MSI で入れた kasane（同じ場所に入る）があれば、入れる前に止める
+;   同じ setup.exe の古い版があれば上書きで更新し、MSI 版なら旧版を削除してから入れる
 ;   入れ終わりに英語の OCR を確かめ、無ければ入れるかを聞く（入れるときだけ管理者の許可）
 
 #ifndef AppVersion
@@ -14,8 +14,6 @@
 #ifndef StageDir
   #error StageDir を /DStageDir=... で渡す（build.ps1）
 #endif
-; MSI（kasane.wxs）の UpgradeCode と同じ値
-#define MsiUpgradeCode "{3B8C5D21-7A4E-4F0C-B6D2-91E8A3C47F10}"
 #ifndef OutputDir
   #define OutputDir "."
 #endif
@@ -24,6 +22,7 @@
 #endif
 
 [Setup]
+SetupArchitecture=x64
 ; AppId は変えない（変えると、前の版の上書き・アンインストールの登録が別の物になる）
 AppId={{6F0B7A52-3C1E-4D8B-9A47-2E5C0B1D8F63}
 AppName=kasane
@@ -44,7 +43,7 @@ UninstallDisplayName=kasane
 WizardStyle=modern
 Compression=lzma2/fast
 SolidCompression=yes
-; 前の版の kasane・パネルが動いていれば、写す前に止める（Restart Manager。下の StopKasane でも止める）
+; 更新の確認と終了は PrepareToInstall。ファイルがほかで使われているときは Restart Manager も使う。
 CloseApplications=yes
 RestartApplications=no
 
@@ -59,6 +58,7 @@ Name: "desktopicon"; Description: "デスクトップにアイコンを作る"; 
 Type: filesandordirs; Name: "{app}\panel"
 
 [Files]
+Source: "{#UpdateDll}"; DestName: "kasane_update.dll"; Flags: dontcopy
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
@@ -72,11 +72,19 @@ Filename: "{app}\panel\kasane-panel.exe"; Parameters: "--start"; Description: "k
 Type: dirifempty; Name: "{app}"
 
 [Code]
-function InitializeSetup(): Boolean;
+function KasaneSetup(Owner: HWND; Path, Target: String; Silent: Integer): Integer;
+  external 'KasaneSetup@files:kasane_update.dll stdcall setuponly';
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  Result := not IsMsiProductInstalled('{#MsiUpgradeCode}', 0);
-  if not Result then
-    SuppressibleMsgBox('先に今の kasane をアンインストールしてください。設定は残ります。', mbError, MB_OK, IDOK);
+  case KasaneSetup(WizardForm.Handle, ExpandConstant('{app}'), '{#AppVersion}', Ord(WizardSilent)) of
+    0: Result := '';
+    1: Result := '更新を取り消しました。';
+    2: Result := 'kasane の本体と操作パネルを終了してから、もう一度お試しください。';
+    3: Result := '以前の kasane を削除できませんでした。Windows の「インストールされているアプリ」を確認してください。';
+    4: Result := '以前の kasane の登録を確認できません。インストール先と種類を確認してください。';
+    else Result := '更新を中止しました。';
+  end;
 end;
 
 // インストール先の kasane.exe と kasane-panel.exe だけを止める。
@@ -108,12 +116,6 @@ begin
   except
     Log('kasane の止め方を調べられない: ' + GetExceptionMessage);
   end;
-end;
-
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  StopKasane();
-  Result := '';
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
