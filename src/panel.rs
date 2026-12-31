@@ -644,7 +644,7 @@ impl Default for Options {
             fit: Fit::default(),
             style: Style::InPlace,
             shape: Shape::Rect,
-            motion: Motion::Smooth,
+            motion: Motion::Leap,
             pending: true,
             pending_style: PendingStyle::Veil,
             pending_tone: crate::look::veil::ToneSetting::System,
@@ -1054,7 +1054,9 @@ mod tests {
     #[test]
     fn style_shape_and_motion_have_defaults() {
         let d = Options::default();
-        assert_eq!((d.style, d.shape, d.motion), (Style::InPlace, Shape::Rect, Motion::Smooth));
+        assert_eq!((d.style, d.shape, d.motion), (Style::InPlace, Shape::Rect, Motion::Leap));
+        // 選んだことのある人の「なめらか」は、そのまま
+        assert_eq!(options_from(Some(&json!({"motion": "smooth"}))).motion, Motion::Smooth);
         assert_eq!((d.mode, d.modes, d.peek), (Mode::Always, vec![Mode::Always, Mode::Off], false));
         assert!(!options_from(Some(&json!({}))).peek);
         assert!(options_from(Some(&json!({"peek": true}))).peek);
@@ -1067,6 +1069,6 @@ mod tests {
         // 前の作りの先読みは外した。選んでいた人の設定は、今の先読みとして読む（標準に落とさない）
         assert_eq!(options_from(Some(&json!({"motion": "predict_old"}))).motion, Motion::Predict);
         assert!(Motion::ALL.iter().all(|m| Motion::from_name(m.name()) == Some(*m) && m.name() != "predict_old"));
-        assert_eq!(options_from(Some(&json!({"motion": "bogus"}))).motion, Motion::Smooth);
+        assert_eq!(options_from(Some(&json!({"motion": "bogus"}))).motion, Motion::Leap);
     }
 }

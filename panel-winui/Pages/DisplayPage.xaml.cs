@@ -103,7 +103,7 @@ public sealed partial class DisplayPage : UserControl
         Live.Changed += ShowCycle;
 
         Bind.Choice(StyleChoice, "style", ["inplace", "note"], "inplace");
-        Bind.Choice(MotionChoice, "motion", MotionIds, "smooth", renamed: ("predict_old", "predict"));
+        Bind.Choice(MotionChoice, "motion", MotionIds, "leap", renamed: ("predict_old", "predict"));
         // 選んでいる付いていき方の説明を、行の説明に出す（どれも 1 行に収まる長さ）
         MotionChoice.SelectionChanged += (_, _) => ShowMotion();
         ShowMotion();
