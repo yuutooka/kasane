@@ -1,4 +1,4 @@
-; kasane のインストーラー（Inno Setup 7。6 でも通る書き方）。組み立ての build.ps1 が /D で中身の場所と版を渡す。
+; kasane のインストーラー（Inno Setup 7。6 でも通る書き方）。build.ps1 が、ステージングフォルダーとバージョンを /D で渡す。
 ;   ユーザーごとに入れる（管理者の許可は要らない）: %LOCALAPPDATA%\Programs\kasane
 ;   スタートメニューの「kasane」は操作パネルを開き、本体も起動する（--start）
 ;   設定・翻訳メモリ（%USERPROFILE%\.kasane）は入れる物ではないので、消すときも残す

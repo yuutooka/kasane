@@ -1,13 +1,13 @@
-"""公開する版の中身をそろえて、zip を作る。ふだんは build.ps1 が呼ぶ。
+"""配布パッケージの内容をステージングし、zip を作る。通常は build.ps1 から呼び出す。
 使い方（リポジトリの直下で）:
-  python -X utf8 tools/dist/preview/pack.py <作業フォルダー> <kasane.exe> <パネルの組み立て結果> <モデルなどを取った所> <zip の名前>
-できる物: <作業フォルダー>/stage/kasane（setup.exe・MSI の元）と、それに portable.txt を足した zip。"""
+  python -X utf8 tools/dist/preview/pack.py <作業フォルダー> <kasane.exe> <パネルのビルド出力> <モデルなどの取得先> <zip の名前>
+出力: <作業フォルダー>/stage/kasane（setup.exe・MSI の元）と、それに portable.txt を足した zip。"""
 import hashlib,json,os,re,shutil,subprocess,sys,zipfile
 from pathlib import Path
 out,exe,panel,src,name=*map(Path,sys.argv[1:5]),sys.argv[5]
 here=Path(__file__).resolve().parent;dist=here.parent
 st=out/'stage/kasane'
-assert not st.exists(),f'先に {st} を片付ける'
+assert not st.exists(),f'既に存在します: {st}'
 st.mkdir(parents=True)
 shutil.copyfile(exe,st/'kasane.exe');shutil.copytree(panel,st/'panel')
 for f in json.loads((here/'models.json').read_text(encoding='utf-8-sig'))['files']:
@@ -19,7 +19,7 @@ subprocess.run([sys.executable,'-X','utf8',str(dist/'licenses.py'),str(st/'licen
 files=sorted(p for p in st.rglob('*') if p.is_file())
 bad=[p for p in files if re.search(r'(?i)(^data$|\.jsonl$|settings\.json$|status\.json$|command\.json$|\.log$|\.pdb$|panel-winui\.json$)',p.name) or 'data' in p.relative_to(st).parts]
 assert not bad,bad
-# 名前と鍵が紛れていないか。照らす名前は、手元だけにある private-names.txt と、組み立てた人のユーザー名（CI の runneradmin は見ない）
+# 個人名と API キーの混入を検査する。照合する名前は、ローカルにだけ置く private-names.txt と、ビルドしたユーザー名（CI の runneradmin は対象外）
 names=dist/'private-names.txt'
 who=names.read_text(encoding='utf-8').split() if names.exists() else []
 local_user=os.environ.get('USERNAME') if not os.environ.get('GITHUB_ACTIONS') else None

@@ -1,6 +1,6 @@
-# preview-* のタグを付けたコミットから、公開する zip・setup.exe（・MSI）を作り、リリースの下書きに置く。
-# 公開はしない。下書きの中身を見た人が、GitHub の画面で「Publish release」を押す。
-# モデルは tools/dist/preview/models.json のリリース（models-*）に先に置いておく。
+# preview-* のタグを付けたコミットから、公開する zip・setup.exe（・MSI）を作り、ドラフトリリースに添付する。
+# 自動では公開しない。内容を確認してから、GitHub の画面で「Publish release」を押す。
+# モデルは、tools/dist/preview/models.json が指すリリース（models-*）に事前に登録しておく。
 name: release-preview
 
 on:
@@ -16,13 +16,13 @@ env:
   WIX_EULA: ""
 
 permissions:
-  contents: write # リリースの下書き
-  id-token: write # 証明の署名
-  attestations: write # 証明の保存
+  contents: write # ドラフトリリースの作成
+  id-token: write # attestation の署名
+  attestations: write # attestation の保存
 
 jobs:
   package:
-    name: 組み立てと確認（Windows）
+    name: ビルドと検証（Windows）
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
@@ -54,19 +54,19 @@ jobs:
           $innoDir >> $env:GITHUB_PATH
       - name: 単体テスト
         run: cargo test --locked --release --bin kasane
-      - name: パネルの開閉・表示モード・終了
+      - name: 操作パネルの回帰テスト
         run: ./tools/test-panel.ps1
-      - name: 組み立て
+      - name: 配布パッケージのビルド
         run: ./tools/dist/preview/build.ps1 -Tag $env:TAG -Wix $env:WIX_VERSION -WixEula $env:WIX_EULA
-      - name: 入れる・更新する・消す・もう片方で止まる
+      - name: インストーラーのテスト（新規・更新・削除・競合）
         run: ./tools/dist/preview/test-install.ps1 -Tag $env:TAG
-      - name: どのコミットから作ったかの証明
+      - name: ビルド来歴の証明（attestation）
         # 公開のリポジトリなら、どの契約でも使える（非公開では、契約によって使えない）
         if: ${{ !github.event.repository.private }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: target/preview/kasane-preview-*
-      - name: リリースの下書き
+      - name: ドラフトリリースの作成
         run: |
           $files = @(Get-ChildItem target/preview -File -Filter 'kasane-preview-*') + @(Get-Item target/preview/SHA256SUMS.txt)
           $notes = (Get-Content tools/dist/preview/release-notes.md -Raw).Replace('{タグ}', $env:TAG).Replace('{リポジトリ}', $env:GH_REPO)

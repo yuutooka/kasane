@@ -26,7 +26,7 @@
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="kasane">
-        <!-- 配る中身（build.ps1 がそろえた stage\kasane）を全部 -->
+        <!-- build.ps1 がステージングした stage\kasane の全ファイル -->
         <Files Include="$(StageDir)\**" />
       </Directory>
     </StandardDirectory>

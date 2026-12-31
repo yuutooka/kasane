@@ -1,6 +1,6 @@
-"""zip に入れる licenses フォルダーを、手元のパッケージの原文から作る。
-使い方: python -X utf8 tools/dist/licenses.py <出力> <パネルの組み立て結果> <ONNX Runtime の LICENSE がある所>   （リポジトリの直下で）
-パネルの .NET の版は、組み立て結果の kasane-panel.runtimeconfig.json から読む。
+"""配布パッケージの licenses フォルダーを、ローカルのパッケージに含まれる原文から作る。
+使い方: python -X utf8 tools/dist/licenses.py <出力> <パネルのビルド出力> <ONNX Runtime の LICENSE があるフォルダー>   （リポジトリの直下で）
+.NET のバージョンは、ビルド出力の kasane-panel.runtimeconfig.json から読む。
 DirectML の文（Microsoft.AI.DirectML 1.15.4）は、パッケージが 200 MB あるので、リポジトリに置いた物を写す。"""
 import json,os,re,shutil,subprocess,sys
 from pathlib import Path
@@ -36,4 +36,4 @@ o+=[f'{a}: {b}' for a,b in crates]
 o+=['','選べる物は MIT（無ければ書いてある物）で使っています。Apache-2.0 の全文は Apache-2.0.txt にあります。']
 for t,ns in texts.items():o+=['','-'*100,'、'.join(dict.fromkeys(ns)),'-'*100,'',t]
 (out/'rust-crates.txt').write_text('\n'.join(o)+'\n',encoding='utf-8')
-print(len(crates),'crates; 文が見つからない:',missing)
+print(len(crates),'crates; ライセンス文なし:',missing)
