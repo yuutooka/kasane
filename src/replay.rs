@@ -1,5 +1,6 @@
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -405,6 +406,9 @@ pub fn target(args: &[String]) -> i32 {
         let mut end = None;
         let mut msg = MSG::default();
         let dirty_only = std::env::var_os("KASANE_REPLAY_DIRTY").is_some();
+        // KASANE_REPLAY_SHOWN=ファイル: コマごとに、再生を始めてからの時刻（ms）と、映すのが遅れた ms を残す（画面の側が止まった
+        // のか、読み手が遅れたのかを、あとから分けられる）
+        let mut shown = std::env::var_os("KASANE_REPLAY_SHOWN").and_then(|p| std::fs::File::create(p).ok());
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
@@ -433,6 +437,9 @@ pub fn target(args: &[String]) -> i32 {
                     }
                     if let Ok(mut c) = CURRENT.lock() {
                         *c = Some(d.clone());
+                    }
+                    if let Some(f) = &mut shown {
+                        let _ = writeln!(f, "{} {}", t - hold, at_ms(*t).elapsed().as_millis());
                     }
                     next = next_frame(&rx);
                     if next.is_none() {
@@ -738,12 +745,12 @@ pub fn metrics(events: &[trace::Event], secs: f64) -> serde_json::Value {
 }
 
 /// `kasane bench replay <フォルダ> [--loops 1] [--hold-ms 3000] [--tail-ms 1500] [--fps 30] [--all-out] [--judge]
-/// [--collect] [--veto off|major|all] [--no-k2] [--auto-display-timing] [--source-lang ko|zh-Hans|zh-Hant|auto] [--motion 名前] [--label 名前]
+/// [--collect] [--veto off|major|all] [--no-k2] [--auto-display-timing] [--source-lang 言語|auto] [--motion 名前] [--label 名前]
 /// [--json ファイル] [--top]`
 pub fn bench(args: &[String]) -> i32 {
     let Some(dir) = args.first().filter(|a| !a.starts_with("--")) else {
         eprintln!(
-            "使い方: kasane bench replay <フォルダ> [--loops 1] [--all-out] [--low-latency] [--judge] [--collect] [--no-stakes] [--stake-keep] [--auto-display-timing] [--temporal-ground] [--local-light] [--user-settings] [--set 名前=値] [--source-lang ko|zh-Hans|zh-Hant|auto] [--snapshot 表示.bmp] [--ground-dir フォルダ] [--json ファイル]"
+            "使い方: kasane bench replay <フォルダ> [--loops 1] [--all-out] [--low-latency] [--judge] [--collect] [--no-stakes] [--stake-keep] [--auto-display-timing] [--temporal-ground] [--local-light] [--user-settings] [--set 名前=値] [--source-lang 言語|auto] [--snapshot 表示.bmp] [--ground-dir フォルダ] [--json ファイル]"
         );
         return 2;
     };
@@ -813,7 +820,7 @@ pub fn bench(args: &[String]) -> i32 {
         auto_display_timing: flag("--auto-display-timing", d.auto_display_timing),
         temporal_ground: flag("--temporal-ground", d.temporal_ground),
         k2: !has("--no-k2") && (!custom || d.k2),
-        // --source-lang ko|zh-Hans|zh-Hant|auto: 読む言語（試験的。lang.rs。標準は英語）
+        // --source-lang 言語|auto: 読む言語（試験的。lang.rs。標準は英語）
         source_lang: arg(args, "--source-lang")
             .and_then(|v| crate::lang::SourceLang::parse(&v))
             .unwrap_or(d.source_lang),

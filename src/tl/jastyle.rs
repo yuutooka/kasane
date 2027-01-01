@@ -665,10 +665,11 @@ fn number_end(chars: &[char], mut i: usize) -> usize {
 }
 
 /// 画面の札によく出る 1〜2 語の英語の、決まった訳（2026-11-16: 軽い翻訳モデルが札の語を文の語として訳した:
-/// 「Dismiss」→「解雇」、「No」→「違う」、「Settings」→「舞台設定」）。意味が場面で変わる語（Save・Restart・Load）は
-/// 入れない。大文字・小文字と、終わりの「:」「?」「!」「.」は見ない。当たらなければ None
+/// 「Dismiss」→「解雇」、「No」→「違う」、「Settings」→「舞台設定」）。意味が場面で変わる語（Save・Restart）は
+/// 入れない。Load は、1 語だけの札を「負荷」と訳すことが多かった（2027-01-01）ので、どちらの意味でも読める「ロード」にする。
+/// 大文字・小文字と、終わりの「:」「?」「!」「.」は見ない。当たらなければ None
 pub fn ui_label(text: &str) -> Option<&'static str> {
-    const LABELS: [(&str, &str); 26] = [
+    const LABELS: [(&str, &str); 28] = [
         ("yes", "はい"),
         ("no", "いいえ"),
         ("cancel", "キャンセル"),
@@ -687,6 +688,8 @@ pub fn ui_label(text: &str) -> Option<&'static str> {
         ("continue", "続ける"),
         ("resume", "再開"),
         ("new game", "ニューゲーム"),
+        ("load", "ロード"),
+        ("load game", "ゲームをロード"),
         ("skip", "スキップ"),
         ("retry", "もう一度"),
         ("try again", "もう一度"),
@@ -1094,6 +1097,18 @@ mod tests {
                 let once = normalize(ja, src, role, house);
                 assert_eq!(normalize(&once, src, role, house), once, "{ja}");
             }
+        }
+    }
+
+    #[test]
+    fn a_lone_load_is_a_command_not_a_weight() {
+        for text in ["Load", "LOAD", "Load..."] {
+            assert_eq!(ui_label(text), Some("ロード"), "{text}");
+        }
+        assert_eq!(ui_label("Load Game"), Some("ゲームをロード"));
+        // ほかの語があれば、負荷のこともある
+        for text in ["CPU load", "Load average", "Load 1.6 saves on 1.7"] {
+            assert_eq!(ui_label(text), None, "{text}");
         }
     }
 

@@ -178,19 +178,23 @@ pub enum Cmd {
         chip: Painted,
         hover: Rect,
     },
-    /// 翻訳を待っている印（文の下の細い線。ゆっくり明滅する）。
+    /// 翻訳を待っている印（文の下の細い線。ゆっくり明滅する）。`over` があれば、その番号の訳に重ねる（再翻訳。訳の
+    /// visual の子にするので、訳と一緒に動き、訳の裏に隠れない。`x`・`y` は、その訳の絵の左上から）
     Pending {
         key: u64,
         x: i32,
         y: i32,
         painted: Painted,
+        over: Option<u64>,
     },
     /// 翻訳を待っている印（文に重ねる薄い矩形。ふわっと現れ、動かない。look/veil.rs）。`x`・`y` は矩形の左上。
+    /// `over` は `Pending` と同じ
     Veil {
         key: u64,
         x: i32,
         y: i32,
         art: Box<VeilArt>,
+        over: Option<u64>,
     },
     /// 下の画素が変わった（スクロール・書き換え）ので隠す / 確かめ終わったので戻す。
     Pause {
@@ -249,6 +253,25 @@ pub struct Feeder {
 }
 
 impl Feeder {
+    /// 試験用: オーバーレイの代わりに、送った指示を受け取る口を返す（このスレッドで送る）。
+    #[cfg(test)]
+    pub fn to_here() -> (Self, std::sync::mpsc::Receiver<Cmd>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        let tid = unsafe {
+            // 知らせ（PostThreadMessage）を受けられるように、このスレッドのメッセージの列を作る
+            let _ = windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                &mut msg,
+                None,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE,
+            );
+            windows::Win32::System::Threading::GetCurrentThreadId()
+        };
+        (Self { tx, tid, excluded: Arc::default() }, rx)
+    }
+
     /// オーバーレイが画面の取り込みから外れているか。外れていない間（自動テストが画素を確かめている間）は、
     /// 画面を取り込むと自分の訳が写るので、取り込まないこと。
     pub fn capture_safe(&self) -> bool {
@@ -1277,15 +1300,20 @@ struct VeilLayer {
 
 impl VeilLayer {
     fn new(dcomp: &IDCompositionDesktopDevice, parent: &IDCompositionVisual2, tone: Tone) -> Result<Self> {
-        unsafe {
-            let group = dcomp.CreateVisual()?;
-            // 子をまとめて合成してから薄くする（子ごとに薄くすると、重なった所が濃くなる）
-            group.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)?;
-            group.cast::<IDCompositionVisual3>()?.SetOpacity2(tone.opacity())?;
-            parent.AddVisual(&group, false, None)?;
-            let pair = Pair::new(dcomp, &group, &group)?;
-            Ok(VeilLayer { _group: group, pair })
-        }
+        let group = veil_group(dcomp, parent, tone)?;
+        let pair = Pair::new(dcomp, &group, &group)?;
+        Ok(VeilLayer { _group: group, pair })
+    }
+}
+
+/// 薄い矩形を入れる、`parent` の子。中身をまとめて合成してから薄くする（中身ごとに薄くすると、重なった所が濃くなる）。
+fn veil_group(dcomp: &IDCompositionDesktopDevice, parent: &IDCompositionVisual2, tone: Tone) -> Result<IDCompositionVisual2> {
+    unsafe {
+        let group = dcomp.CreateVisual()?;
+        group.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)?;
+        group.cast::<IDCompositionVisual3>()?.SetOpacity2(tone.opacity())?;
+        parent.AddVisual(&group, false, None)?;
+        Ok(group)
     }
 }
 
@@ -1338,6 +1366,8 @@ struct BlockVisual {
     top: bool,
     /// 置いた入れ物（0 = 窓そのもの。吹き出しと待ちの線はいつも 0）
     container: u32,
+    /// 訳に重ねた待ちの印（`Cmd::Pending` の `over`）: 訳の visual と、その子にした印
+    over: Option<(IDCompositionVisual2, IDCompositionVisual2)>,
     kind: Kind,
 }
 
@@ -1704,13 +1734,13 @@ impl State {
                         eprintln!("吹き出しを出せません: {e}");
                     }
                 }
-                Cmd::Pending { key, x, y, painted } => {
-                    if let Err(e) = self.pending(key, x, y, painted) {
+                Cmd::Pending { key, x, y, painted, over } => {
+                    if let Err(e) = self.pending(key, x, y, painted, over) {
                         eprintln!("待ちの印を出せません: {e}");
                     }
                 }
-                Cmd::Veil { key, x, y, art } => {
-                    if let Err(e) = self.veil(key, x, y, &art) {
+                Cmd::Veil { key, x, y, art, over } => {
+                    if let Err(e) = self.veil(key, x, y, &art, over) {
                         eprintln!("待ちの印を出せません: {e}");
                     }
                 }
@@ -1723,7 +1753,8 @@ impl State {
                 Cmd::Move { key, dx, dy, at } => {
                     let (ox, oy) = self.blocks.get(&key).map_or((0, 0), |b| self.origin(b.container));
                     let scale = self.scale;
-                    if let Some(b) = self.blocks.get_mut(&key) {
+                    // 訳に重ねた印は、訳と一緒に動く
+                    if let Some(b) = self.blocks.get_mut(&key).filter(|b| b.over.is_none()) {
                         b.x += dx;
                         b.y += dy;
                         b.hover.x += dx;
@@ -1966,6 +1997,7 @@ impl State {
                         chip_shown: false,
                         top: from_top,
                         container: from_container,
+                        over: None,
                         kind: Kind::Translation,
                     })
                 } else {
@@ -2008,6 +2040,7 @@ impl State {
                 chip_shown: false,
                 top,
                 container,
+                over: None,
                 kind: Kind::Translation,
             };
             // 見せ方が「マウスを乗せたときだけ」「隠す」なら見せないまま
@@ -2058,6 +2091,7 @@ impl State {
                 chip_shown: false,
                 top: false,
                 container: 0,
+                over: None,
                 kind,
             };
             sync(&self.gfx.dcomp, &mut b, crate::panel::mode(), BLOCK_FADE_IN_S);
@@ -2067,8 +2101,9 @@ impl State {
     }
 
     /// 翻訳待ちの線を出す。ゆっくり明滅させる（DComp のアニメーションは繰り返せないので、30 秒ぶん並べる）。
-    fn pending(&mut self, key: u64, x: i32, y: i32, painted: Painted) -> Result<()> {
+    fn pending(&mut self, key: u64, x: i32, y: i32, painted: Painted, over: Option<u64>) -> Result<()> {
         self.remove_now(key);
+        let Ok(text) = self.text_of(over) else { return Ok(()) };
         let surface = self.gfx.upload(painted.w, painted.h, &painted.pixels)?;
         unsafe {
             let visual = self.gfx.dcomp.CreateVisual()?;
@@ -2088,7 +2123,8 @@ impl State {
             } else {
                 visual3.SetOpacity2(0.6)?; // アニメーション効果を切っているので明滅しない
             }
-            self.blocks_layer.texts.AddVisual(&visual, false, None)?;
+            text.as_ref().unwrap_or(&self.blocks_layer.texts).AddVisual(&visual, false, None)?;
+            let over = text.map(|text| (text, visual.clone()));
             let hover = Rect::default();
             self.blocks.insert(
                 key,
@@ -2110,6 +2146,7 @@ impl State {
                     chip_shown: false,
                     top: false,
                     container: 0,
+                    over,
                     kind: Kind::Pending,
                 },
             );
@@ -2119,10 +2156,19 @@ impl State {
 
     /// 翻訳待ちの薄い矩形を出す（左上 `x`・`y`）。絵は 1 回だけ貼り、現れる動きは DComp に任せる（毎コマ描き直さない）。
     /// 縁は 1 px 左上にずらした子に置き、矩形と同じ位置で動く入れ物に入れる（`Move` でも縁と矩形がずれない）。
-    fn veil(&mut self, key: u64, x: i32, y: i32, art: &VeilArt) -> Result<()> {
+    fn veil(&mut self, key: u64, x: i32, y: i32, art: &VeilArt, over: Option<u64>) -> Result<()> {
         self.remove_now(key);
-        let pair = &self.veils[art.tone as usize].pair;
-        let (rims, fills) = (pair.grounds.clone(), pair.texts.clone());
+        let Ok(text) = self.text_of(over) else { return Ok(()) };
+        let (rims, fills, over) = match text {
+            Some(text) => {
+                let group = veil_group(&self.gfx.dcomp, &text, art.tone)?;
+                (group.clone(), group.clone(), Some((text, group)))
+            }
+            None => {
+                let pair = &self.veils[art.tone as usize].pair;
+                (pair.grounds.clone(), pair.texts.clone(), None)
+            }
+        };
         let animate = animations_on();
         let surface = self.gfx.upload(art.w, art.h, &art.fill)?;
         unsafe {
@@ -2175,11 +2221,17 @@ impl State {
                     chip_shown: false,
                     top: false,
                     container: 0,
+                    over,
                     kind: Kind::Veil { tone: art.tone, started: Instant::now() },
                 },
             );
         }
         Ok(())
+    }
+
+    /// 待ちの印を重ねる訳 `over` の和文の visual。その訳がもう片付いていれば Err
+    fn text_of(&self, over: Option<u64>) -> std::result::Result<Option<IDCompositionVisual2>, ()> {
+        over.map(|key| self.blocks.get(&key).map(|b| b.visual.clone()).ok_or(())).transpose()
     }
 
     /// 下の画素が変わった訳をすぐ隠す（ずれた所に訳が残らないように）/ 戻す。
@@ -2308,6 +2360,10 @@ impl State {
 
     /// 訳の visual を親から外す。
     fn detach(&self, b: &BlockVisual) {
+        if let Some((text, mark)) = &b.over {
+            let _ = unsafe { text.RemoveVisual(mark) };
+            return;
+        }
         let parent = self.parent(b.container, b.top);
         unsafe {
             match &b.kind {

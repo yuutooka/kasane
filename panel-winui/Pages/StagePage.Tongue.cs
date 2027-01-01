@@ -24,7 +24,7 @@ public sealed partial class StagePage
 
     void Retell(string shape, bool light, float strength)
     {
-        var asked = Live.Str(Live.Settings, "source_lang", "en");
+        var asked = ReadLanguages.Now.Main;
         if (asked == _asked) return;
         _asked = asked;
         var set = _set.In(asked == "auto" ? "en" : asked);

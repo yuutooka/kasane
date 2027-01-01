@@ -47,6 +47,10 @@ public sealed partial class DeveloperPage : UserControl
         {
             if (StageChoice.SelectedIndex >= 0) Prefs.Stage = stages[StageChoice.SelectedIndex];
         };
+        // 自分の画面から作った見本（panel-samples）がある PC でだけ出す
+        OwnSampleRow.Visibility = Samples.HasOwn ? Visibility.Visible : Visibility.Collapsed;
+        OwnSample.IsOn = Prefs.OwnSample;
+        OwnSample.Toggled += (_, _) => Prefs.OwnSample = OwnSample.IsOn;
         SampleBand.Value = Prefs.SampleBand;
         SampleBandText.Text = $"{Prefs.SampleBand}%";
         SampleBand.ValueChanged += (_, e) =>
@@ -55,6 +59,8 @@ public sealed partial class DeveloperPage : UserControl
             SampleBandText.Text = $"{percent}%";
             if (percent != Prefs.SampleBand) Prefs.SampleBand = percent;
         };
+        SampleMotion.SelectedIndex = Prefs.SampleMotion == "water" ? 1 : 0;
+        SampleMotion.SelectionChanged += (_, _) => Prefs.SampleMotion = SampleMotion.SelectedIndex == 1 ? "water" : "film";
         SamplePlace.SelectedIndex = Prefs.SamplePlace == "side" ? 1 : 0;
         SamplePlace.SelectionChanged += (_, _) => Prefs.SamplePlace = SamplePlace.SelectedIndex == 1 ? "side" : "mouse";
         string[] places = ["side", "center", "mouse"];

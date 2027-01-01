@@ -58,6 +58,13 @@ impl Ocr {
         if let Ok(e) = Self::for_tags(source.ocr_tags(), source) {
             return Ok(e);
         }
+        // ラテン文字の言語は、英語の OCR でも読める（2026-12-31、合成の画面の CER: 独 0.5%・仏 1.4%・西 3.0%。誤りの多くは
+        // アクセント）。キリル文字・ハングル・漢字は読めない
+        if source.latin() && !source.english() {
+            if let Ok(e) = Self::for_tags(Source::En.ocr_tags(), source) {
+                return Ok(e);
+            }
+        }
         let why = if source == Source::En {
             "英語の OCR が入っていません（設定 > 時刻と言語 > 言語 で英語を追加）".to_string()
         } else {
@@ -83,6 +90,11 @@ impl Ocr {
         Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), "OCR の言語が入っていません"))
     }
 
+    /// その言語の OCR が無く、英語の OCR で代わりに読むか（ラテン文字の言語だけ）
+    pub fn borrowed(&self) -> bool {
+        !self.source.english() && Source::En.ocr_tags().contains(&self.language.as_str())
+    }
+
     /// 言語 `source` の OCR が入っているか
     pub fn available(source: Source) -> bool {
         source.ocr_tags().iter().any(|tag| {
@@ -99,21 +111,15 @@ impl Ocr {
 
     /// `read` と同じだが、行ごとの語（文と箱。行の終わりのアイコンを捨てたあとの物）も返す（行と同じ数・同じ順）。
     pub fn read_words(&self, bgra: &[u8], w: u32, h: u32) -> Result<(Vec<Line>, Vec<Vec<Word>>)> {
-        self.read_turned(bgra, w, h).map(|(lines, words, _)| (lines, words))
-    }
-
-    /// `read_words` と同じだが、返した箱が絵の字の位置からずれているかも返す（OCR が絵を回して読み、箱を回し戻して
-    /// いないとき true。ずれは絵の真ん中から遠いほど大きく、1920 px の画面の端で 0.5 度なら 8 px、2.8 度なら 47 px）
-    pub fn read_turned(&self, bgra: &[u8], w: u32, h: u32) -> Result<(Vec<Line>, Vec<Vec<Word>>, bool)> {
         let max = OcrEngine::MaxImageDimension()?;
         if w == 0 || h == 0 || w > max || h > max {
-            return Ok((Vec::new(), Vec::new(), false));
+            return Ok((Vec::new(), Vec::new()));
         }
         let buffer = CryptographicBuffer::CreateFromByteArray(bgra)?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, w as i32, h as i32)?;
         let result = self.engine.RecognizeAsync(&bitmap)?.get()?;
-        // 傾いた字が多い絵では、OCR は絵全体を回して読み、語の箱を回したあとの座標で返す（設計 layered-screens §4.1）。
-        // その角度だけ、絵の真ん中を中心に回し戻す
+        // 字が傾いていると見た絵では、OCR は絵全体を回して読み、語の箱を回したあとの座標で返す（設計 layered-screens §4.1）。
+        // 字の少ない絵では、水平の字にも 3〜8 度と言うことがある。その角度だけ、絵の真ん中を中心に回し戻す
         let angle = result.TextAngle().and_then(|a| a.Value()).unwrap_or(0.0);
         let turn = unrotation(angle, w as f32, h as f32);
         if std::env::var_os("KASANE_OCR_ANGLE").is_some() {
@@ -133,7 +139,8 @@ impl Ocr {
             // 行の終わりの、字と濃さの違う 1〜2 字（字のすぐ右のアイコンを字として読んだ物）は捨てる
             let keep = trim_trailing_icons(bgra, w as usize, h as usize, &found);
             found.truncate(keep);
-            let found = rejoin_split_words(found);
+            // 割れた語は英語の辞書でつなぐので、英語のときだけ
+            let found = if self.source.english() { rejoin_split_words(found) } else { found };
             let boxes: Vec<Word> = found
                 .into_iter()
                 .map(|(text, r)| Word {
@@ -160,11 +167,11 @@ impl Ocr {
                 all_words.push(part);
             }
         }
-        Ok((lines, all_words, turn.is_none() && angle.abs() >= OCR_TURN_MIN_DEG))
+        Ok((lines, all_words))
     }
 }
 
-/// OCR の角度（度）を回し戻す変換。小さい角度（OCR が絵を回していない）なら None
+/// OCR の角度（度）を回し戻す変換（`unrotation`）
 pub struct Unrotation {
     cx: f32,
     cy: f32,
@@ -172,34 +179,23 @@ pub struct Unrotation {
     sin: f32,
 }
 
-/// OCR が回して読んだとみなす角度の下限（度）
-const OCR_TURN_MIN_DEG: f64 = 0.5;
-
+/// `w` x `h` の絵の箱を `angle_deg` 度だけ回し戻す変換。0 度（OCR が絵を回していない）なら None
 pub fn unrotation(angle_deg: f64, w: f32, h: f32) -> Option<Unrotation> {
-    if !angle_deg.is_finite() || angle_deg.abs() < OCR_TURN_MIN_DEG {
+    if !angle_deg.is_finite() || angle_deg == 0.0 {
         return None;
     }
-    // まだ試し: KASANE_OCR_TURN=1 のときだけ（300 枚の評価で、ふつうの画面の読み直しの小さな絵にも 1.5〜5.5 度が出て、
-    // 回し戻すと誤りが 9.0 → 9.3% に増えた。傾いた画面だけに絞る決まりを決めてから）
-    let sign = match std::env::var("KASANE_OCR_TURN").as_deref() {
-        Ok("1") => 1.0,
-        Ok("-1") => -1.0,
-        _ => return None,
-    };
-    let t = (sign * angle_deg).to_radians() as f32;
+    let t = angle_deg.to_radians() as f32;
     Some(Unrotation { cx: w / 2.0, cy: h / 2.0, cos: t.cos(), sin: t.sin() })
 }
 
 impl Unrotation {
-    /// 箱 [x0, y0, x1, y1]（回したあとの座標）の四隅を回し戻し、それを囲む箱を返す
+    /// 箱 [x0, y0, x1, y1]（回したあとの座標）の真ん中を回し戻す。大きさは変えない（四隅を回して囲むと横長の語の箱が縦に
+    /// 太り、上下の行とつながった）
     pub fn apply(&self, b: [f32; 4]) -> [f32; 4] {
-        let mut out = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        for (x, y) in [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])] {
-            let (dx, dy) = (x - self.cx, y - self.cy);
-            let (rx, ry) = (self.cx + dx * self.cos - dy * self.sin, self.cy + dx * self.sin + dy * self.cos);
-            out = [out[0].min(rx), out[1].min(ry), out[2].max(rx), out[3].max(ry)];
-        }
-        out
+        let (dx, dy) = ((b[0] + b[2]) / 2.0 - self.cx, (b[1] + b[3]) / 2.0 - self.cy);
+        let (x, y) = (self.cx + dx * self.cos - dy * self.sin, self.cy + dx * self.sin + dy * self.cos);
+        let (w, h) = ((b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0);
+        [x - w, y - h, x + w, y + h]
     }
 }
 
@@ -229,12 +225,19 @@ pub(crate) fn separate_runs(a: &Line, b: &Line) -> bool {
     if gap < a.rect.h.max(b.rect.h) {
         return false;
     }
-    let letters = |l: &Line| l.text.chars().filter(char::is_ascii_alphabetic).take(2).count();
+    // ハングル・漢字の混ざる行は、今までどおり英字だけを数える
+    let letters = |l: &Line| {
+        if l.text.chars().any(lang::is_wide_letter) {
+            l.text.chars().filter(char::is_ascii_alphabetic).count()
+        } else {
+            lang::letter_weight(&l.text)
+        }
+    };
     if letters(a) < 2 || letters(b) < 2 {
         return false;
     }
     let pitch = |l: &Line| l.rect.w as f32 / l.text.chars().count() as f32;
-    let label = |l: &Line| l.text.chars().all(|c| c.is_ascii_uppercase());
+    let label = |l: &Line| l.text.chars().all(char::is_uppercase);
     let (left, right) = (pitch(a), pitch(b));
     gap as f32 > 2.0 * left.max(right)
         || (label(a) && label(b) && gap as f32 >= 1.5 * left.min(right))
@@ -1036,8 +1039,14 @@ fn list_item(text: &str) -> bool {
 /// ハングル・漢字・かなは em の箱のほぼ全部の高さ（両方と同じ）。
 pub fn em_of(text: &str, h: i32) -> f32 {
     let wide = text.chars().any(lang::is_wide_letter);
-    let up = wide || text.chars().any(|c| c.is_uppercase() || c.is_ascii_digit() || "bdfhklt()[]{}/|!?\"'".contains(c));
-    let down = wide || text.chars().any(|c| "gjpqy()[]{}/|,;".contains(c));
+    let up = wide
+        || text.chars().any(|c| {
+            c.is_uppercase()
+                || c.is_ascii_digit()
+                || lang::is_accented(c) && !"çøæœ".contains(c)
+                || "bdfhklt()[]{}/|!?\"'бйёф".contains(c)
+        });
+    let down = wide || text.chars().any(|c| "gjpqy()[]{}/|,;çруцщдф".contains(c));
     let ratio = match (up, down) {
         (true, true) => 0.93,
         (true, false) => 0.72,
@@ -1048,7 +1057,7 @@ pub fn em_of(text: &str, h: i32) -> f32 {
 }
 
 fn baseline_of(text: &str, r: Rect, em: f32) -> f32 {
-    let down = text.chars().any(|c| "gjpqy()[]{}/|,;".contains(c) || lang::is_wide_letter(c));
+    let down = text.chars().any(|c| "gjpqy()[]{}/|,;çруцщдф".contains(c) || lang::is_wide_letter(c));
     (r.y + r.h) as f32 - if down { 0.21 * em } else { 0.0 }
 }
 
@@ -1167,6 +1176,102 @@ pub fn rejoin_split_text(text: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// `text` だけを `at` に、Segoe UI の `px` で描いた `w` x `h` の絵（BGRA）と、字の画素を囲む箱。
+    fn drawn(text: &str, at: (i32, i32), px: i32, w: i32, h: i32) -> (Vec<u8>, Rect) {
+        use windows::core::w;
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::Graphics::Gdi::*;
+        const BG: u32 = 0x0028_241e;
+        let bgra = unsafe {
+            let dc = CreateCompatibleDC(None);
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            (info.bmiHeader.biWidth, info.bmiHeader.biHeight) = (w, -h);
+            (info.bmiHeader.biPlanes, info.bmiHeader.biBitCount) = (1, 32);
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, bmp.into());
+            let brush = CreateSolidBrush(COLORREF(BG));
+            FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, brush);
+            let font = CreateFontW(
+                -px, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY, 0, w!("Segoe UI"),
+            );
+            let old_font = SelectObject(dc, font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0x00e4_ecec));
+            let mut line: Vec<u16> = text.encode_utf16().collect();
+            let mut r = RECT { left: at.0, top: at.1, right: w, bottom: h };
+            DrawTextW(dc, &mut line, &mut r, DT_LEFT | DT_SINGLELINE);
+            let _ = GdiFlush();
+            let bgra = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+            SelectObject(dc, old_font);
+            SelectObject(dc, old);
+            let _ = DeleteObject(font.into());
+            let _ = DeleteObject(brush.into());
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(dc);
+            bgra
+        };
+        let ink = |i: usize| bgra[i * 4 + 1] > 0x90;
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for i in (0..(w * h) as usize).filter(|&i| ink(i)) {
+            let (x, y) = (i as i32 % w, i as i32 / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        }
+        (bgra, Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    }
+
+    /// 字の少ない絵では、OCR が水平の字を「3〜8 度傾いている」と見て、絵を回した座標の箱を返す（「Keep」だけの 960x540 の
+    /// 絵で 34〜50 px 下）。箱は、絵の字の所で返す
+    #[test]
+    fn boxes_are_where_the_letters_are_even_when_the_ocr_takes_few_letters_for_tilted_ones() {
+        let ocr = super::Ocr::new().unwrap();
+        for (text, at, px, w, h) in [
+            ("Keep", (88, 394), 26, 960, 540),
+            ("Keep y", (88, 394), 26, 960, 540),
+            ("Keep your", (88, 394), 26, 960, 540),
+            ("Options", (1620, 60), 26, 1920, 1080),
+            ("Continue", (150, 820), 34, 1920, 1080),
+            ("Keep your", (40, 14), 26, 360, 60),
+        ] {
+            let (bgra, ink) = drawn(text, at, px, w, h);
+            let (lines, words) = ocr.read_words(&bgra, w as u32, h as u32).unwrap();
+            assert_eq!(lines.len(), 1, "{text}: {lines:?}");
+            let middle = |r: Rect| (r.y * 2 + r.h) / 2;
+            for r in [lines[0].rect, words[0].iter().map(|w| w.rect).reduce(union).unwrap()] {
+                let (dx, dy) = (r.x - ink.x, middle(r) - middle(ink));
+                assert!(dx.abs() <= 4 && dy.abs() <= 4, "{text}（{w}x{h}）: 字 {ink:?}、箱 {r:?}");
+                assert!(r.h <= ink.h + 8, "{text}: 箱が縦に太らない（字 {}、箱 {}）", ink.h, r.h);
+            }
+        }
+    }
+
+    #[test]
+    fn latin_languages_are_read_by_the_english_ocr_when_their_own_is_missing() {
+        for source in [lang::Source::De, lang::Source::Fr, lang::Source::Es] {
+            let ocr = super::Ocr::for_source(source).unwrap();
+            assert_eq!(ocr.source, source, "読んだ文は、その言語として訳す");
+            assert_eq!(ocr.borrowed(), !super::Ocr::available(source));
+        }
+        if !super::Ocr::available(lang::Source::Ru) {
+            assert!(super::Ocr::for_source(lang::Source::Ru).is_err(), "キリル文字は英語の OCR では読めない");
+        }
+    }
+
+    #[test]
+    fn cyrillic_and_accents_use_the_same_height_rules() {
+        // 「р у ц щ д ф」は下に、「б ф й ё」は上に出る
+        assert_eq!(super::em_of("всё", 72), super::em_of("hall", 72));
+        assert_eq!(super::em_of("рука", 71), super::em_of("pas", 71));
+        assert_eq!(super::em_of("für", 72), super::em_of("hall", 72));
+        let l = |t: &str, x: i32, w: i32| super::Line { text: t.into(), rect: super::Rect { x, y: 0, w, h: 20 } };
+        assert!(super::separate_runs(&l("Файл", 0, 40), &l("Правка", 120, 60)));
+        // 「œ ø ç」は x の高さ。数の「0」を「ø」と読んだ所は、字の並びとみなさない（実画面の状態の行）
+        assert_eq!(super::em_of("cœur", 50), super::em_of("cur", 50));
+        assert!(!super::separate_runs(&l("ø.99.", 0, 50), &l("1:1.oø", 120, 60)));
+    }
+
     #[test]
     fn a_title_that_wraps_after_a_hanging_word_is_one_sentence() {
         let line = |t: &str, x, y, w| Line { text: t.into(), rect: Rect { x, y, w, h: 24 } };

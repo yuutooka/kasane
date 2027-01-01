@@ -411,7 +411,7 @@ fn parse_setting_value(key: &str, raw: &str) -> Result<Value, String> {
         // 別名（zh-cn・ko-kr など）も受け、操作パネルと同じ名前で書く
         "source_lang" => match crate::lang::SourceLang::parse(raw) {
             Some(lang) => Ok(json!(lang.name())),
-            None => Err(format!("source_lang の値が不正です: {raw}（候補: en, ko, zh-Hans, zh-Hant, auto）")),
+            None => Err(format!("source_lang の値が不正です: {raw}（候補: en, ko, zh-Hans, zh-Hant, de, fr, es, it, pt, ru, auto。英語などに韓国語・中国語を足すなら en+ko, en+ko+zh-Hans のように）")),
         },
         "scale" => parse_f64_range(key, raw, 0.6, 1.5),
         "min_scale" => parse_f64_range(key, raw, 0.4, 1.0),
@@ -523,7 +523,9 @@ mod tests {
     fn accepts_keys_the_app_reads_and_rejects_ones_it_does_not() {
         assert_eq!(parse_setting_value("source_lang", "zh-cn").unwrap(), json!("zh-Hans"));
         assert_eq!(parse_setting_value("source_lang", "auto").unwrap(), json!("auto"));
-        assert!(parse_setting_value("source_lang", "fr").is_err());
+        assert_eq!(parse_setting_value("source_lang", "fr").unwrap(), json!("fr"));
+        assert_eq!(parse_setting_value("source_lang", "en+ko+zh-cn").unwrap(), json!("en+ko+zh-Hans"));
+        assert!(parse_setting_value("source_lang", "xx").is_err());
         assert_eq!(parse_setting_value("numbers", "split").unwrap(), json!("split"));
         assert!(parse_setting_value("numbers", "half").is_err());
         assert_eq!(parse_setting_value("changed_numbers", "source").unwrap(), json!("source"));
@@ -593,7 +595,7 @@ mod tests {
         assert_eq!(find("peek_after_ms").1.as_deref(), Some("600"));
         assert_eq!(find("tilted_text").1, None);
         assert_eq!(find("modes").1.as_deref(), Some("always, off"));
-        assert_eq!(find("source_lang").2, vec!["en", "ko", "zh-Hans", "zh-Hant", "auto"]);
+        assert_eq!(find("source_lang").2, vec!["en", "ko", "zh-Hans", "zh-Hant", "de", "fr", "es", "it", "pt", "ru", "auto"]);
     }
 
     #[test]

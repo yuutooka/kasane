@@ -237,7 +237,7 @@ public sealed partial class SheetsPage : UserControl
                 "ground" => shape switch { "rect" => "矩形", "brush" => "広く覆う", "slip" => "札", _ => "字形" },
                 "text" => mode switch { "always" => "いつも訳文", "hover" => "指した所だけ訳文", "off" => "原文のまま", _ => "指すと原文が見える" },
                 "engine" => outside ? $"外へ送る・{Engines.Label(engine)}" : "この PC の中だけで",
-                "recognition" => Live.Str(Live.Settings, "source_lang", "en") switch { "ko" => "韓国語", "zh-Hans" => "中国語（簡体字）", "zh-Hant" => "中国語（繁体字）", "auto" => "言語は自動", _ => "英語" },
+                "recognition" => OcrPacks.Plain(ReadLanguages.Now.Main) ?? ReadLanguages.Now.Main switch { "ko" => "韓国語", "zh-Hans" => "中国語（簡体字）", "zh-Hant" => "中国語（繁体字）", "auto" => "言語は自動", _ => "英語" },
                 _ => windows > 0 ? $"{windows} つの窓" : "Ctrl+Alt+T で訳す",
             };
             var name = tag.Names[Math.Max(0, NameChoice.SelectedIndex)];

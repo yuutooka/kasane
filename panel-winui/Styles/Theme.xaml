@@ -40,6 +40,8 @@
         <SolidColorBrush x:Key="BandBrush" Color="#66000000" />
         <SolidColorBrush x:Key="MiniWindowBrush" Color="#FF17171A" />
         <SolidColorBrush x:Key="MiniWindowLineBrush" Color="#38FFFFFF" />
+        <SolidColorBrush x:Key="NoteCardBrush" Color="#0BFFFFFF" />
+        <SolidColorBrush x:Key="NoteCardLineBrush" Color="#16FFFFFF" />
         <SolidColorBrush x:Key="RowRestBrush" Color="#24FFFFFF" />
         <SolidColorBrush x:Key="SampleSurfaceBrush" Color="#F4F3EF" />
         <SolidColorBrush x:Key="SampleInkBrush" Color="#1D1E22" />
@@ -153,6 +155,8 @@
         <SolidColorBrush x:Key="BandBrush" Color="#66000000" />
         <SolidColorBrush x:Key="MiniWindowBrush" Color="#FF17171A" />
         <SolidColorBrush x:Key="MiniWindowLineBrush" Color="#38FFFFFF" />
+        <SolidColorBrush x:Key="NoteCardBrush" Color="#0BFFFFFF" />
+        <SolidColorBrush x:Key="NoteCardLineBrush" Color="#16FFFFFF" />
         <SolidColorBrush x:Key="RowRestBrush" Color="#24FFFFFF" />
         <SolidColorBrush x:Key="SampleSurfaceBrush" Color="#F4F3EF" />
         <SolidColorBrush x:Key="SampleInkBrush" Color="#1D1E22" />
@@ -840,6 +844,8 @@
         <Setter Property="FontSize" Value="13" />
         <Setter Property="UseSystemFocusVisuals" Value="True" />
         <Setter Property="FocusVisualMargin" Value="2" />
+        <!-- 選んだ印の線の色（表示の頁のタブは、線を別に描くので透明にする） -->
+        <Setter Property="BorderBrush" Value="{ThemeResource Text1Brush}" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
@@ -847,7 +853,7 @@
                         <Border x:Name="Hover" Background="{ThemeResource RowHoverBrush}" Opacity="0" />
                         <ContentPresenter x:Name="Label" Content="{TemplateBinding Content}" Margin="{TemplateBinding Padding}"
                                           VerticalAlignment="Center" FontSize="{TemplateBinding FontSize}" Foreground="{ThemeResource Text2Brush}" />
-                        <Rectangle x:Name="Line" Height="2" Margin="{TemplateBinding Padding}" VerticalAlignment="Bottom" Fill="{ThemeResource Text1Brush}" Opacity="0" />
+                        <Rectangle x:Name="Line" Height="2" Margin="{TemplateBinding Padding}" VerticalAlignment="Bottom" Fill="{TemplateBinding BorderBrush}" Opacity="0" />
                         <VisualStateManager.VisualStateGroups>
                             <VisualStateGroup x:Name="CommonStates">
                                 <VisualState x:Name="Normal" />

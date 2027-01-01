@@ -123,6 +123,16 @@ public static class ModelDialogs
 
     static double BodyWidth(XamlRoot root) => Math.Min(460, Math.Max(200, root.Size.Width - 104));
 
+    /// <summary>Windows の OCR の言語パックを入れてよいか聞く。<paramref name="why"/> は入れる理由、<paramref name="keep"/> はやめたときにどうなるか。</summary>
+    public static async Task<bool> InstallPack(XamlRoot root, string name, string why, string keep)
+    {
+        var stack = new StackPanel { Spacing = 12 };
+        stack.Children.Add(Text(why));
+        stack.Children.Add(Text("「インストール」を押すと、Windows の管理者の確認が出ます。言語パックは Windows Update から取得します。"));
+        stack.Children.Add(Text(keep, 13, "Text2Brush"));
+        return await Show(root, $"{name}の言語パックをインストールしますか", stack, "インストール") == ContentDialogResult.Primary;
+    }
+
     static async Task<ContentDialogResult> Show(XamlRoot root, string title, UIElement body, string yes,
         FrameworkElement? footer = null, string? other = null)
     {
@@ -155,7 +165,16 @@ public static class ModelDialogs
             dialog.PrimaryButtonStyle = (Style)Application.Current.Resources["AccentButtonStyle"];
         dialog.PreviewKeyDown += BlockEnter;
         dialog.PreviewKeyUp += BlockEnter;
-        return await dialog.ShowAsync();
+        void Fit(XamlRoot sender, XamlRootChangedEventArgs args) => grid.Width = BodyWidth(sender);
+        root.Changed += Fit; // 出したまま窓を狭めても、文が右で切れないように
+        try
+        {
+            return await dialog.ShowAsync();
+        }
+        finally
+        {
+            root.Changed -= Fit;
+        }
     }
 
     static UIElement Item(ModelPart part)

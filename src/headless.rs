@@ -17,6 +17,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use crate::engine::{ReqBlock, Request};
 use crate::geom::Rect;
+use crate::lang::Source;
 use crate::map::{Map, Piece};
 use crate::ocr::{Line, Ocr, Word};
 use crate::paint::{self, Paint, Rendered};
@@ -273,8 +274,18 @@ struct Layer {
     visible: bool,
 }
 
+/// ファイルを読む言語: 設定 `source_lang` で決めた言語。`auto` は窓ごとに選ぶ仕組みなので、ファイルでは英語
+fn file_source(lang: crate::lang::SourceLang) -> crate::lang::Source {
+    match lang {
+        crate::lang::SourceLang::Fixed(source) | crate::lang::SourceLang::Mixed(source, _) => source,
+        crate::lang::SourceLang::Auto => crate::lang::Source::En,
+    }
+}
+
 struct Renderer {
     ocr: Ocr,
+    /// サブの言語の OCR（設定 `source_lang` の 2 つ目から）
+    judges: Option<crate::mixed::Judges>,
     max_ocr_side: u32,
     read_memo: ReadMemo,
     translator: Translator,
@@ -286,9 +297,13 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new(engine: &str, options: Options, scale: f32, kind: &'static str) -> Result<Self, String> {
+    fn new(engine: &str, mut options: Options, scale: f32, kind: &'static str) -> Result<Self, String> {
+        let source = file_source(options.source_lang);
+        options.k2 &= source.english(); // 窓の読み取りと同じく、K2・R1 は英語だけ
         panel::set_options(options.clone()); // 読み取りの数の扱いと、描画の書体の設定も共通。
-        let ocr = Ocr::new().map_err(|e| e.to_string())?;
+        let ocr = Ocr::for_source(source).map_err(|e| e.to_string())?;
+        let subs = options.source_lang.subs();
+        let judges = subs[0].and_then(|_| crate::mixed::Judges::new(source, subs));
         if options.k2 {
             crate::k2::start();
         }
@@ -297,6 +312,7 @@ impl Renderer {
         let max_ocr_side = OcrEngine::MaxImageDimension().map_err(|e| e.to_string())?;
         Ok(Self {
             ocr,
+            judges,
             max_ocr_side,
             read_memo: ReadMemo::default(),
             translator,
@@ -308,9 +324,9 @@ impl Renderer {
         })
     }
 
-    /// 行・行ごとの語・箱が字の位置からずれているか（`Ocr::read_turned`）
-    fn ocr(&self, frame: &Frame) -> Result<(Vec<Line>, Vec<Vec<Word>>, bool), String> {
-        let read = |bgra, w, h| self.ocr.read_turned(bgra, w, h).map_err(|e| format!("Windows OCR: {e}"));
+    /// 行・行ごとの語（`Ocr::read_words`）
+    fn ocr(&self, frame: &Frame) -> Result<(Vec<Line>, Vec<Vec<Word>>), String> {
+        let read = |bgra, w, h| self.ocr.read_words(bgra, w, h).map_err(|e| format!("Windows OCR: {e}"));
         let longest = frame.w.max(frame.h);
         if longest <= self.max_ocr_side {
             return read(&frame.bgra, frame.w, frame.h);
@@ -326,7 +342,7 @@ impl Renderer {
                 smaller.extend_from_slice(&frame.bgra[at..at + 4]);
             }
         }
-        let (mut lines, mut words, turned) = read(&smaller, w, h)?;
+        let (mut lines, mut words) = read(&smaller, w, h)?;
         for r in lines.iter_mut().map(|l| &mut l.rect).chain(words.iter_mut().flatten().map(|w| &mut w.rect)) {
             let x = f64::from(frame.w) / f64::from(w);
             let y = f64::from(frame.h) / f64::from(h);
@@ -337,11 +353,11 @@ impl Renderer {
             r.w = right - r.x;
             r.h = bottom - r.y;
         }
-        Ok((lines, words, turned))
+        Ok((lines, words))
     }
 
     fn read(&mut self, frame: &Frame) -> Result<Vec<Layer>, String> {
-        let (lines, words, turned) = self.ocr(frame)?;
+        let (lines, words) = self.ocr(frame)?;
         let mut obstacles: Vec<_> = lines.iter().map(|l| l.rect).collect();
         let bounds = frame.bounds();
         let k2 = if self.options.k2 {
@@ -349,12 +365,22 @@ impl Renderer {
                 std::thread::sleep(Duration::from_millis(20));
             }
             pipeline::k2_reread(&self.ocr, &frame.bgra, bounds, &lines, &words, &mut self.read_memo)
-                .map(|k| pipeline::K2Read { turned, ..k })
         } else {
             None
         };
-        let shaped =
-            pipeline::shape_read(lines, words, k2, false, &frame.bgra, bounds, bounds, self.kind, &[], &[], &[], &[]);
+        // サブの言語と日本語の所は、メインの言語としては読まない
+        let found = self.judges.as_ref().map(|j| j.read(&frame.bgra, frame.w, frame.h, &crate::mixed::sure_lines(&lines, self.ocr.source)))
+            .unwrap_or_default();
+        let places: Vec<Rect> =
+            found.iter().map(|f| Rect { x: f.area.x + bounds.x, y: f.area.y + bounds.y, ..f.area }).collect();
+        let mut shaped =
+            pipeline::shape_read(lines, words, k2, false, &frame.bgra, bounds, bounds, self.kind, &[], &[], &places, &[]);
+        for (_, lines, words) in crate::mixed::by_source(&found) {
+            let sub =
+                pipeline::shape_read(lines, words, None, false, &frame.bgra, bounds, bounds, self.kind, &[], &[], &[], &[]);
+            shaped.blocks.extend(sub.blocks);
+        }
+        pipeline::english_digits(&mut shaped.blocks, self.ocr.source, self.options.source_lang.subs());
         // split で外した数は、元の行全体を障害物に戻すと訳の配置を塞ぐ。残す部分は guard で守る。
         obstacles.retain(|r| {
             !shaped.blocks.iter().any(|b| {
@@ -397,10 +423,12 @@ impl Renderer {
             if !seen.insert((b.role, b.text.as_str())) {
                 continue;
             }
-            if let Some(ja) = jastyle::ui_label(&b.text) {
-                self.translations.insert(key.clone(), ja.into());
-            } else if jastyle::keep_as_name(&b.text) {
-                continue;
+            match pipeline::fixed_label(&b.text, self.source_for(&b.text)) {
+                Some(ja) if ja == b.text => continue, // 名前: 原文のまま
+                Some(ja) => {
+                    self.translations.insert(key.clone(), ja);
+                }
+                None => {}
             }
             if let Some(ja) = self.translations.get(&key) {
                 if self.options.context && context.len() < 40 {
@@ -424,8 +452,27 @@ impl Renderer {
                 });
             }
         }
-        if blocks.is_empty() {
-            return Ok(());
+        // サブの言語があれば、言語ごとに分けて頼む（翻訳器には 1 回に 1 つの言語を伝える）
+        let mut sources: Vec<Source> = blocks.iter().map(|b| self.source_for(&b.text)).collect();
+        sources.sort_by_key(|s| s.code());
+        sources.dedup();
+        for source in sources {
+            let of = |v: &[ReqBlock]| v.iter().filter(|b| self.source_for(&b.text) == source).cloned().collect();
+            let (blocks, context) = (of(&blocks), of(&context));
+            self.translate_in(source, blocks, context)?;
+        }
+        Ok(())
+    }
+
+    /// 文の言語（サブの言語があれば、文の字から選ぶ）
+    fn source_for(&self, text: &str) -> Source {
+        crate::lang::of_mixed(text, self.ocr.source, self.options.source_lang.subs())
+    }
+
+    /// 言語 `source` の文を、1 つの依頼で訳す
+    fn translate_in(&mut self, source: Source, mut blocks: Vec<ReqBlock>, context: Vec<ReqBlock>) -> Result<(), String> {
+        for (i, b) in blocks.iter_mut().enumerate() {
+            b.id = i as u32 + 1;
         }
         let keys: Vec<_> = blocks.iter().map(|b| (b.role, b.text.clone())).collect();
         for mut b in context {
@@ -438,9 +485,9 @@ impl Renderer {
             kind: self.kind,
             context: self.options.context,
             blocks,
-            // ファイルは英語の OCR で読む（韓国語・中国語の読みは窓の読み取りだけ。lang.rs）
-            source: crate::lang::Source::En,
+            source,
             terms: Vec::new(),
+            again: 0,
         })?;
         let mut translated: HashMap<u32, (String, bool)> = HashMap::new();
         for (ids, ja, draft) in entries {
@@ -474,10 +521,18 @@ impl Renderer {
                 let _ = c.translation(&b.text, b.role, ja);
             }
         }
-        let wanted = crate::inline_color::take_wanted();
-        if wanted.is_empty() {
-            return Ok(());
+        let mut by_source: HashMap<&str, (Source, Vec<_>)> = HashMap::new();
+        for (role, text) in crate::inline_color::take_wanted() {
+            let source = self.source_for(&text);
+            by_source.entry(source.code()).or_insert_with(|| (source, Vec::new())).1.push((role, text));
         }
+        for (source, wanted) in by_source.into_values() {
+            self.translate_wanted(source, &wanted)?;
+        }
+        Ok(())
+    }
+
+    fn translate_wanted(&mut self, source: Source, wanted: &[(&'static str, String)]) -> Result<(), String> {
         let blocks = wanted
             .iter()
             .enumerate()
@@ -489,8 +544,9 @@ impl Renderer {
             kind: self.kind,
             context: false,
             blocks,
-            source: crate::lang::Source::En,
+            source,
             terms: Vec::new(),
+            again: 0,
         })?;
         for (ids, ja, draft) in entries {
             for id in ids.into_iter().filter(|_| !draft) {
@@ -640,6 +696,14 @@ fn blend(dst: &mut [u8], src: &[u8]) {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn files_are_read_in_the_chosen_language() {
+        use crate::lang::{Source, SourceLang};
+        assert_eq!(file_source(SourceLang::Fixed(Source::De)), Source::De);
+        assert_eq!(file_source(SourceLang::default()), Source::En);
+        assert_eq!(file_source(SourceLang::Auto), Source::En, "窓ごとの選び直しは、ファイルには無い");
+    }
 
     #[test]
     fn png_preserves_straight_alpha_and_channel_order() {

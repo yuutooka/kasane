@@ -5,9 +5,45 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:c="using:Kasane.Panel.Controls">
     <!-- 表示の頁（2026-12-15 の A 案。docs/design-panel-layout-2026-12-15.md）:
-         上に見出しと小さな窓（題の帯に 3 つのタブ、中に見本）、その下だけがスクロールする。
+         上に見出しと見本（題の帯に 3 つのタブ）、その下だけがスクロールする。
          右の見本の列は窮屈だったのでやめ（2026-12-15）、画面の見本は上の窓、文字の大きさの見本はそのまとまりの中に置く。
          本物の見た目は、見出しの右の「英文で試す」でパネルの横に出す英文の窓で見る（Services/SampleWindow.cs） -->
+    <UserControl.Resources>
+        <!-- 見本と帯の影だけを落とす板。見本そのものは、形を変えながら上に描く -->
+        <Style x:Key="Shade" TargetType="Border">
+            <Setter Property="Background" Value="{ThemeResource MiniWindowBrush}" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="IsHitTestVisible" Value="False" />
+        </Style>
+        <!-- 絵の縁の線（上は帯につながるので引かない） -->
+        <Style x:Key="FrameEdge" TargetType="Border">
+            <Setter Property="BorderThickness" Value="1,0,1,1" />
+            <Setter Property="CornerRadius" Value="0,0,8,8" />
+            <Setter Property="BorderBrush" Value="{ThemeResource MiniWindowLineBrush}" />
+            <Setter Property="IsHitTestVisible" Value="False" />
+        </Style>
+        <!-- 切り離した見本を、元の所へ戻す -->
+        <Style x:Key="BringBack" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Padding" Value="8,0,10,0" />
+            <Setter Property="Margin" Value="0,0,4,0" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="{ThemeResource Text2Brush}" />
+            <Setter Property="ContentTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <StackPanel Orientation="Horizontal" Spacing="7">
+                            <FontIcon Glyph="&#xE7A7;" FontSize="11" />
+                            <TextBlock Text="戻す" FontSize="12" />
+                        </StackPanel>
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
     <Grid x:Name="PageFrame">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -15,73 +51,62 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        
-        <StackPanel x:Name="Head">
-            <Grid x:Name="NameRow" Padding="36,14,40,12">
-                <Grid.ColumnDefinitions>
-                    <!-- 切り替えの右端を、下の設定の右端とそろえる（1000 から左右の余白を引いた幅まで） -->
-                    <ColumnDefinition Width="*" MaxWidth="924" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Text="表示" Style="{StaticResource PageTitle}" FontSize="22" VerticalAlignment="Center" />
-                <!-- 英文で試す: パネルの横に英文の窓を出し、本体が今の設定で本当に訳す（試作中）。窓が出ている間だけオン。
-                     名前は「見本の窓」だった（2026-12-26 に変えた。すぐ下にも見本の窓が 2 つあって紛らわしく、何が起きるかも分からなかった） -->
-                <ToggleSwitch x:Name="SampleWindowSwitch" HorizontalAlignment="Right" VerticalAlignment="Center" MinWidth="0"
-                              OnContent="英文で試す" OffContent="英文で試す"
-                              ToolTipService.ToolTip="英文の窓を出し、今の設定で実際に訳します（翻訳エンジンを使います）。パネルの空いた所を押すか、Esc でも閉じます。" />
-            </Grid>
-            <Grid x:Name="Stage" Background="{ThemeResource BandBrush}" Padding="36,16,40,22">
-                <Grid x:Name="AppWindow" Tag="keep" HorizontalAlignment="Left" CornerRadius="8" BorderThickness="1"
-                      BorderBrush="{ThemeResource MiniWindowLineBrush}" Background="{ThemeResource MiniWindowBrush}" Translation="0,0,48">
-                    <Grid.Shadow><ThemeShadow /></Grid.Shadow>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="38" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <Canvas x:Name="TitleGround" IsHitTestVisible="False" />
-                    <Grid x:Name="TitleRow" Background="Transparent">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <!-- 題の印: 重なった 2 枚の矩形 -->
-                        <Canvas x:Name="WindowMark" IsHitTestVisible="False" Width="14" Height="14" Margin="14,0,6,0" VerticalAlignment="Center">
-                            <Rectangle Width="10" Height="10" Stroke="{ThemeResource Text3Brush}" StrokeThickness="1" />
-                            <Rectangle Canvas.Left="4" Canvas.Top="4" Width="10" Height="10" Fill="{ThemeResource Text1Brush}" />
-                        </Canvas>
-                        <StackPanel Grid.Column="1" Orientation="Horizontal">
-                            <RadioButton x:Name="HowItem" GroupName="display-part" Style="{StaticResource WindowTab}" Content="表示のしかた" />
-                            <RadioButton x:Name="LookItem" GroupName="display-part" Style="{StaticResource WindowTab}" Content="訳文の見た目" />
-                            <RadioButton x:Name="FitItem" GroupName="display-part" Style="{StaticResource WindowTab}" Content="収まらないとき" />
-                        </StackPanel>
-                        <StackPanel x:Name="WindowMarks" Grid.Column="2" Orientation="Horizontal" Margin="0,0,4,0" />
-                    </Grid>
-                    <!-- 見本。タブと設定に合わせて変わる（表示のしかた: 表示モードのとおり、ポイントすると原文か訳に替わる）。背景の形: 訳した後・訳す前・ポイントしたときの絵（縞の見せ方・作り直した所）・薄く重ねる原文・
-                         訳文を描く前の背景・重ねた広さの点線（「範囲」を入れたときだけ）を重ね、不透明度だけをゆっくり変える（Storyboard: Services/Fade.cs）。高さは一定 -->
-                    <Grid x:Name="Slot" Grid.Row="1">
-                    <Grid x:Name="Contents" VerticalAlignment="Top">
+        <!-- 見本の後ろの地。下へ消える -->
+        <Border x:Name="Ground" Grid.Row="1" Grid.RowSpan="2" VerticalAlignment="Top" IsHitTestVisible="False" />
+
+        <Grid x:Name="NameRow" Padding="36,14,40,12">
+            <TextBlock Text="表示" Style="{StaticResource PageTitle}" FontSize="22" VerticalAlignment="Center" />
+            <!-- 英文で試す: パネルの横に英文の窓を出し、本体が今の設定で本当に訳す（試作中）。窓が出ている間だけオン。
+                 名前は「見本の窓」だった（2026-12-26 に変えた。すぐ下にも見本の窓が 2 つあって紛らわしく、何が起きるかも分からなかった） -->
+            <ToggleSwitch x:Name="SampleWindowSwitch" HorizontalAlignment="Right" VerticalAlignment="Center" MinWidth="0"
+                          OnContent="英文で試す" OffContent="英文で試す"
+                          ToolTipService.ToolTip="英文の窓を出し、今の設定で実際に訳します（翻訳エンジンを使います）。パネルの空いた所を押すか、Esc でも閉じます。" />
+        </Grid>
+
+        <!-- 見本と帯の分だけ、設定を下げておく段 -->
+        <Grid x:Name="Stage" Grid.Row="1" />
+
+        <!-- 見本 2 枚と、3 つのタブの載る帯（2027-01-01 の B 案。並びは Services/SampleLayout.cs、動きは DisplayPage.Float.cs）。
+             縦長の見本は設定の横まで下がるので、設定の上に重ねる（空いた所は、下の設定がそのままマウスを受ける）。
+             kasane は窓に訳を重ねるアプリなので、窓の形そのものを絵にした。
+             帯の空いた所をつかんで引くと、帯とつながったまま付いてきて、離れると別の窓になる -->
+        <Canvas x:Name="Front" Grid.Row="1" Grid.RowSpan="2" Canvas.ZIndex="1" Tag="keep">
+            <!-- 見本 2 枚の間の背景: 夜の桟橋と 1 つの灯り（2027-01-02、ユーザーとの相談から。置くのは横に広い頁だけ） -->
+            <c:Pier x:Name="Scene" />
+
+            <!-- 切り離した縦長の、元の所（広い頁だけ） -->
+            <Rectangle x:Name="Well" RadiusX="8" RadiusY="8" Stroke="{ThemeResource Text3Brush}" StrokeThickness="1.6" StrokeDashArray="0.1 3.8"
+                       StrokeDashCap="Round" IsHitTestVisible="False" Visibility="Collapsed" />
+
+            <!-- 横長の見本 -->
+            <Border x:Name="LeftBarShade" Style="{StaticResource Shade}" Translation="0,0,48"><Border.Shadow><ThemeShadow /></Border.Shadow></Border>
+            <Border x:Name="LeftShade" Style="{StaticResource Shade}" Translation="0,0,48"><Border.Shadow><ThemeShadow /></Border.Shadow></Border>
+            <Grid x:Name="LeftFrame" CornerRadius="0,0,8,8" Background="{ThemeResource MiniWindowBrush}">
+                <!-- 見本。タブと設定に合わせて変わる（表示のしかた: 表示モードのとおり、ポイントすると原文か訳に替わる）。背景の形: 訳した後・訳す前・ポイントしたときの絵（縞の見せ方・作り直した所）・薄く重ねる原文・
+                     訳文を描く前の背景・重ねた広さの点線（「範囲」を入れたときだけ）を重ね、不透明度だけをゆっくり変える（Storyboard: Services/Fade.cs） -->
+                <Grid x:Name="Slot" VerticalAlignment="Top">
+                <Grid x:Name="Contents" VerticalAlignment="Top">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
-                    <Grid x:Name="SampleBox" Height="170">
-                      <Grid x:Name="Sample" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <Image x:Name="SampleAfter" Stretch="Uniform" />
-                        <Image x:Name="SampleBefore" Stretch="Uniform" Opacity="0" />
-                        <Image x:Name="SampleHover" Stretch="Uniform" Opacity="0" />
+                    <Canvas x:Name="SampleBox" Height="170">
+                      <Grid x:Name="Sample">
+                        <Image x:Name="SampleAfter" Stretch="Fill" />
+                        <Image x:Name="SampleBefore" Stretch="Fill" Opacity="0" />
+                        <Image x:Name="SampleHover" Stretch="Fill" Opacity="0" />
                         <!-- 字の設定を変えたときは、本物の処理の絵の代わりに、字を消した絵の上へ今の設定の字を描く（大きさ・書体は目安） -->
                         <Canvas x:Name="LiveLayer" Opacity="0" IsHitTestVisible="False">
                           <Border x:Name="LiveSlip"><Grid x:Name="LiveText" /></Border>
                         </Canvas>
-                        <Image x:Name="SamplePixels" Stretch="Uniform" Opacity="0" />
-                        <Image x:Name="SampleOriginal" Stretch="Uniform" Opacity="0" IsHitTestVisible="False" />
-                        <Image x:Name="SampleErased" Stretch="Uniform" Opacity="0" />
-                        <Image x:Name="SampleRange" Stretch="Uniform" Opacity="0" IsHitTestVisible="False" />
+                        <Image x:Name="SamplePixels" Stretch="Fill" Opacity="0" />
+                        <Image x:Name="SampleOriginal" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
+                        <Image x:Name="SampleErased" Stretch="Fill" Opacity="0" />
+                        <Image x:Name="SampleRange" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
                       </Grid>
-                    </Grid>
-                    <!-- 一言: ポイントした（キーで移った）設定の説明がここに出る。高さは一定で、下の設定は動かない -->
-                    <Canvas x:Name="NoteGround" Grid.Row="1" IsHitTestVisible="False" />
-                    <Grid x:Name="NoteBox" Grid.Row="1" Height="46" Padding="14,0,14,0" Background="Transparent">
+                    </Canvas>
+                    <!-- 一言: ポイントした（キーで移った）設定の説明がここに出る。高さは一定で、下の設定は動かない。横に場所があれば SideNote に出す -->
+                    <Grid x:Name="NoteBox" Grid.Row="1" Height="46" Padding="14,0,14,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
@@ -96,46 +121,88 @@
                         <TextBlock x:Name="Note" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource Text2Brush}" />
                     </Grid>
-                    </Grid>
-                    </Grid>
                 </Grid>
-
-                <Grid x:Name="TallWindow" Tag="keep" HorizontalAlignment="Left" VerticalAlignment="Top" CornerRadius="8" BorderThickness="1" Visibility="Collapsed"
-                      BorderBrush="{ThemeResource MiniWindowLineBrush}" Background="{ThemeResource MiniWindowBrush}" Translation="0,0,48">
-                    <Grid.Shadow><ThemeShadow /></Grid.Shadow>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="38" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <Canvas x:Name="TallGround" IsHitTestVisible="False" />
-                    <Grid x:Name="TallTitle" Background="Transparent">
-                        <StackPanel x:Name="TallMarks" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,4,0" />
-                    </Grid>
-                    <Grid x:Name="TallSlot" Grid.Row="1">
-                        <Canvas x:Name="TallBox" VerticalAlignment="Top">
-                            <Grid x:Name="TallPicture">
-                                <Image x:Name="TallAfter" Stretch="Fill" />
-                                <Canvas x:Name="TallLive" Opacity="0" IsHitTestVisible="False">
-                                    <Border x:Name="TallSlip"><Grid x:Name="TallText" /></Border>
-                                </Canvas>
-                                <Image x:Name="TallBefore" Stretch="Fill" Opacity="0" />
-                                <Image x:Name="TallOriginal" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
-                                <Image x:Name="TallRange" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
-                            </Grid>
-                        </Canvas>
-                    </Grid>
                 </Grid>
+                <Border Style="{StaticResource FrameEdge}" />
             </Grid>
-        </StackPanel>
+            <Path x:Name="LeftBody" IsHitTestVisible="False" />
+            <Path x:Name="LeftLine" Stroke="{ThemeResource MiniWindowLineBrush}" IsHitTestVisible="False" />
+            <!-- 帯に載る物: 印（重なった 2 枚の矩形）・3 つのタブ・窓の印。切り離している間は、印の代わりに「戻す」 -->
+            <Grid x:Name="TitleRow" Height="38" Background="Transparent">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Canvas x:Name="WindowMark" IsHitTestVisible="False" Width="14" Height="14" Margin="14,0,6,0" VerticalAlignment="Center">
+                    <Rectangle Width="10" Height="10" Stroke="{ThemeResource Text3Brush}" StrokeThickness="1" />
+                    <Rectangle Canvas.Left="4" Canvas.Top="4" Width="10" Height="10" Fill="{ThemeResource Text1Brush}" />
+                </Canvas>
+                <StackPanel x:Name="Tabs" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Left">
+                    <RadioButton x:Name="HowItem" GroupName="display-part" Style="{StaticResource WindowTab}" BorderBrush="Transparent" Content="表示のしかた" />
+                    <RadioButton x:Name="LookItem" GroupName="display-part" Style="{StaticResource WindowTab}" BorderBrush="Transparent" Content="訳文の見た目" />
+                    <RadioButton x:Name="FitItem" GroupName="display-part" Style="{StaticResource WindowTab}" BorderBrush="Transparent" Content="収まらないとき" />
+                </StackPanel>
+                <StackPanel x:Name="WindowMarks" Grid.Column="2" Orientation="Horizontal" Margin="0,0,4,0" />
+                <Button x:Name="TitleBack" Grid.Column="2" Style="{StaticResource BringBack}" Visibility="Collapsed"
+                        c:RowMark.Skip="切り離した見本を戻すボタン。切り離している間だけ、窓の操作と入れ替わる" />
+            </Grid>
+            <!-- 選んだタブの線。帯の縁に乗っていて、縁が動けば一緒に動く -->
+            <Rectangle x:Name="TabLine" Height="2" Fill="{ThemeResource Text1Brush}" IsHitTestVisible="False" RenderTransformOrigin="0.5,0.5" />
+
+            <!-- 縦長の見本: 改行の入った文（DisplayPage.Tall.cs）。絵は帯の後ろまであり、帯はその上に重なる -->
+            <Border x:Name="TallBarShade" Style="{StaticResource Shade}" Translation="0,0,48"><Border.Shadow><ThemeShadow /></Border.Shadow></Border>
+            <Border x:Name="TallShade" Style="{StaticResource Shade}" Translation="0,0,48"><Border.Shadow><ThemeShadow /></Border.Shadow></Border>
+            <Grid x:Name="TallFrame" CornerRadius="0,0,8,8" Background="{ThemeResource MiniWindowBrush}">
+                <Grid x:Name="TallSlot" VerticalAlignment="Top">
+                    <Grid x:Name="TallContents" VerticalAlignment="Top">
+                    <Canvas x:Name="TallBox">
+                        <Grid x:Name="TallPicture">
+                            <Image x:Name="TallAfter" Stretch="Fill" />
+                            <Canvas x:Name="TallLive" Opacity="0" IsHitTestVisible="False">
+                                <Border x:Name="TallSlip"><Grid x:Name="TallText" /></Border>
+                            </Canvas>
+                            <Image x:Name="TallBefore" Stretch="Fill" Opacity="0" />
+                            <Image x:Name="TallOriginal" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
+                            <Image x:Name="TallRange" Stretch="Fill" Opacity="0" IsHitTestVisible="False" />
+                        </Grid>
+                    </Canvas>
+                    </Grid>
+                </Grid>
+                <Border Style="{StaticResource FrameEdge}" />
+            </Grid>
+            <Path x:Name="TallBody" IsHitTestVisible="False" />
+            <Path x:Name="TallLine" Stroke="{ThemeResource MiniWindowLineBrush}" IsHitTestVisible="False" />
+            <Grid x:Name="TallTitle" Height="38" Background="Transparent">
+                <TextBlock x:Name="TallName" Text="縦長の見本" FontSize="12" Margin="14,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                           IsHitTestVisible="False" Foreground="{ThemeResource Text2Brush}" />
+                <StackPanel x:Name="TallMarks" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,4,0" />
+                <Button x:Name="TallBack" HorizontalAlignment="Right" Style="{StaticResource BringBack}" Visibility="Collapsed"
+                        c:RowMark.Skip="切り離した見本を戻すボタン。切り離している間だけ、窓の操作と入れ替わる" />
+            </Grid>
+
+            <!-- 見本の横（広い頁では下）に出す一言。ごく薄い矩形に載せる（2027-01-02）。
+                 字は背景の絵に寄せた明朝。BIZ UD明朝は細い線が消えにくい（Windows の日本語の追加の書体。無ければ UI の書体） -->
+            <Grid x:Name="SideNote" Visibility="Collapsed">
+                <Border x:Name="SideCard" VerticalAlignment="Bottom" CornerRadius="6" BorderThickness="1" Padding="12,10,12,11"
+                        Background="{ThemeResource NoteCardBrush}" BorderBrush="{ThemeResource NoteCardLineBrush}">
+                    <Grid x:Name="SideInner">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock x:Name="SideText" FontFamily="Yu Gothic UI" FontWeight="SemiLight" FontSize="14" LineHeight="21"
+                                   TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource Text1Brush}" />
+                    </Grid>
+                </Border>
+            </Grid>
+        </Canvas>
 
         <ScrollViewer x:Name="PageScroller" Grid.Row="2">
          <StackPanel>
           <Grid>
-          <Grid.ColumnDefinitions>
-            <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ） -->
-            <ColumnDefinition Width="*" MaxWidth="1000" />
-          </Grid.ColumnDefinitions>
-          <StackPanel x:Name="Body" Padding="36,4,40,40">
+          <!-- 中身は左に寄せる。幅は見本の並びと一緒に決める（DisplayPage.Float.cs） -->
+          <StackPanel x:Name="Body" HorizontalAlignment="Left" Padding="36,4,0,40">
 
             <!-- 表示のしかた -->
             <StackPanel x:Name="HowPart">
@@ -187,7 +254,7 @@
                     <c:SettingRow Header="訳文をフェードアウトする" Description="訳文を消すとき、短くフェードします。">
                         <ToggleSwitch x:Name="FadeOut" />
                     </c:SettingRow>
-                    <c:SettingRow Header="別の窓が前面でも右ダブルクリックで訳し直す"
+                    <c:SettingRow Header="別の窓が前面でも右ダブルクリックで再認識する"
                                   Description="ポインターの下にある翻訳対象に反応します。右クリックはアプリにもそのまま届きます。">
                         <ToggleSwitch x:Name="RightClickWithoutFocus" />
                     </c:SettingRow>
@@ -414,5 +481,7 @@
           </Grid>
          </StackPanel>
         </ScrollViewer>
+        <!-- 送った行は、見本の下の縁で少しずつ消える。色は頁の地に合わせる（ShowStage）。右はスクロールバーの分を空ける -->
+        <Rectangle x:Name="ScrollFade" Grid.Row="2" Height="22" Margin="0,0,14,0" VerticalAlignment="Top" IsHitTestVisible="False" Opacity="0" />
     </Grid>
 </UserControl>

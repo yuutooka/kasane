@@ -115,8 +115,14 @@
                 </ContentControl>
             </c:SettingGroup>
 
-            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,12,0,0">
-                <Button x:Name="Refresh" Content="すべて再翻訳" Click="OnRefresh" />
+            <c:Wrap Margin="0,12,0,0">
+                <Button x:Name="Refresh" Content="レイアウトを再認識" Click="OnRefresh"
+                        ToolTipService.ToolTip="画面を読み直して、訳文を置き直します。一度訳した文は、翻訳メモリの訳を使います。" />
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Button x:Name="Retranslate" Content="再翻訳" Click="OnRetranslate"
+                            ToolTipService.ToolTip="表示中の文を、翻訳エンジンでもう一度訳します。新しい訳が届くまで、今の訳文を残します。エンジンによっては、同じ訳が返ります。" />
+                    <c:RowMark Item="Retranslate" />
+                </StackPanel>
                 <Button x:Name="ClearMemory" Content="翻訳メモリを消去…">
                     <Button.Flyout>
                         <Flyout x:Name="ClearFlyout">
@@ -131,14 +137,14 @@
                         </Flyout>
                     </Button.Flyout>
                 </Button>
-            </StackPanel>
+            </c:Wrap>
 
             <TextBlock Text="ショートカット" Style="{StaticResource GroupTitle}" />
             <c:SettingGroup>
                 <c:SettingRow Header="カーソルの下のウィンドウを翻訳 / 翻訳をやめる" MinHeight="48">
                     <TextBlock Text="Ctrl+Alt+T" Foreground="{ThemeResource Text2Brush}" />
                 </c:SettingRow>
-                <c:SettingRow Header="すべて再翻訳" MinHeight="48">
+                <c:SettingRow Header="レイアウトを再認識" MinHeight="48">
                     <TextBlock Text="Ctrl+Alt+R、または訳文の上で右ダブルクリック" Foreground="{ThemeResource Text2Brush}" />
                 </c:SettingRow>
                 <c:SettingRow Header="表示モードを切り替え" MinHeight="48">

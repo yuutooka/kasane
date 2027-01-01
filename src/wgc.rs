@@ -49,10 +49,16 @@ pub struct Frame {
     /// この取り込みで読み戻した何枚目か（1 から。判定の記録・観測の時刻に使う）
     pub id: u64,
     /// 撮った時刻（WGC の SystemRelativeTime、100 ns 単位）
-    #[allow(dead_code)] // 違う時刻の観測をそろえる（architecture-next §2.2）ときに使う
     pub time: i64,
     /// 前に読み戻した 1 枚から変わった所（画面の座標）。分からなければ None（全部変わったかもしれない）
     pub dirty: Option<Vec<Rect>>,
+}
+
+/// 撮った時刻 `time`（`clock` が `now` にあたる物差し。どちらも 100 ns 単位）。画面に出る予定の時刻が付いていて、今より少し
+/// 先のことがある。
+fn taken_at(time: i64, clock: i64, now: Instant) -> Instant {
+    let ago = if time > 0 { (clock - time).max(0) as u64 } else { 0 };
+    now.checked_sub(Duration::from_nanos(ago * 100)).unwrap_or(now)
 }
 
 impl Frame {
@@ -87,6 +93,11 @@ impl Frame {
         true
     }
 
+    /// この絵を撮った時刻（`now` は今の時刻）。分からなければ `now`。
+    pub fn taken(&self, now: Instant) -> Instant {
+        taken_at(self.time, crate::lag::now_100ns(), now)
+    }
+
     /// 絵が覆っている画面の矩形。
     pub fn bounds(&self) -> Rect {
         Rect { x: self.origin.0, y: self.origin.1, w: self.w as i32, h: self.h as i32 }
@@ -104,7 +115,7 @@ pub struct WindowCapture {
     /// 読み戻し用の板 2 枚（大きさと板）。届いたフレームを交互に写す
     staging: [Option<(u32, u32, ID3D11Texture2D)>; 2],
     /// 写したが、まだ読んでいないフレーム
-    pending: Option<Pending>,
+    copies: Copies,
     /// 最後に読んだ絵の、プールから取り出した時刻と読み終えた時刻
     timing: (i64, i64),
     /// 最後に読み戻した絵。杭の影（stake_shadow.rs）が別のスレッドで同じ絵を読むので、写さずに分け合う
@@ -119,6 +130,40 @@ pub struct WindowCapture {
     fast: bool,
     /// プールの板の数（ふつう 2。低遅延 `LOW_LATENCY_BUFFERS`: `set_buffers`）
     buffers: i32,
+}
+
+/// 読み戻し用の板 2 枚に写したフレームのうち、まだ読んでいない物（古い順）。
+#[derive(Default)]
+struct Copies(Vec<Pending>);
+
+impl Copies {
+    /// 次のフレームを写す板と、それに替えて捨てるフレーム（`count`: これまでに読んだ枚数）。2 枚とも読んでいなければ、
+    /// 新しい方を替える。古い方まで替えていたときは、写し終わる前に次のフレームが届く（GPU が混んでいる）あいだ、1 枚も
+    /// 読めなかった。
+    fn next(&mut self, count: u64) -> (usize, Option<Pending>) {
+        let replaced = if self.0.len() == 2 { self.0.pop() } else { None };
+        (self.0.first().map_or((count as usize + 1) % 2, |p| 1 - p.slot), replaced)
+    }
+
+    /// 写し終わっている（`done`）フレームのうち、いちばん新しい物（`newest`: いちばん新しいフレームだけを見る）。それより古い
+    /// フレームは、変わった所を引き継いで捨てる。
+    fn take(&mut self, newest: bool, mut done: impl FnMut(usize) -> Result<bool>) -> Result<Option<Pending>> {
+        for i in (0..self.0.len()).rev().take(if newest { 1 } else { 2 }) {
+            if done(self.0[i].slot)? {
+                let newer = self.0.split_off(i + 1);
+                let read = std::mem::replace(&mut self.0, newer);
+                return Ok(read.into_iter().reduce(|old, p| Pending { dirty: merged(old.dirty, p.dirty), ..p }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// 続けて届いた 2 枚の、変わった所を合わせる（どちらかが分からなければ None）。
+fn merged(older: Option<Vec<Rect>>, newer: Option<Vec<Rect>>) -> Option<Vec<Rect>> {
+    let (mut all, more) = (older?, newer?);
+    all.extend(more);
+    Some(all)
 }
 
 /// 読み戻し用の板に写したが、まだ読んでいないフレーム。
@@ -206,7 +251,7 @@ impl WindowCapture {
                 session,
                 pool_size,
                 staging: [None, None],
-                pending: None,
+                copies: Copies::default(),
                 timing: (0, 0),
                 last: None,
                 spare: Vec::new(),
@@ -285,7 +330,7 @@ impl WindowCapture {
 
     /// 届いた絵を写したが、まだ読めていないか。
     pub fn reading(&self) -> bool {
-        self.pending.is_some()
+        !self.copies.0.is_empty()
     }
 
     /// 新しい絵が届いていれば読み戻して true（待たない）。
@@ -316,13 +361,16 @@ impl WindowCapture {
         }
         prof.mark("copy");
         // 写したばかりなら、GPU が空いていれば写し終わるのは一瞬: 少しだけ（`READ_SPIN`）読めるか試す。ゲームが
-        // GPU を使っていて写し終わらなければ、待たずに次に見るときに読む
-        let mut r = self.read_pending();
+        // GPU を使っていて写し終わらなければ、待たずに次に見るときに読む（前に写した物が写し終わっていれば、それを読む）
+        let mut r = self.read_copy(copied);
         if copied {
             let until = Instant::now() + READ_SPIN;
-            while matches!(r, Ok(false)) && self.pending.is_some() && Instant::now() < until {
+            while matches!(r, Ok(false)) && Instant::now() < until {
                 std::thread::yield_now();
-                r = self.read_pending();
+                r = self.read_copy(true);
+            }
+            if matches!(r, Ok(false)) {
+                r = self.read_copy(false);
             }
         }
         prof.mark("read");
@@ -330,8 +378,7 @@ impl WindowCapture {
         r
     }
 
-    /// フレームを、まだ読んでいない板（前に写して読んでいない物があれば、もう一方）に写す。前に写して読んで
-    /// いない物は、読まずにこちらに替える（変わった所は合わせる）。
+    /// フレームを、読み戻し用の板に写す（どちらの板に写すかは `Copies::next`）。
     fn copy(&mut self, frame: &Direct3D11CaptureFrame) -> Result<()> {
         let time = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
         let content = frame.ContentSize()?;
@@ -348,9 +395,7 @@ impl WindowCapture {
             tex.GetDesc(&mut desc);
             let w = (content.Width as u32).min(desc.Width);
             let h = (content.Height as u32).min(desc.Height);
-            let replaced = self.pending.take();
-            // 前に写した板（読んでいなければそれ）と違う方へ写す
-            let slot = replaced.as_ref().map_or_else(|| (self.count as usize + 1) % 2, |p| 1 - p.slot);
+            let (slot, replaced) = self.copies.next(self.count);
             let staging = self.staging_for(slot, &desc)?;
             self.ctx.CopyResource(&staging, &tex);
             // すぐ GPU に送る（送らないと、読みに行くまで写し始めない）
@@ -358,34 +403,30 @@ impl WindowCapture {
             // 最初の 1 枚は全部が新しい。読んでいないまま替えた物の変わった所も合わせる
             let mut dirty = if self.last.is_none() { None } else { self.dirty.take() };
             if let Some(old) = replaced {
-                dirty = match (dirty, old.dirty) {
-                    (Some(mut a), Some(b)) => {
-                        a.extend(b);
-                        Some(a)
-                    }
-                    _ => None,
-                };
+                dirty = merged(old.dirty, dirty);
             }
             self.dirty = Some(Vec::new());
             let origin = self.origin_for(w, h);
             let taken = crate::lag::now_100ns();
-            self.pending = Some(Pending { slot, w, h, time, taken, origin, dirty });
+            self.copies.0.push(Pending { slot, w, h, time, taken, origin, dirty });
         }
         Ok(())
     }
 
-    /// 写し終わった板があれば読んで、新しい絵にする（写し終わっていなければ false。待たない）。
-    fn read_pending(&mut self) -> Result<bool> {
-        let Some(p) = self.pending.as_ref() else { return Ok(false) };
-        let Some((_, _, staging)) = self.staging[p.slot].clone() else { return Ok(false) };
-        unsafe {
-            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            match self.ctx.Map(&staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut map)) {
-                Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(false),
-                Err(e) => return Err(e),
+    /// 写し終わった板があれば読んで、新しい絵にする（写し終わっていなければ false。待たない。`newest` は `Copies::take`）。
+    fn read_copy(&mut self, newest: bool) -> Result<bool> {
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        let (ctx, boards) = (&self.ctx, &self.staging);
+        let done = |slot: usize| {
+            let Some((_, _, board)) = &boards[slot] else { return Ok(false) };
+            match unsafe { ctx.Map(board, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut map)) } {
+                Ok(()) => Ok(true),
+                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(false),
+                Err(e) => Err(e),
             }
-            let p = self.pending.take().expect("pending");
+        };
+        let Some(p) = self.copies.take(newest, done)? else { return Ok(false) };
+        unsafe {
             let row = (p.w * 4) as usize;
             // 前の絵のバッファを使い回す。毎回 9 MB（1920x1200）を確保して 0 で埋めると、それだけで 4 ms かかり
             // （コピーそのものは 0.4 ms）、メモリも毎フレーム触り直していた（docs/review-speed-quality-model §1.3）
@@ -405,7 +446,9 @@ impl WindowCapture {
                     bgra[y * row..(y + 1) * row].copy_from_slice(src);
                 }
             }
-            self.ctx.Unmap(&staging, 0);
+            if let Some((_, _, board)) = &self.staging[p.slot] {
+                self.ctx.Unmap(board, 0);
+            }
             self.count += 1;
             // 変わった所は画面の座標にして渡す
             let dirty = p
@@ -481,5 +524,73 @@ impl Drop for WindowCapture {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_a_picture_was_taken_is_put_on_our_clock() {
+        let (now, clock) = (Instant::now(), 50_000_000_000);
+        let ago = |time: i64| now - taken_at(time, clock, now);
+        assert_eq!(ago(clock - 300_000), Duration::from_millis(30));
+        assert_eq!(ago(clock + 40_000), Duration::ZERO, "画面に出る予定の時刻");
+        assert_eq!(ago(0), Duration::ZERO, "時刻の付いていない絵");
+    }
+
+    fn pending(slot: usize, time: i64, dirty: Option<Vec<Rect>>) -> Pending {
+        Pending { slot, w: 0, h: 0, time, taken: 0, origin: (0, 0), dirty }
+    }
+
+    /// `every` ms おきに届くフレームを、写すのに `busy` ms かかる GPU で、`poll` ms おきに見に行ったときに読めた
+    /// （いつ、いつ届いたフレーム）
+    fn read_back(every: i64, busy: i64, poll: i64) -> Vec<(i64, i64)> {
+        let (mut copies, mut ready, mut newest, mut read) = (Copies::default(), [0; 2], -1, Vec::new());
+        for t in (0..1000).step_by(poll as usize) {
+            let came = t / every * every;
+            if came > newest {
+                let (slot, _) = copies.next(read.len() as u64);
+                copies.0.push(pending(slot, came, None));
+                (ready[slot], newest) = (t + busy, came);
+            }
+            if let Some(p) = copies.take(false, |slot| Ok(ready[slot] <= t)).unwrap() {
+                read.push((t, p.time));
+            }
+        }
+        read
+    }
+
+    #[test]
+    fn a_busy_gpu_does_not_starve_the_reader() {
+        // 標準は 50 ms、低遅延は 16 ms おきに届く。写し終わる前に次が届いても、途切れずに読める
+        for (every, busy, poll) in [(50, 28, 31), (50, 45, 31), (16, 12, 15), (16, 20, 4), (16, 40, 4)] {
+            let read = read_back(every, busy, poll);
+            let gap = read.windows(2).map(|p| p[1].0 - p[0].0).max().unwrap_or(1000);
+            let late = read.iter().map(|(at, came)| at - came).max().unwrap_or(1000);
+            let what = format!("{every} ms おき・写すのに {busy} ms: {} 枚・間 {gap}・遅れ {late}", read.len());
+            assert!(gap <= busy.max(every) + 2 * poll && late <= 2 * busy.max(every) + poll, "{what}");
+            assert!(read.windows(2).all(|p| p[0].1 < p[1].1), "{what}: 古い順に読む");
+        }
+        // すぐ写し終わるなら、届いた物を全部、届いたときに読む
+        let read = read_back(50, 0, 10);
+        assert!(read.len() == 20 && read.iter().all(|(at, came)| at == came), "{read:?}");
+    }
+
+    #[test]
+    fn changes_of_a_skipped_picture_are_handed_to_the_next() {
+        let r = |x: i32| Rect { x, y: 0, w: 5, h: 5 };
+        let two = |a: Option<Vec<Rect>>| Copies(vec![pending(0, 1, a), pending(1, 2, Some(vec![r(20)]))]);
+        // 古い方だけ写し終わっていれば、それを読んで、新しい方は残す
+        let mut copies = two(Some(vec![r(10)]));
+        assert!(copies.take(true, |slot| Ok(slot == 0)).unwrap().is_none(), "新しい方はまだ");
+        let p = copies.take(false, |slot| Ok(slot == 0)).unwrap().unwrap();
+        assert_eq!((p.time, p.dirty, copies.0.len()), (1, Some(vec![r(10)]), 1));
+        // どちらも写し終わっていれば、新しい方を読む。変わった所は、古い方の分も
+        let mut copies = two(Some(vec![r(10)]));
+        let p = copies.take(false, |_| Ok(true)).unwrap().unwrap();
+        assert_eq!((p.time, p.dirty, copies.0.len()), (2, Some(vec![r(10), r(20)]), 0));
+        assert_eq!(two(None).take(false, |_| Ok(true)).unwrap().unwrap().dirty, None, "分からない所があった");
     }
 }

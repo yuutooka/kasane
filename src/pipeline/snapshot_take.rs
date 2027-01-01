@@ -175,6 +175,7 @@ impl Reader {
             "mode": options.mode.name(),
             "engine": self.translator.engine(),
             "source": self.source.code(),
+            "subs": self.subs().into_iter().flatten().map(|s| s.code()).collect::<Vec<_>>(),
             "summary": {
                 "pieces": self.map.pieces.len(),
                 "fresh": self.map.fresh.len(),

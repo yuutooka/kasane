@@ -834,8 +834,13 @@ fn worth_translating(text: &str) -> bool {
 /// 中の英単語（「Config 設定確認」）は日本語の行。引用符の外に何も無ければ（行ぜんぶが引用）、行の全体で数える。
 /// モデル（K2）の書きの種類の正解も、同じ決め方にそろえる（docs/coordination/to-model-design.md 2026-10-29）。
 pub fn english_line(text: &str) -> bool {
+    letter_line(text, |c| c.is_ascii_alphabetic())
+}
+
+/// `english_line` の決め方を、字 `letter` の言語に当てる（アクセント付きのラテン文字・キリル文字）
+pub fn letter_line(text: &str, letter: impl Fn(char) -> bool) -> bool {
     let count = |t: &str| {
-        let letters = t.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        let letters = t.chars().filter(|&c| letter(c)).count();
         (letters, t.chars().filter(|&c| crate::look::typeset::is_ja(c)).count())
     };
     let outside = strip_quoted(text);

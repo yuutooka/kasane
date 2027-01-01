@@ -12,16 +12,19 @@ using Microsoft.UI.Xaml.Media.Imaging;
 namespace Kasane.Panel.Pages;
 
 /// <summary>
-/// 背景の形の見本の絵。%USERPROFILE%\.kasane\panel-samples に、本物の処理で作った見本（design/tools/real_samples.ps1 と
-/// make_real_samples.py）があればそれを、無ければパネルに入っている絵（Assets/shape-*.png）を使う。
+/// 背景の形の見本の絵: パネルに入っている絵（Assets/shape-*.png）。開発者向けの頁で「見本に自分の画面を使う」を入れると、
+/// %USERPROFILE%\.kasane\panel-samples に本物の処理で作った見本（design/tools/real_samples.ps1 と make_real_samples.py）を使う。
 /// </summary>
 public readonly record struct Samples(string Dir, string Prefix, bool Real)
 {
+    static string Own => KasaneFiles.PathOf("panel-samples");
+
+    /// <summary>自分の画面から作った見本があるか。</summary>
+    public static bool HasOwn => File.Exists(Path.Combine(Own, "before.png")) && File.Exists(Path.Combine(Own, "soft.png"));
+
     public static Samples Find()
     {
-        var real = KasaneFiles.PathOf("panel-samples");
-        if (File.Exists(Path.Combine(real, "before.png")) && File.Exists(Path.Combine(real, "soft.png")))
-            return new Samples(real, "", true);
+        if (Prefs.OwnSample && HasOwn) return new Samples(Own, "", true);
         return new Samples(Path.Combine(AppContext.BaseDirectory, "Assets"), "shape-", false);
     }
 
@@ -232,6 +235,8 @@ public sealed partial class DisplayPage : UserControl
             tab.Checked += (_, _) => OnPart(part);
         AttachNotes();
         Prefs.Changed += ShowStage;
+        Look.Applied += ShowStage;
+        PageScroller.ViewChanged += (_, _) => ScrollFade.Opacity = Math.Min(1, PageScroller.VerticalOffset / 16);
         // 表示モードなどが変わったら、一言も合わせる（行をポイントしている間は、その行の説明のまま）
         Live.Changed += () =>
         {
@@ -241,7 +246,7 @@ public sealed partial class DisplayPage : UserControl
         ShowStage();
         ShowPart(Prefs.DisplayPart);
         MakeFloat();
-        SizeChanged += (_, e) => Arrange(e.NewSize.Width, e.NewSize.Height);
+        SizeChanged += (_, _) => Arrange();
     }
 
     /// <summary>タブを開く（"how" 表示のしかた・"look" 訳文の見た目・"fit" 収まらないとき）。--layout-check からも使う。</summary>
@@ -288,36 +293,19 @@ public sealed partial class DisplayPage : UserControl
     }
 
     /// <summary>
-    /// 頁の幅に合わせて余白を決める。狭いときは詰める。小さな窓は見本の比のまま、頁の高さの 1/4 ほどまでに収める。
+    /// 横長の絵を、幅いっぱいに置く。上下は 3 割まで切ってよい（舟と字は真ん中にあるので残る）。
+    /// 帯の後ろに入る分まで届かないときだけ、少し大きくする。
     /// </summary>
-    void Arrange(double width, double height)
+    void FitWide(double width, double picture)
     {
-        if (width <= 0) return;
-        var small = width < 600;
-        var left = small ? 16 : 36;
-        var right = small ? 16 : 40;
-        NameRow.Padding = new Thickness(left, small ? 10 : 14, right, small ? 10 : 12);
-        Stage.Padding = new Thickness(left, small ? 12 : 16, right, small ? 16 : 22);
-        var room = Math.Min(width, 1000) - left - right; // 1000 は下の設定の幅の上限（Body の列の MaxWidth）。右端をそろえる
-        var tall = Math.Clamp(height * 0.24, 90, 230);
-        var wide = Math.Min(room, Math.Max(480, Math.Round(tall * _ratio)));
-        AppWindow.Width = wide;
-        if (!_left.Floating) // 切り離している間は、切り離したときの大きさのまま
-        {
-            Sample.Width = wide - 2;
-            Sample.Height = Math.Round((wide - 2) / _ratio);
-            SampleBox.Height = Math.Round(Math.Clamp(tall, Sample.Height * 0.7, Sample.Height));
-            NoteBox.Height = small ? 62 : 46;
-        }
-        _left.FitSlot();
-        ArrangeTall(wide, room);
-        ShowBands();
-        Scale.Width = small ? 150 : 240; // 狭いときも「既定に戻す」まで入るように
+        var wide = Math.Max(width, (picture + Reach) * _ratio);
+        var high = wide / _ratio;
+        SampleBox.Height = Reach + picture;
+        Canvas.SetLeft(Sample, (width - wide) / 2);
+        Canvas.SetTop(Sample, Math.Clamp(Reach + (picture - high) / 2, Reach + picture - high, 0));
+        if (Sample.Width == wide && Sample.Height == high) return;
+        (Sample.Width, Sample.Height) = (wide, high);
         ShowLive();
-        // 狭いときは、題の印を外し、右端は「しまう」だけにして 3 つのタブを入れる
-        WindowMark.Visibility = wide < 460 ? Visibility.Collapsed : Visibility.Visible;
-        _left.ShowMarks();
-        Body.Padding = new Thickness(left, 4, right, small ? 32 : 40);
     }
 
     /// 優先度の見せ方: 0 は「標準」、正は「先に」、負は「後に」（+1 でその手の費用が半分）
@@ -456,23 +444,51 @@ public sealed partial class DisplayPage : UserControl
         Say(null);
     }
 
-    /// <summary>小さな窓の後ろ（<see cref="Prefs.Stage"/>）。透かすのは、この頁を開いている間だけ。</summary>
+    /// <summary>見本の後ろの地（<see cref="Prefs.Stage"/>）。下へ消える。透かすのは、この頁を開いている間だけ。</summary>
     void ShowStage()
     {
         var kind = Prefs.Stage;
         var clear = kind == "clear";
         Look.ClearContent(clear && Visibility == Visibility.Visible);
-        Stage.Background = kind == "thin" ? Look.Brush("BandBrush") : null;
+        var page = Look.ContentColor();
+        if (kind == "thin" && Look.Brush("BandBrush") is SolidColorBrush band)
+        {
+            Ground.Background = Fading(band.Color, _at.GroundFrom, 1);
+            Ground.Opacity = _at.GroundStrength;
+            // 送った行は、そこに見えている地の色へ消す
+            var left = _at.Ground > 0 ? Math.Clamp((1 - _at.Cut / _at.Ground) / (1 - _at.GroundFrom), 0, 1) * _at.GroundStrength * band.Color.A / 255 : 0;
+            byte Mix(byte a, byte b) => (byte)Math.Round(a + (b - a) * left);
+            page = Windows.UI.Color.FromArgb(page.A, Mix(page.R, band.Color.R), Mix(page.G, band.Color.G), Mix(page.B, band.Color.B));
+        }
+        else Ground.Background = null;
+        ScrollFade.Fill = clear ? null : Fading(page, 0, 0.84);
         NameRow.Background = clear ? Look.Brush("PageLayerBrush") : null;
         // 並びの地は null にしない（透明にする）。null だと、行のすき間と使えない行の上でマウスを受けず、ホイールが効かない（2026-12-26）
         PageScroller.Background = clear ? Look.Brush("PageLayerBrush") : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
         NameRow.CornerRadius = new CornerRadius(clear ? 7 : 0, 0, 0, 0);
     }
 
+    /// <summary>上から下へ消える色。from までは濃いまま。半分まで来たときに残る濃さは、half が 1 ならまっすぐ、小さいほど早く薄れる。</summary>
+    static LinearGradientBrush Fading(Windows.UI.Color color, double from, double half)
+    {
+        GradientStop At(double offset, double strength) =>
+            new() { Offset = offset, Color = Windows.UI.Color.FromArgb((byte)Math.Round(color.A * strength), color.R, color.G, color.B) };
+        return new LinearGradientBrush
+        {
+            StartPoint = new(0, 0), EndPoint = new(0, 1),
+            GradientStops = { At(0, 1), At(from, 1), At((from + 1) / 2, half / 2), At(1, 0) },
+        };
+    }
+
     // ---- 窓の中の一言 ----
 
     SettingRow? _pointed;
 
+    /// <summary>
+    /// 設定の説明は、行には出さず、ポイントした（キーで移った）ときに見本の一言に出す（文字が多くなりすぎるので、
+    /// 絵と体験で伝えたい）。読み上げソフトには、これまでどおり操作の説明（HelpText）として伝わる。
+    /// 開発者向けの頁の「説明をいつも出す」（<see cref="Prefs.NotesAlways"/>）で、行の中に戻せる。
+    /// </summary>
     void AttachNotes()
     {
         var rows = Rows(Body).ToList();
@@ -536,7 +552,9 @@ public sealed partial class DisplayPage : UserControl
                 _ => "訳が長くて入りきらないときの、収め方です。",
             };
         text ??= "";
-        if (Note.Text != text) Note.Text = text;
+        // 一言の出る所は 2 つあり、見えているのは片方だけ（FitNote）
+        foreach (var note in new[] { Note, SideText })
+            if (note.Text != text) note.Text = text;
     }
 
     // ---- 今の設定で描く字 ----

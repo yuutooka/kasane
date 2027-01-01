@@ -478,7 +478,15 @@ public sealed partial class MainWindow : Window
         timer.Tick += (_, _) =>
         {
             if (!steps.TryDequeue(out var step)) { timer.Stop(); return; }
-            if (step.Split(',') is [var dx, var dy, .. var rest]) DisplayPage.PreviewDrag(int.Parse(dx), int.Parse(dy), rest is ["tall"]);
+            if (step.Split(',') is not [var dx, var dy, .. var rest]) return;
+            var tall = rest.Contains("tall");
+            if (!rest.Contains("hold"))
+            {
+                DisplayPage.PreviewDrag(int.Parse(dx), int.Parse(dy), tall);
+                return;
+            }
+            DisplayPage.PreviewGrab(tall);
+            DisplayPage.PreviewMove(int.Parse(dx), int.Parse(dy), tall);
         };
         timer.Start();
     }

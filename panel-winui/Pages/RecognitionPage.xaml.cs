@@ -8,8 +8,7 @@ public sealed partial class RecognitionPage : UserControl
     public RecognitionPage()
     {
         InitializeComponent();
-        // 読む言語（本体の `source_lang`。src/lang.rs。韓国語・中国語は試験的）
-        Bind.Choice(SourceLang, "source_lang", ["en", "ko", "zh-Hans", "zh-Hant", "auto"], "en");
+        BindLanguages();
         Bind.Toggle(Uia, "uia", false);
         // 入力欄とパスワード欄の場所だけを調べて、読まない・学習データでも塗る（本体の `protect_inputs`。pipeline/inputs.rs）
         Bind.Toggle(ProtectInputs, "protect_inputs", true);

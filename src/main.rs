@@ -29,6 +29,7 @@ mod local;
 mod look;
 mod map;
 mod marian;
+mod mixed;
 mod net;
 mod npu_churn;
 mod observe;
@@ -217,6 +218,7 @@ fn main() {
             2
         }
     };
+    trace::flush();
     std::process::exit(code);
 }
 
@@ -308,6 +310,7 @@ fn translate_cli(name: &str, texts: &[String]) -> i32 {
         context: true,
         source,
         terms: Vec::new(),
+        again: 0,
         blocks: texts
             .iter()
             .enumerate()
@@ -751,14 +754,14 @@ fn k2_dump(part: &str) -> i32 {
                 }
             }
             // 本体と同じく、窓全体を OCR で読み、読み落としを K2 で拾って読み直す
-            let read = match ocr::Ocr::new().and_then(|e| Ok((e.read_turned(&bgra, w as u32, h as u32)?, e))) {
+            let read = match ocr::Ocr::new().and_then(|e| Ok((e.read_words(&bgra, w as u32, h as u32)?, e))) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("OCR で読めません: {e}");
                     return 1;
                 }
             };
-            let ((read, words, turned), engine) = read;
+            let ((read, words), engine) = read;
             // 本体と同じ共有の検出器で（ONNX Runtime の環境はプロセスに 1 つなので、上の物を閉じてから）
             drop(det);
             k2::start();
@@ -839,7 +842,7 @@ fn k2_dump(part: &str) -> i32 {
                     for l in read.into_iter().chain(r.extra.clone()) {
                         if pipeline::on_japanese(&r.seen, l.rect) && !pipeline::clearly_english(&l.text) {
                             show("- 日本語の所", &l);
-                        } else if r.support.as_deref().is_some_and(|s| pipeline::without_text(s, &l, turned)) {
+                        } else if r.support.as_deref().is_some_and(|s| pipeline::without_text(s, &l)) {
                             show("- 字の無い所", &l);
                         } else {
                             kept.push(l);
@@ -1466,6 +1469,7 @@ impl App {
                 self.command_seen = Some(id);
                 match cmd.as_str() {
                     "refresh" => self.refresh_all(),
+                    "retranslate" => self.readers.targets().into_iter().for_each(|t| self.readers.retranslate(t)),
                     "clear_tm" => {
                         if let Ok(mut tm) = self.tm.lock() {
                             tm.clear();

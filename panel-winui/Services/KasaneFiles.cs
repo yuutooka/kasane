@@ -7,7 +7,7 @@ namespace Kasane.Panel.Services;
 /// <summary>
 /// kasane 本体とやり取りするファイル（本体の src/panel.rs と同じ置き場所・同じ書き方）。
 /// - settings.json: パネルが書き、本体が見張って読む。ほかの項目は残して一部だけ書き換える（本体も Ctrl+Alt+M で書く）
-/// - command.json: 頼みごと。{"id": 時刻（ミリ秒）, "cmd": "refresh" | "clear_tm" | "quit"}
+/// - command.json: 頼みごと。{"id": 時刻（ミリ秒）, "cmd": "refresh" | "retranslate" | "clear_tm" | "reload_engine" | "quit"}
 /// - status.json: 本体が 1 秒ごとに書く。updated が 4 秒より古ければ止まっているとみなす
 /// 書くときは一時ファイルに書いてから置き換える（読む側が書きかけを読まないように）。
 /// </summary>

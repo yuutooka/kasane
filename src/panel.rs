@@ -2,8 +2,8 @@
 //! パネルが無くても kasane はそのまま動く。
 //!
 //! - `settings.json`: パネルが書き、kasane が読む。`{"engine": "deepl"}`（翻訳エンジン）
-//! - `command.json`: パネルからの頼みごと。`{"id": 3, "cmd": "refresh"}`（refresh / clear_tm / quit）。
-//!   id が前と違うときだけ実行する
+//! - `command.json`: パネルからの頼みごと。`{"id": 3, "cmd": "refresh"}`（refresh / retranslate / clear_tm /
+//!   reload_engine / quit）。id が前と違うときだけ実行する
 //! - `status.json`: kasane が 1 秒ごとに書き、パネルが読む（動いているか・エンジン・訳している窓）
 //! - `preview.json`: パネルが出している見本の窓。`{"hwnd": 1234, "shown": 出した時刻（ミリ秒）, "pid": パネルのプロセス}`、
 //!   hwnd が 0 なら出していない。kasane は、出している間だけその窓に重ねて訳す（ホットキーでは選べない窓のための入り口）。
@@ -557,7 +557,8 @@ pub struct Options {
     /// 上に開いた窓も訳す（`follow`。標準は切）: 訳している窓の手前に、同じアプリの窓（選ぶたびに開く窓・ツールチップ・
     /// メニュー）が開いたら、その窓にも自動で重ね、閉じたら外す（main.rs の `follow_popups`）
     pub follow: bool,
-    /// 読む言語（`source_lang`: en / ko / zh-Hans / zh-Hant / auto。標準は en。試験的。lang.rs）。OCR の言語と、翻訳器に
+    /// 読む言語（`source_lang`: en / ko / zh-Hans / zh-Hant / de / fr / es / it / pt / ru / auto。標準は en。`en+ko+zh-Hans` のように
+    /// サブの言語も足せる。試験的。lang.rs・mixed.rs）。OCR の言語と、翻訳器に
     /// 渡す元の言語。英語のほかは K2・R1 を使わず OCR だけで読む
     pub source_lang: crate::lang::SourceLang,
     /// 読み上げソフト（ナレーター・NVDA）に重ねの窓の字を UIA で出す（`screen_reader*`。標準は切。プライベートの間・

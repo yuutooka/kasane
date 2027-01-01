@@ -110,7 +110,7 @@ public sealed partial class StagePage
             };
             choices.Moved += spot => Keys.Lay(spot);
         }
-        choices.Picked += id => Live.Set(key, id);
+        choices.Picked += id => Live.Set(key, scene == Scene.Read ? ReadLanguages.Now.With(id).Text : id); // サブの言語は残す
         choices.Toggled += (id, on) => Live.Set(id, on);
         choices.Closed += () => Go(Scene.Inside);
         choices.Named += Part; // 指した物の名前が出たら、はじめての説明は引っ込める
@@ -277,14 +277,15 @@ public sealed partial class StagePage
         var light = Live.Str(Live.Settings, "slip_tone", "auto") == "light";
         var strength = (float)(Live.Settings["slip_opacity"] is JsonValue v && v.TryGetValue<double>(out var given) ? given : 0.6);
         Name(Lane.Screen, windows > 0 ? $"{windows} つの窓" : "アプリの画面");
-        Name(Lane.Read, Named(Tongues, Live.Str(Live.Settings, "source_lang", "en")));
+        var tongue = ReadLanguages.Now.Main;
+        Name(Lane.Read, OcrPacks.Plain(tongue) ?? Named(Tongues, tongue));
         Name(Lane.Turn, Named(Turns, Live.Str(Status, "engine", picked)));
         Name(Lane.Ground, Named(Shapes, shape));
         Name(Lane.Text, Named(Modes, mode));
         Retell(shape, light, strength);
         _world.Shape(shape, light, strength);
         foreach (var choices in _choices.Values) choices.Dress(shape, light, strength);
-        foreach (var (scene, value) in new[] { (Scene.Ground, shape), (Scene.Text, mode), (Scene.Turn, picked), (Scene.Read, Live.Str(Live.Settings, "source_lang", "en")) })
+        foreach (var (scene, value) in new[] { (Scene.Ground, shape), (Scene.Text, mode), (Scene.Turn, picked), (Scene.Read, ReadLanguages.Now.Main) })
             if (_choices.TryGetValue(scene, out var choices)) choices.Choose(value);
 
         if (_choices.TryGetValue(Scene.Screen, out var screen))

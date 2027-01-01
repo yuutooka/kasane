@@ -114,13 +114,20 @@ pub fn fingerprint(text: &str) -> u64 {
     h
 }
 
+/// 書く係への頼み。
+enum Job {
+    Write(Event),
+    /// ここまでの記録を書き出したら知らせる
+    Flush(Sender<()>),
+}
+
 /// 最近の記録をメモリに持つ件数。
 const RECENT: usize = 10_000;
 /// これを超えたら古いファイルに回す（バイト）。
 const ROTATE_AT: u64 = 20 * 1024 * 1024;
 
 struct Tracer {
-    tx: Sender<Event>,
+    tx: Sender<Job>,
     recent: Mutex<VecDeque<Event>>,
     start: Instant,
 }
@@ -133,7 +140,7 @@ fn tracer() -> Option<&'static Tracer> {
             if std::env::var("KASANE_TRACE").is_ok_and(|v| v == "0") {
                 return None;
             }
-            let (tx, rx) = channel::<Event>();
+            let (tx, rx) = channel::<Job>();
             let dir = crate::panel::dir();
             std::thread::Builder::new().name("trace".into()).spawn(move || write_loop(rx, dir)).ok()?;
             Some(Tracer { tx, recent: Mutex::new(VecDeque::with_capacity(RECENT)), start: Instant::now() })
@@ -142,15 +149,28 @@ fn tracer() -> Option<&'static Tracer> {
 }
 
 /// 書く係: 届いた記録をファイルに追記する。まとめて書き、1 秒ごとに書き出す。
-fn write_loop(rx: std::sync::mpsc::Receiver<Event>, dir: std::path::PathBuf) {
+fn write_loop(rx: std::sync::mpsc::Receiver<Job>, dir: std::path::PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("trace.jsonl");
     let open = || std::fs::OpenOptions::new().create(true).append(true).open(&path).ok().map(std::io::BufWriter::new);
     let mut file = open();
     let mut written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let every = Duration::from_secs(1);
+    let mut flushed = Instant::now();
     loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(e) => {
+        let job = rx.recv_timeout(every);
+        // 記録が続いていても、1 秒ごとには書き出す
+        if !matches!(job, Ok(Job::Write(_))) || flushed.elapsed() >= every {
+            if let Some(f) = file.as_mut() {
+                let _ = f.flush();
+            }
+            flushed = Instant::now();
+        }
+        match job {
+            Ok(Job::Flush(done)) => {
+                let _ = done.send(());
+            }
+            Ok(Job::Write(e)) => {
                 let line = e.to_json();
                 if let Some(f) = file.as_mut() {
                     let _ = writeln!(f, "{line}");
@@ -163,16 +183,18 @@ fn write_loop(rx: std::sync::mpsc::Receiver<Event>, dir: std::path::PathBuf) {
                     written = 0;
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(f) = file.as_mut() {
-                    let _ = f.flush();
-                }
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    if let Some(mut f) = file {
-        let _ = f.flush();
+}
+
+/// ここまでの記録を、ファイルに書き終えるまで待つ（プロセスを終える前に呼ぶ。呼ばないと最後の記録を失う）。
+pub fn flush() {
+    let Some(t) = TRACER.get().and_then(Option::as_ref) else { return };
+    let (done, wait) = channel();
+    if t.tx.send(Job::Flush(done)).is_ok() {
+        let _ = wait.recv_timeout(Duration::from_secs(2));
     }
 }
 
@@ -211,7 +233,7 @@ pub fn record(
         }
         r.push_back(e.clone());
     }
-    let _ = t.tx.send(e);
+    let _ = t.tx.send(Job::Write(e));
 }
 
 /// 記録の時計（kasane が動き始めてからのミリ秒。記録の `t` と同じ）。記録を止めていれば 0。
@@ -257,5 +279,36 @@ mod tests {
         assert_eq!(v["code"], "no_fit");
         assert_eq!(v["r"], json!([1, 2, 3, 4]));
         assert_eq!(v["n"], 11);
+    }
+
+    #[test]
+    fn a_flush_writes_out_everything_recorded_so_far() {
+        // 再生の終わりなど、すぐ終わるプロセスは、書き出しを待たないと最後の記録を失う
+        let dir = std::env::temp_dir().join(format!("kasane-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, rx) = channel();
+        let to = dir.clone();
+        std::thread::spawn(move || write_loop(rx, to));
+        let e = Event {
+            t_ms: 1,
+            app: "a.exe".into(),
+            frame: 1,
+            stage: Stage::Read,
+            code: "new",
+            key: 1,
+            fp: 1,
+            chars: 1,
+            rect: None,
+            detail: String::new(),
+        };
+        for _ in 0..3 {
+            tx.send(Job::Write(e.clone())).unwrap();
+        }
+        let (done, wait) = channel();
+        tx.send(Job::Flush(done)).unwrap();
+        assert!(wait.recv_timeout(Duration::from_millis(500)).is_ok(), "書き出したと知らせない");
+        let lines = std::fs::read_to_string(dir.join("trace.jsonl")).unwrap().lines().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lines, 3);
     }
 }

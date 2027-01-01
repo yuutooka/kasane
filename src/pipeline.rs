@@ -14,8 +14,11 @@ mod occlusion;
 mod painter;
 mod probe;
 mod reading;
+mod retranslate;
 mod snapshot_take;
+mod subs;
 mod swap;
+mod typed_end;
 mod w2;
 
 use std::collections::{HashMap, HashSet};
@@ -263,8 +266,10 @@ const K2_REREAD_X_HEIGHT: f32 = 14.0;
 /// 読み取りのスレッドへの知らせ。
 pub enum ReaderMsg {
     Stop,
-    /// やり直し: 出している訳を全部消して読み直し、諦めた文もやり直す
+    /// やり直し（レイアウトを再認識）: 出している訳を全部消して読み直し、諦めた文もやり直す。訳は翻訳メモリの物を使う
     Refresh,
+    /// 再翻訳: 出している訳を残したまま、翻訳エンジンにもう一度頼む（pipeline/retranslate.rs）
+    Retranslate,
     /// 右ダブルクリックの記録（snapshot.rs）: やり直しの前に、いまの状態と元の画面を残す（pipeline/snapshot_take.rs）
     Snapshot,
     /// 表示の設定（文字の大きさ・吹き出し）が変わった: 出している訳をその場で描き直す（消さない）
@@ -915,6 +920,42 @@ fn retry_numbers(
         .collect()
 }
 
+/// 翻訳器に頼まずに決まる訳（窓の言語は `window`）。英語の文だけ: ほかのラテン文字の言語では、同じ綴りが別の意味のことが
+/// あり、英語の辞書に無い語も名前とは限らない（独語の「Einstellungen」）
+/// - 画面の札によく出る語は、決まった訳
+/// - 辞書に無い 1 語の札（町・人の名前）は訳さない: 原文と同じ訳として返す（描く側は、原文と同じ訳は描かない）
+pub(crate) fn fixed_label(text: &str, window: crate::lang::Source) -> Option<String> {
+    if !crate::lang::of_text(text, window).english() {
+        return None;
+    }
+    if let Some(ja) = jastyle::ui_label(text) {
+        return Some(ja.to_string());
+    }
+    jastyle::keep_as_name(text).then(|| text.to_string())
+}
+
+/// 数の書き方が英語と違う言語（独・仏・露など）のブロックの数を、英語の書き方にそろえる（`lang::english_digits`）。
+/// サブの言語（`subs`）の文は、その言語の書き方で見る
+pub(crate) fn english_digits(blocks: &mut [UiaBlock], window: crate::lang::Source, subs: crate::lang::Subs) {
+    for b in blocks {
+        if let Some(text) = crate::lang::english_digits(&b.text, crate::lang::of_mixed(&b.text, window, subs)) {
+            b.text = text;
+        }
+    }
+}
+
+/// 翻訳メモリのアプリの名前。英語と同じ字を使う言語では、同じ綴りの別の語（独語の Gift は毒）が混ざらないよう、言語ごとに
+/// 分ける。字の違う言語は文も違うので、今までどおり
+fn memory_app(app: &str, window: crate::lang::Source) -> String {
+    if window.latin() && !window.english() {
+        format!("{app}@{}", window.code())
+    } else {
+        app.to_string()
+    }
+}
+
+/// 数が原文と合わない訳 `ja` を、出さずに原文のまま残すか（設定 `changed_numbers` = source）。標準は出す: 数 1 つの
+/// ために段落が丸ごと英語のまま残るより、訳を読めるほうがよい。
 pub(crate) fn withheld(text: &str, ja: &str, rule: crate::panel::ChangedNumbers) -> bool {
     rule == crate::panel::ChangedNumbers::Source && !jastyle::numbers_kept(text, ja)
 }
@@ -971,22 +1012,49 @@ struct OcrLangs {
     ja: Option<Option<Ocr>>,
     /// 作れなかった言語（もう一度は作らない。知らせは 1 回）
     missing: HashSet<crate::lang::Source>,
+    /// その言語の OCR が入っていないまま読んでいる言語（あとから言語パックが入ったら、作り直す）
+    lacking: HashSet<crate::lang::Source>,
     /// 自動で選んだ言語と、選んだ時刻
     picked: Option<(crate::lang::Source, Instant)>,
+    /// エンジンを作る所と、その言語の OCR が入っているかを見る所（テストで替える）
+    open: fn(crate::lang::Source) -> windows::core::Result<Ocr>,
+    have: fn(crate::lang::Source) -> bool,
 }
 
 impl OcrLangs {
     fn new(en: Ocr) -> Self {
         let mut engines = HashMap::new();
         engines.insert(crate::lang::Source::En, en);
-        Self { engines, ja: None, missing: HashSet::new(), picked: None }
+        Self {
+            engines,
+            ja: None,
+            missing: HashSet::new(),
+            lacking: HashSet::new(),
+            picked: None,
+            open: Ocr::for_source,
+            have: Ocr::available,
+        }
     }
 
     /// 言語 `source` のエンジン（入っていなければ英語のエンジンで読む）
     fn engine(&mut self, source: crate::lang::Source) -> &Ocr {
+        if self.lacking.contains(&source) && (self.have)(source) {
+            self.lacking.remove(&source);
+            self.missing.remove(&source);
+            self.engines.remove(&source);
+        }
         if !self.engines.contains_key(&source) && !self.missing.contains(&source) {
-            match Ocr::for_source(source) {
+            if !(self.have)(source) {
+                self.lacking.insert(source);
+            }
+            match (self.open)(source) {
                 Ok(e) => {
+                    if e.borrowed() {
+                        eprintln!(
+                            "{}の OCR が入っていないので、英語の OCR で読みます（アクセントの付いた字が一部くずれます）",
+                            source.label()
+                        );
+                    }
                     self.engines.insert(source, e);
                 }
                 Err(e) => {
@@ -1004,7 +1072,7 @@ impl OcrLangs {
     fn choose(&mut self, want: crate::lang::SourceLang, px: &[u8], w: u32, h: u32) -> crate::lang::Source {
         use crate::lang::{Source, SourceLang};
         let source = match want {
-            SourceLang::Fixed(s) => {
+            SourceLang::Fixed(s) | SourceLang::Mixed(s, _) => {
                 self.picked = None;
                 s
             }
@@ -1098,9 +1166,9 @@ impl OcrWorker {
                         }
                     }
                     let engine = langs.engine(source);
-                    // K2・R1（ラテン文字で学んだ NPU の行の検出と読み）は英語のときだけ: 漢字の行を日本語として捨て、
-                    // ハングルを英字に読み替えるおそれがある（lang.rs）
-                    let k2_on = job.k2 && source.latin();
+                    // K2・R1（英語で学んだ NPU の行の検出と読み）は英語のときだけ: 漢字の行を日本語として捨て、
+                    // ハングル・アクセント付きの語を英字に読み替えるおそれがある（lang.rs）
+                    let k2_on = job.k2 && source.english();
                     if k2_on {
                         crate::k2::start();
                     }
@@ -1122,7 +1190,7 @@ impl OcrWorker {
                                 (found, ahead)
                             })
                         });
-                        let read = engine.read_turned(&job.px, w, h).map_err(|e| e.to_string());
+                        let read = engine.read_words(&job.px, w, h).map_err(|e| e.to_string());
                         let ocr_ms = started.elapsed().as_secs_f64() * 1000.0;
                         ocr_done.store(true, std::sync::atomic::Ordering::Release);
                         ((read, ocr_ms), detect.map(|d| d.join().unwrap_or_default()))
@@ -1132,13 +1200,12 @@ impl OcrWorker {
                         memo.cache.extend(ahead);
                         found
                     });
-                    let (lines, words, turned) = match read {
-                        Ok((l, w, turned)) => (Ok(l), w, turned),
-                        Err(e) => (Err(e), Vec::new(), false),
+                    let (lines, words) = match read {
+                        Ok((l, w)) => (Ok(l), w),
+                        Err(e) => (Err(e), Vec::new()),
                     };
                     let k2 = match (&lines, k2_on) {
-                        (Ok(l), true) => k2_reread_with(engine, &job.px, job.area, l, &words, &mut memo, detected)
-                            .map(|k| K2Read { turned, ..k }),
+                        (Ok(l), true) => k2_reread_with(engine, &job.px, job.area, l, &words, &mut memo, detected),
                         _ => None,
                     };
                     let k2_loading = k2_on && k2.is_none() && crate::k2::loading();
@@ -1210,6 +1277,8 @@ struct OcrPending {
     /// 訳を動かしていた文が止まったので読んだ回（`stop_due`）
     stopped: bool,
     started: Instant,
+    /// 読む絵から分かっているのはここまで、という時刻（`typed_end::Recent::seen`）
+    seen: Instant,
     /// 頼んだときの、訳を動かした回数（読んでいる間に動かしたら、読んだ位置は古い）
     epoch: u64,
 }
@@ -1332,6 +1401,13 @@ impl Readers {
     pub fn refresh(&self, target: isize) {
         if let Some(h) = self.live.get(&target) {
             let _ = h.tx.send(ReaderMsg::Refresh);
+        }
+    }
+
+    /// 再翻訳: 窓 `target` に出している訳を残したまま、翻訳エンジンにもう一度頼む。
+    pub fn retranslate(&self, target: isize) {
+        if let Some(h) = self.live.get(&target) {
+            let _ = h.tx.send(ReaderMsg::Retranslate);
         }
     }
 
@@ -1567,6 +1643,8 @@ struct Reader {
     /// 読んでいるか（変わったら記録する）
     guard: inputs::InputGuard,
     inputs_unreachable: bool,
+    /// サブの言語の読み（設定 `source_lang` の 2 つ目から。pipeline/subs.rs）
+    sub: subs::SubReads,
     /// 読む係に頼んで、まだ結果を使っていない 1 枚
     ocr_job: Option<OcrPending>,
     read_stakes: Vec<crate::stake_keep::ReadStake>,
@@ -1605,6 +1683,8 @@ struct Reader {
     inflight: Vec<Inflight>,
     /// 低遅延の下訳を出したまま、確定の訳がまだ届いていない文（役割と原文）。確定の訳の依頼が失敗しても、頼み直す
     drafts: HashSet<(&'static str, String)>,
+    /// 再翻訳で、もう一度頼む文（retranslate.rs）
+    again: retranslate::Again,
     gen: u64,
     backoff_until: Option<Instant>,
     /// 前の回、窓が最小化・別の仮想デスクトップで見えていなかったか
@@ -1668,8 +1748,14 @@ struct Reader {
     /// 最後に OCR した時刻・かかった時間（ms）
     ocr_at: Option<Instant>,
     ocr_ms: f64,
+    /// その絵から分かっているのはここまで、という時刻（`OcrPending::seen`）
+    ocr_seen: Option<Instant>,
     /// 窓の絵の升ごとの、最後に変わった時刻（ブロックごとに止まったかを見る）
     calm: Calm,
+    /// 字が少しずつ出ている行の先の、前の絵
+    typed_ends: typed_end::TypedEnds,
+    /// 少し前までの絵（はじめて読めた行の終わりに、字がいつ増えたか）
+    recent: typed_end::Recent,
     /// 見張りが見つけた、地だけが変わった訳（番号）。見張りのあとで描き直す
     ground_due: Vec<u64>,
     /// 地だけが変わって、すぐの地・じっくりの地を作り直した数（変わった所の集計と一緒に記録へ）
@@ -1773,6 +1859,7 @@ impl Reader {
             read_note: None,
             guard,
             inputs_unreachable: false,
+            sub: subs::SubReads::default(),
             ocr_job: None,
             read_stakes: Vec::new(),
             motion_epoch: 0,
@@ -1785,7 +1872,7 @@ impl Reader {
             ocr_thumb: None,
             k2_pending: false,
             source: match crate::panel::options().source_lang {
-                crate::lang::SourceLang::Fixed(s) => s,
+                crate::lang::SourceLang::Fixed(s) | crate::lang::SourceLang::Mixed(s, _) => s,
                 crate::lang::SourceLang::Auto => crate::lang::Source::En,
             },
             app: process.to_lowercase(),
@@ -1797,6 +1884,7 @@ impl Reader {
             next_id: 1,
             inflight: Vec::new(),
             drafts: HashSet::new(),
+            again: Default::default(),
             gen: 0,
             backoff_until: None,
             was_hidden: false,
@@ -1832,8 +1920,11 @@ impl Reader {
             ocr_stale: false,
             ocr_changed: false,
             ocr_at: None,
+            ocr_seen: None,
             ocr_ms: 0.0,
             calm: Calm::new(),
+            typed_ends: Default::default(),
+            recent: Default::default(),
             ground_due: Vec::new(),
             ground_redraws: 0,
             careful_grounds: 0,
@@ -2070,6 +2161,13 @@ impl Reader {
                     }
                     next = Instant::now() + crate::lag::pick(SCAN_INTERVAL, SCAN_FAST);
                 }
+                Ok(ReaderMsg::Retranslate) => {
+                    self.retranslate();
+                    if !self.scan() {
+                        break;
+                    }
+                    next = Instant::now() + crate::lag::pick(SCAN_INTERVAL, SCAN_FAST);
+                }
                 Ok(ReaderMsg::Rub(points, at)) => {
                     if let (Some((picks, _)), Some(f)) = (self.picks.as_mut(), geom::frame_bounds(self.t)) {
                         picks.rub(points.into_iter().map(|(x, y)| (x - f.x, y - f.y)).collect(), at);
@@ -2178,7 +2276,10 @@ impl Reader {
         let needs_uia = (uia_ready || ocr_ready) && self.uia_rest.is_none() && self.uia_reads();
         // 入力欄のはじめの答えが届いた: 控えていた OCR をすぐ頼む（次の読み直しの回まで待たない）
         let guard_ready = self.guard.first_pending() && self.uia.inputs_ready();
-        if guard_ready || result_can_advance(needs_uia && uia_ready, needs_uia && self.uia.pending(), ocr_ready) {
+        let subs_due = self.mask_settled(self.frame) && self.sub.due(!self.ocr_spare.is_empty());
+        if guard_ready || subs_due
+            || result_can_advance(needs_uia && uia_ready, needs_uia && self.uia.pending(), ocr_ready)
+        {
             if !self.scan() {
                 return false;
             }
@@ -2384,6 +2485,12 @@ impl Reader {
         })
     }
 
+    /// ブロック `b` を読んだ絵からあと、その文字の箱 `rel`（窓の枠からの相対）が変わっていないか（UIA の文は絵から
+    /// 読んでいないので true）。
+    fn still_since_read(&self, b: &UiaBlock, rel: Rect) -> bool {
+        !b.ocr || self.ocr_at.is_some_and(|t| !self.ocr_stale && self.calm.still_since(abs_of(rel, self.frame), t))
+    }
+
     /// 窓の絵が動いてから SETTLE 以上たったか（スクロールの途中は、文字の位置と絵が食い違うので描かない）。
     fn settled(&self) -> bool {
         self.changed_at.is_none_or(|t| t.elapsed() >= settle())
@@ -2396,39 +2503,65 @@ impl Reader {
     ///   変わっていないか、2 回の OCR で同じ文が同じ所に読めた（地が動き続ける所の HUD）
     /// 描いてよければ、そう決めた理由（判定の記録 `draw_gate` に残す）。
     fn may_draw(&self, key: PieceId, b: &UiaBlock) -> Option<&'static str> {
-        let near = calm_box(b, self.scale);
         if !b.ocr {
-            return (self.settled() || self.calm.still(near, settle())).then_some("uia_calm");
+            return (self.settled() || self.calm.still(calm_box(b, self.scale), settle())).then_some("uia_calm");
         }
         if self.ocr_stale {
             return None;
         }
-        let since = self.ocr_calm_since()?;
-        // 見えはじめたばかりの文は、行の先（右）と次の行の頭も止まっているかを見る: 1 字ずつ打ち出される字（ノベル
-        // ゲームの会話）は、打ち終えた所の辺りが先に止まるので、行の途中までを訳して描き、続きが出るたびに描き直して
-        // いた（Z.A.T.O. の録画: 「To start with,」と「it's a yellow」を別々に描いた。tools/dialogue-replay.py）。
-        // 長く出ている文は見ない（横で動き続ける物があっても、いつまでも描けなくならないように。2 回同じに読めれば
-        // 描くのは同じ）
-        let young = typing_check()
-            && self.map.units.get(&key).and_then(|u| u.first_seen).is_none_or(|t| t.elapsed() < TYPING_FOR);
-        let (near, since) = if young {
-            let whole_row = crate::lag::low_latency();
+        let (young, mut since) = (self.young(key), self.ocr_calm_since()?);
+        if young && crate::lag::low_latency() {
             // 低遅延の下訳は次の OCR より先に届く。1 回の読みだけで描く場合も、行の先まで
             // 標準と同じ時間だけ止まったことを確かめる。OCR で同じ文を読めた場合は下で許す。
-            let since = if whole_row { since.min(Instant::now().checked_sub(SETTLE)?) } else { since };
-            let others: Vec<Rect> = self.map.ocr.iter().flat_map(|o| o.lines.iter().copied()).collect();
-            (typing_box(b, self.scale, &others, whole_row), since)
-        } else {
-            (near, since)
-        };
-        if self.calm.still_since(near, since) {
+            since = since.min(self.recent.arrived(Instant::now()).checked_sub(SETTLE)?);
+        }
+        if self.calm.still_since(self.near_box(key, b), since) && self.letters_due(key, b).is_none() {
             Some(if young { "typing_calm" } else { "calm" })
         } else {
-            self.map.units.get(&key).is_some_and(|u| u.reads >= 2).then_some("reads")
+            self.map.units.get(&key).is_some_and(|u| u.repeated()).then_some("reads")
         }
     }
 
-    fn ready_for_auto_display(&self, b: &UiaBlock) -> bool {
+    /// OCR の文 `b` を描く前に、止まっているかを見る所。見えはじめたばかりの文は、行の先（右）と次の行の頭も見る: 1 字ずつ
+    /// 打ち出される字（ノベルゲームの会話）は、打ち終えた所の辺りが先に止まるので、行の途中までを訳して描き、続きが出る
+    /// たびに描き直していた（Z.A.T.O. の録画: 「To start with,」と「it's a yellow」を別々に描いた。
+    /// tools/dialogue-replay.py）。長く出ている文は見ない（横で動き続ける物があっても、いつまでも描けなくならないように。
+    /// 2 回同じに読めれば描くのは同じ）
+    fn near_box(&self, key: PieceId, b: &UiaBlock) -> Rect {
+        if self.young(key) {
+            typing_box(b, self.scale, &self.ocr_lines(), crate::lag::low_latency())
+        } else {
+            calm_box(b, self.scale)
+        }
+    }
+
+    /// 字が少しずつ出ていた文に、いま読み直せば出きったと分かる物があるか（`Map::typed_reread`）。
+    fn typed_reread(&self) -> bool {
+        let still = |p: &crate::map::Piece| {
+            self.ocr_at.is_some_and(|t| self.calm.still_since(self.near_box(p.id, &p.block), t))
+        };
+        self.map.typed_reread(self.recent.seen(Instant::now()), still)
+    }
+
+    /// 見えはじめたばかりの OCR の文か（打ち出しの途中かもしれない）。
+    fn young(&self, key: PieceId) -> bool {
+        typing_check() && self.map.units.get(&key).is_none_or(|u| u.young(Instant::now()))
+    }
+
+    /// 見えはじめたばかりの文 `b` の行の終わりに、少し前に字が増えていれば、出きったとみなせる時刻。もう過ぎていれば None。
+    fn letters_due(&self, key: PieceId, b: &UiaBlock) -> Option<Instant> {
+        let img = self.wgc.as_ref().filter(|_| self.young(key))?.last()?;
+        let row = last_row(b, self.scale, &self.ocr_lines())?;
+        let hold = self.map.units.get(&key).and_then(|u| u.typed_hold());
+        self.recent.letters_due(img, row, em_px(b, self.scale), hold, Instant::now())
+    }
+
+    /// いま OCR で読めている行の箱。
+    fn ocr_lines(&self) -> Vec<Rect> {
+        self.map.ocr.iter().flat_map(|o| o.lines.iter().copied()).collect()
+    }
+
+    fn ready_for_auto_display(&self, key: PieceId, b: &UiaBlock) -> bool {
         if !b.ocr {
             return true;
         }
@@ -2436,9 +2569,13 @@ impl Reader {
         // 文末の先と折り返し先も見る。読んでから伸びた文は、翻訳中に画面が
         // 静かになっても古いので、その時点の OCR で確認する。
         let near = calm_box(b, self.scale);
-        let quiet = Duration::from_millis(220);
+        // 少しずつ出ていた文は、1 字の間から決めた長さ（`Typing::hold`）だけ止まっていれば出きっている
+        let typed = self.map.units.get(&key).and_then(|u| u.typed_hold());
+        let quiet = typed.unwrap_or(Duration::from_millis(220));
         let still = Instant::now().checked_sub(quiet).is_some_and(|t| self.calm.still_since(near, t.min(read)));
-        still || self.map.repeated_ocr(&b.text, relative(b.bounds(), self.frame))
+        (still && self.letters_due(key, b).is_none())
+            || (self.map.repeated_ocr(&b.text, relative(b.bounds(), self.frame))
+                && self.map.units.get(&key).is_some_and(|u| u.repeated()))
     }
 
     /// 新しい絵が届いていれば、出している訳の下を見張る（`follow`）。地だけが変わった訳は、そのあと地だけを
@@ -2881,7 +3018,11 @@ impl Reader {
             self.changed_at = Some(Instant::now());
         }
         let fine = shown_cells(&self.map, self.frame, img.origin, thumb.w as usize, thumb.h as usize);
-        self.calm.update_fine(&thumb, img.origin, Instant::now(), &fine);
+        let now = Instant::now();
+        self.calm.update_fine(&thumb, img.origin, now, &fine);
+        // 字が少しずつ出ている行の先は、「.」が 1 つ増えただけでも変わったと数える
+        self.typed_ends.follow(img, &mut self.map, &mut self.calm, self.scale, None);
+        self.recent.push(img, img.taken(now), now);
         self.cells.add(&self.calm.changed, self.calm.cols, self.calm.rows, self.calm.origin);
         prof.mark("calm");
         let o = crate::panel::options();
@@ -4012,8 +4153,10 @@ impl Reader {
         prof.mark("before_ocr");
         // 失敗・時間切れ・サイズ変更のあとも、未確認の画像を読み取りに渡さない（問い合わせが答えない窓は除く:
         // `mask_settled`）。先に来た OCR の結果も、新しいマスクを確認してから取り込む。
+        let reads = self.map.ocr_reads;
         if self.mask_settled(frame) {
             self.read_ocr(&blocks, &documents, &covered, &inputs);
+            self.read_subs(&blocks, &documents, &covered);
         }
         // 同じ OCR 結果を再利用する回にも、確認済みの現在位置で地図と障害物を組み直す。
         let fno = self.frame_no();
@@ -4031,8 +4174,15 @@ impl Reader {
         // 直さないので、OCR で読んだときに外すだけだと、同じ段落を両方で訳して 2 つ重ねて描いていた: Edge）
         let uia_lines: Vec<Rect> =
             blocks.iter().flat_map(|b| b.lines.iter().copied()).chain(covered.iter().copied()).collect();
+        // サブの言語の読み: メインの言語の OCR が同じ所を読み違えた段落と替える
+        let places = if self.ocr_stale { Vec::new() } else { self.sub_places() };
+        if !self.clear_misreads(&places) {
+            return false;
+        }
         blocks.extend(self.map.ocr.iter()
             .filter(|b| !self.ocr_stale || self.read_stakes.iter().any(|a| a.text == b.text && a.ready(fno)))
+            .filter(|b| places.is_empty() || !Self::over_subs(b, &places))
+            .chain(self.sub_blocks().filter(|_| !places.is_empty()))
             .map(|b| shift(b, frame.x, frame.y))
             .filter(|b| !under_uia(&b.lines, &inputs) && !under_uia(&b.lines, &uia_lines)));
         // 数を確かめられなかった語（`guard`）も、ほかの文字と同じに避ける（消さない・訳を重ねない）
@@ -4049,16 +4199,38 @@ impl Reader {
         if self.picks.is_some() {
             self.keep_picked(&mut blocks, frame);
         }
+        english_digits(&mut blocks, self.source, self.subs()); // UIA で読んだ文
         // 欠片に番号を付ける（前の回と同じ物は同じ番号）。消えた欠片の待ち印は片付ける
         let (bars, containers) = self.map.read(blocks, frame, self.scale);
         prof.mark("map_read");
         // OCR で読み直した回: OCR の欠片の、続けて読めた回数を数える（はじめての物は、辺りが止まっていたかも）。
         // まだ出きったと分からない物は、読んでから（と SETTLE のあいだ）辺りが変わっていなければ出きっていた。
         // どちらも窓全体の「止まった」は使わない（繰り返すアニメーションの同じ所どうしを比べて取り違えることがある）
-        let (calm, scale) = (&self.calm, self.scale);
-        self.map.count_reads(similar, |p| calm.still(calm_box(&p.block, scale), settle()));
+        // 字が少しずつ出ている文は、語の間より長く（`hold`）止まっているのを待つ
+        let (scale, now) = (self.scale, Instant::now());
+        let (calm, read) = (&self.calm, self.ocr_at.unwrap_or(now));
+        // 続けて読めた 2 回の間は、絵の時刻で数える（OCR を始めた時刻で数えると、絵が遅れた分だけ長く見える）
+        let seen = self.ocr_seen.unwrap_or(read);
+        self.map.count_reads(seen, similar, |p, hold| calm.still(calm_box(&p.block, scale), settle().max(hold)));
+        // 読んだ絵のあとに、行の先に増えた字も見る（もう次の絵は来ないかもしれない）
+        if let Some(img) = self.wgc.as_ref().and_then(|c| c.last()) {
+            let px = &self.ocr_spare;
+            let read = self.ocr_area.filter(|a| !px.is_empty() && px.len() == (a.w * a.h * 4) as usize).map(|a| (&px[..], a));
+            self.typed_ends.follow(img, &mut self.map, &mut self.calm, scale, read);
+        }
+        let calm = &self.calm;
         if let Some(since) = self.ocr_calm_since() {
-            self.map.calm_ocr(|p| calm.still_since(calm_box(&p.block, scale), since));
+            self.map.calm_ocr(|p, hold| {
+                now.checked_sub(hold).is_some_and(|t| calm.still_since(calm_box(&p.block, scale), since.min(t)))
+            });
+        }
+        // その文が出きったと分かる時刻に、読み直しを待たずに確かめる（読んだあとに変わった所は、次の読みで決まる）。この回で
+        // 読み終えたときに、読み直せば分かる時刻をもう過ぎていれば、すぐ読む
+        let changed = |p: &crate::map::Piece| calm.last_change(calm_box(&p.block, scale)).filter(|t| *t <= read);
+        let due = self.map.typed_due(now, self.recent.seen(now), changed);
+        let late = (self.map.ocr_reads != reads && self.typed_reread()).then_some(now);
+        if let Some(due) = late.or(due.map(|t| t.max(read + confirm()))) {
+            self.confirm_at = Some(self.confirm_at.map_or(due, |t| t.min(due)));
         }
         for bar in bars {
             self.feeder.send(Cmd::Remove { key: bar });
@@ -4132,8 +4304,10 @@ impl Reader {
                     && !self.map.placements[i].needs_retypeset(b, self.scale)
             }) {
                 matched[i] = true;
+                let read_at = self.ocr_at.filter(|_| b.ocr && !self.ocr_stale);
                 let s = &mut self.map.placements[i];
                 s.misses = 0;
+                s.read_again(read_at);
                 s.block.relocate_to(b);
                 s.piece = *key;
                 s.resize_seen = None;
@@ -4176,23 +4350,18 @@ impl Reader {
             }
             // 画素が変わっていない字の読みは変えない（設計 wave3 §1.1）: ほぼ同じ場所に出している OCR の訳の、元の字の箱の
             // 画素が描いたときと同じなら、違う読みが来ても文を差し替えない（窓全体を読み直すたびに、止まった字の読みが少し
-            // 変わる: 止まった設定の画面で「Apply」→「ADDIY」）。差し替えるのは、確かな語が増えたときだけ。読みの違いが
-            // 似た文（下の「読み違い」）でも、ここで決める
+            // 変わる: 止まった設定の画面で「Apply」→「ADDIY」）。差し替えるのは、確かな語が増えたときと、落としていた語が
+            // 読めたときだけ。読みの違いが似た文（下の「読み違い」）でも、ここで決める
+            let twice = self.map.units.get(key).is_some_and(|u| u.reads >= 2);
+            let english = self.source.english();
+            let filled = |s: &Placement| {
+                let known = |w: &str| {
+                    english && w.bytes().all(|c| c.is_ascii_alphabetic()) && crate::spell::known(w) == Some(true)
+                };
+                fills_gap(&s.text, &b.text, twice, &known)
+            };
             if b.ocr {
-                let at = (0..self.map.placements.len()).find(|&i| {
-                    let s = &self.map.placements[i];
-                    !matched[i]
-                        && s.block.ocr
-                        && !s.note
-                        && !s.paused
-                        // 見張りが字が変わって見えたので待っている訳（`held_at`）は、違う読みを信じる（前は読みを変えずに
-                        // 待ちを解き、古い訳を新しい字の上に描き直して、そのまま残していた）
-                        && !(stake_keep && s.held_at.is_some())
-                        && s.role == b.role
-                        && s.text != b.text
-                        && rect_area(clip(s.rel, rel)) * 10 >= 6 * rect_area(s.rel).min(rect_area(rel))
-                });
-                if let Some(i) = at {
+                if let Some(i) = reread_of(&self.map.placements, &matched, b, frame, stake_keep) {
                     let s = &self.map.placements[i];
                     let view = relative(area_of(s, frame), frame);
                     let mut seen_change = String::new();
@@ -4211,7 +4380,8 @@ impl Reader {
                             }
                             same
                         });
-                    if !edit::verified(s) && keep_reading(&s.block, b, same_px) {
+                    let repeated = self.map.repeated_ocr(&b.text, rel);
+                    if !edit::verified(s) && keeps_shown(s, b, same_px, filled(s), repeated) {
                         matched[i] = true;
                         let s = &mut self.map.placements[i];
                         s.misses = 0;
@@ -4241,7 +4411,7 @@ impl Reader {
                 let s = &self.map.placements[i];
                 let base = !matched[i] && b.ocr && s.block.ocr && s.role == b.role && similar(&s.text, &b.text);
                 let usual = iou(s.rel, rel) >= 0.6
-                    && b.sure_words() <= s.block.sure_words()
+                    && !surer(&s.block, b, filled(s))
                     && !s.needs_retypeset(b, self.scale);
                 !edit::verified(s) && base && (usual || (stake_keep && iou(s.rel, rel) >= 0.5 && letters(&b.text) <= letters(&s.text)))
             }) {
@@ -4344,7 +4514,10 @@ impl Reader {
             // いて、画素が描いたときと同じままになる: flashback の消えていく「Continue」の訳が、次の場面に 93 秒残った）
             let k2_sees =
                 |s: &Placement, me: &Self| k2_may_see(me.k2_text.as_deref(), abs_of(s.rel, frame), s.block.lines.len());
-            if !matched[i] && ((s.block.ocr && self.ocr_stale) || (unchanged(&s, self) && k2_sees(&s, self))) {
+            if !matched[i]
+                && ((s.block.ocr && self.ocr_stale)
+                    || still_there(&s, unchanged(&s, self) && k2_sees(&s, self), &self.map.pieces))
+            {
                 kept.push(s);
                 continue;
             }
@@ -4447,17 +4620,19 @@ impl Reader {
             match self.remembered(b.role, &b.text) {
                 // ブロックの辺りが動いている間は描かない（止まってから描く。show の中で見る）
                 Some(ja) => self.show(key, &b, &ja),
-                // OCR で読んだ文が出きったと分かるまで訳を頼まない（字が少しずつ出ている途中の文）
-                None if b.ocr && !self.map.units.get(&key).is_some_and(|u| u.steady())
-                    && !self.read_stakes.iter().any(|a| a.text == b.text && a.ready(fno)) => {
-                    let reads = self.map.units.get(&key).map_or(0, |u| u.reads);
-                    self.miss(key, "unsteady", &b, format!("reads={reads}"));
+                // 出きったか確かめているあいだに、下訳だけが届いていた
+                None if self.finished_ja(key).is_some() => {
+                    let ja = self.finished_ja(key).unwrap_or_default();
+                    self.show(key, &b, &ja);
                 }
-                None => {
-                    if !misses.iter().any(|m| m.role == b.role && m.text == b.text) {
-                        misses.push(b);
+                None => match self.holds_back(key, &b, fno) {
+                    Some(why) => {
+                        let reads = self.map.units.get(&key).map_or(0, |u| u.reads);
+                        self.miss(key, why, &b, format!("reads={reads}"));
                     }
-                }
+                    None if !misses.iter().any(|m| m.role == b.role && m.text == b.text) => misses.push(b),
+                    None => {}
+                },
             }
         }
         // 文書の見えている所のすぐ下の段落を、一緒に先に訳しておく（スクロールしたらすぐ描ける。翻訳メモリに
@@ -4465,13 +4640,14 @@ impl Reader {
         let visible = misses.len();
         if let Ok(tm) = self.tm.lock() {
             let min = crate::tm::rank(self.translator.engine());
+            let app = memory_app(&self.app, self.source);
             let mut chars = 0;
             for b in ahead.into_iter().filter(|_| self.picks.is_none()) {
                 let n = b.text.chars().count();
                 if misses.len() - visible >= MAX_PREFETCH_BLOCKS || chars + n > MAX_PREFETCH_CHARS {
                     break;
                 }
-                let known = tm.get(&self.app, b.role, &b.text, min).is_some();
+                let known = tm.get(&app, b.role, &b.text, min).is_some();
                 if !known && !misses.iter().any(|m| m.role == b.role && m.text == b.text) {
                     chars += n;
                     misses.push(b);
@@ -4502,6 +4678,13 @@ impl Reader {
                     misses.insert(visible, b);
                     visible += 1;
                 }
+            }
+        }
+        // 再翻訳で頼み直す文も、出しているので「新しく読めた文」には入らない
+        for b in self.again_blocks() {
+            if !misses.iter().any(|m| m.role == b.role && m.text == b.text) {
+                misses.insert(visible, b);
+                visible += 1;
             }
         }
         // 低遅延: 翻訳中の文は頼み直さない（返事を待たずに、ほかの新しい文だけを頼む）
@@ -4642,6 +4825,8 @@ impl Reader {
         });
         let shot = learn::Shot {
             app: &self.app,
+            source: self.source,
+            subs: self.subs(),
             why,
             w: img.w,
             h: img.h,
@@ -4671,6 +4856,27 @@ impl Reader {
     /// 訳の無いブロックを、画面の文脈といっしょに翻訳に頼む。`misses` の先頭 `visible` 個が見えている物、残りは
     /// 先に訳しておく物（長さの目安を付けない）。
     fn request(&mut self, misses: Vec<UiaBlock>, visible: usize) {
+        if self.subs()[0].is_none() {
+            return self.request_in(self.source, misses, visible);
+        }
+        // サブの言語があれば、言語ごとに分けて頼む（翻訳器には 1 回に 1 つの言語を伝える）
+        let mut groups: Vec<(crate::lang::Source, Vec<UiaBlock>, usize)> = Vec::new();
+        for (i, b) in misses.into_iter().enumerate() {
+            let source = self.source_for(&b.text);
+            let at = groups.iter().position(|g| g.0 == source).unwrap_or_else(|| {
+                groups.push((source, Vec::new(), 0));
+                groups.len() - 1
+            });
+            groups[at].1.push(b);
+            groups[at].2 += usize::from(i < visible);
+        }
+        for (source, misses, visible) in groups {
+            self.request_in(source, misses, visible);
+        }
+    }
+
+    /// 言語 `source` の文を、1 つの依頼で頼む
+    fn request_in(&mut self, source: crate::lang::Source, misses: Vec<UiaBlock>, visible: usize) {
         // 再依頼（下訳・翻訳待ちの続き）にも同じ保護を適用する。問い合わせが答えない窓（固まった・UIA を拒む）では、
         // 塗らずに読んだ字を、手元のエンジンでだけ訳す（外へ送る翻訳器には、塗る所が分かるまで送らない）。
         if crate::panel::protect_inputs()
@@ -4706,12 +4912,12 @@ impl Reader {
                 let new: Vec<Rect> = misses.iter().take(visible).map(|b| b.bounds()).collect();
                 pieces = nearest_first(&boxes, &new).into_iter().map(|i| pieces[i]).collect();
             }
-            for b in pieces {
+            for b in pieces.into_iter().filter(|b| self.source_for(&b.text) == source) {
                 if n >= MAX_CONTEXT || misses.iter().any(|m| m.role == b.role && m.text == b.text) {
                     continue;
                 }
                 if let Some(ja) = tm
-                    .get(&self.app, b.role, &b.text, crate::tm::rank(self.translator.engine()))
+                    .get(&memory_app(&self.app, source), b.role, &b.text, crate::tm::rank(self.translator.engine()))
                     .map(|ja| jastyle::normalize(&ja, &b.text, b.role, house))
                 {
                     let id = (blocks.len() + 1) as u32;
@@ -4744,8 +4950,9 @@ impl Reader {
             kind: self.kind,
             blocks,
             context,
-            source: self.source,
+            source,
             terms: names,
+            again: if misses.iter().any(|b| self.again.wants(b.role, &b.text)) { self.again.round() } else { 0 },
         };
         let ahead = ids.len() - visible;
         let note = if ahead > 0 { format!("（先に訳す {ahead} 件）") } else { String::new() };
@@ -4771,15 +4978,24 @@ impl Reader {
         // 返事は読み手のこのスレッドで受けるので、送ってから覚えても取りこぼさない
         let job = Job { req, gen: self.gen, reply: self.reply.clone(), finished: Arc::default() };
         if let Some(engine) = self.translator.submit(job) {
-            self.inflight.push(Inflight { gen: self.gen, ids, asked_at: Instant::now(), finals: HashSet::new(), engine });
+            let again = self.again.sent(&ids);
+            let (asked_at, finals) = (Instant::now(), HashSet::new());
+            self.inflight.push(Inflight { gen: self.gen, ids, asked_at, finals, again, engine, source });
         }
     }
 
     /// 待ちの線を出す・片付ける。読み直しのたびに呼ぶ。
     fn update_waiting(&mut self) {
-        let fresh: HashSet<PieceId> = self.map.fresh.iter().map(|(k, _)| *k).collect();
+        // 待っているのは、まだ訳の無い文（諦めた文は、頼み直している間だけ）と、訳を出したまま頼み直している文
+        let fresh = self.map.fresh.iter().filter(|(k, b)| !self.map.gave_up(*k) || self.asking(b.role, &b.text));
+        let fresh: HashSet<PieceId> = fresh.map(|(k, _)| *k).collect();
+        let again = self.asked_again();
+        for (k, asked_at) in &again {
+            self.map.unit(*k).waiting.get_or_insert(Waiting { since: *asked_at, bar: None });
+        }
+        let waits = |k: &PieceId| fresh.contains(k) || again.contains_key(k);
         let gone: Vec<PieceId> =
-            self.map.units.iter().filter(|(k, u)| u.waiting.is_some() && !fresh.contains(k)).map(|(k, _)| *k).collect();
+            self.map.units.iter().filter(|(k, u)| u.waiting.is_some() && !waits(k)).map(|(k, _)| *k).collect();
         for k in gone {
             self.clear_waiting(k);
         }
@@ -4821,24 +5037,30 @@ impl Reader {
         let tone = if auto { self.veil_tone.tone(base) } else { base };
         let scale = self.scale;
         let tickets = &self.tickets;
-        let due: Vec<(PieceId, UiaBlock)> = self
+        let shown = self.map.pieces.iter().filter(|p| again.contains_key(&p.id) && !fresh.contains(&p.id));
+        // 印を出す文と、その範囲（画面の座標。大きさは、訳を出していれば訳の字の大きさ）
+        let due: Vec<(PieceId, UiaBlock, Rect)> = self
             .map
             .fresh
             .iter()
+            .map(|(k, b)| (*k, b))
+            .chain(shown.map(|p| (p.id, &p.block)))
             .filter(|(k, _)| {
                 let w = self.map.units.get(k).and_then(|u| u.waiting.as_ref());
                 w.is_some_and(|w| w.bar.is_none() && w.since.elapsed() >= PENDING_AFTER)
                     && !tickets.iter().any(|t| t.key == *k && matches!(t.want, Want::Bar))
             })
-            .cloned()
+            .map(|(k, b)| {
+                let (_, Rect { w, h, .. }) = self.mark_at(k, b.bounds());
+                (k, b.clone(), Rect { w, h, ..b.bounds() })
+            })
             .collect();
         // 地になじむ: 矩形ごとに、出すこの時に 1 回だけ、その下の地の明るさを測る（最後に取り込んだ窓の絵から。取り込み直さない）
         let tones: Vec<crate::look::veil::Tone> = if veil && blend {
             let img = self.wgc.as_ref().and_then(|c| c.last());
             due.iter()
-                .map(|(_, b)| {
+                .map(|(_, _, r)| {
                     let luma = img.and_then(|img| {
-                        let r = b.bounds();
                         let (x, y) = (r.x - img.origin.0, r.y - img.origin.1);
                         crate::look::veil::mean_luma(&img.bgra, img.w as usize, img.h as usize, x, y, r.w, r.h)
                     });
@@ -4849,8 +5071,7 @@ impl Reader {
             vec![tone; due.len()]
         };
         // 印の絵は描き手に頼む（描けたら `bar_painted` / `veil_painted` で出す）。矩形の色は出す時に決め、出ている間は変えない
-        for ((key, b), tone) in due.into_iter().zip(tones) {
-            let r = b.bounds();
+        for ((key, b, r), tone) in due.into_iter().zip(tones) {
             let w = r.w.max(1) as u32;
             let work = if veil {
                 painter::Work::Veil { w, h: r.h.max(1) as u32, scale, tone, sharp }
@@ -4868,11 +5089,11 @@ impl Reader {
     fn observe_veil_ground(&mut self, base: crate::look::veil::Tone) {
         let Some(img) = self.wgc.as_ref().and_then(|c| c.last()) else { return };
         let (mut sum, mut n) = (0f32, 0f32);
-        for (k, b) in &self.map.fresh {
-            if self.map.units.get(k).and_then(|u| u.waiting.as_ref()).is_none() {
+        for p in &self.map.pieces {
+            if self.map.units.get(&p.id).and_then(|u| u.waiting.as_ref()).is_none() {
                 continue;
             }
-            let r = b.bounds();
+            let r = p.block.bounds();
             let (x, y) = (r.x - img.origin.0, r.y - img.origin.1);
             if let Some(l) = crate::look::veil::mean_luma(&img.bgra, img.w as usize, img.h as usize, x, y, r.w, r.h) {
                 sum += l;
@@ -4913,6 +5134,7 @@ impl Reader {
             u.retries = 0;
         }
         self.ocr_thumb = None;
+        self.sub.refresh();
         self.backoff_until = None;
         println!("[{}] やり直します", self.process);
     }
@@ -5013,29 +5235,37 @@ impl Reader {
     /// 翻訳メモリの訳（いまのエンジンの質の段階以上の物）。覚えたときではなく、いまの表記の規則で整え直して出す
     /// （規則を直す前に覚えた訳も、直した規則で出す。例: 2026-10-29 より前に覚えた訳には、改行が残っている）。
     fn remembered(&self, role: &str, text: &str) -> Option<String> {
-        // 画面の札によく出る語は、決まった訳（翻訳器に頼まない）
-        if let Some(ja) = jastyle::ui_label(text) {
-            return Some(ja.to_string());
+        let source = self.source_for(text);
+        if let Some(ja) = fixed_label(text, source) {
+            return Some(ja);
         }
-        // 辞書に無い 1 語の札（町・人の名前）は訳さない: 原文と同じ訳として返す（描く側は、原文と同じ訳は描かない）
-        if jastyle::keep_as_name(text) {
-            return Some(text.to_string());
-        }
+        let app = memory_app(&self.app, source);
         let min = crate::tm::rank(self.translator.engine());
         let tm = self.tm.lock().ok()?;
         let fix = |ja: String| jastyle::normalize(&ja, text, role, jastyle::house_for(self.kind));
         // 数を落とした・変えた訳は使わない（覚えた後で数の決まりができた・前の版が覚えた物。訳し直してもらう）
-        let kept = tm.get(&self.app, role, text, min).map(fix);
+        let kept = tm.get(&app, role, text, min).map(fix);
         if let Some(ja) = kept.filter(|ja| !ja.is_empty() && jastyle::numbers_kept(text, ja)) {
             return Some(ja);
         }
         // 訳し直しても数が合わなかった訳は、出す設定なら、動いている間だけ使い回す
         let rule = crate::panel::options().changed_numbers;
-        let unsure = tm.get_unsure(&self.app, role, text, min).map(fix);
+        let unsure = tm.get_unsure(&app, role, text, min).map(fix);
         unsure.filter(|ja| !ja.is_empty() && !withheld(text, ja, rule))
     }
 
-    /// 一度に翻訳中にしてよい依頼の数（ふつう 1。低遅延 `MAX_INFLIGHT`）
+    /// OCR の文の訳を頼んでよいか（`Unit::may_ask`。先に頼んだ訳も、出すのは出きったと分かってから: `show_as`）
+    fn may_ask(&self, key: PieceId) -> bool {
+        let ahead = !crate::local::is_local(self.translator.engine());
+        self.map.units.get(&key).is_some_and(|u| u.may_ask(ahead))
+    }
+
+    fn finished_ja(&self, key: PieceId) -> Option<String> {
+        self.map.units.get(&key)?.finished_ja().map(str::to_string)
+    }
+
+    /// 一度に翻訳中にしてよい依頼の数（ふつう 1。低遅延 `MAX_INFLIGHT`）。頼む前に見る数なので、サブの言語があると、
+    /// 1 回に頼む分が言語ごとに分かれて（`request`）、最大 2 つ超える。超えた分は翻訳の係の列で待つ
     fn max_inflight(&self) -> usize {
         if crate::lag::low_latency() {
             MAX_INFLIGHT
@@ -5067,6 +5297,8 @@ impl Reader {
     fn on_entry(&mut self, gen: u64, ids: &[u32], ja: &str, draft: bool) {
         let Some(at) = self.inflight.iter().position(|f| f.gen == gen) else { return };
         let (map, finals, engine) = (&self.inflight[at].ids, &self.inflight[at].finals, self.inflight[at].engine);
+        let again = &self.inflight[at].again;
+        let source = self.inflight[at].source;
         let house = jastyle::house_for(self.kind);
         let mut ready = Vec::new();
         let waited = self.inflight[at].asked_at.elapsed().as_millis();
@@ -5076,8 +5308,9 @@ impl Reader {
         let lane_draft = draft && !keep_draft;
         let mut hinted = Vec::new();
         for id in ids {
-            if draft && finals.contains(id) {
-                continue; // 確定の訳がもう届いている
+            // 確定の訳がもう届いている・再翻訳（出している訳を、下訳には戻さない）
+            if draft && (finals.contains(id) || again.contains(id)) {
+                continue;
             }
             if let Some((role, text)) = map.get(id).cloned() {
                 // 色の手がかりの訳: 覚えず、描かない（確定の訳だけ使う）。画面に同じ文があれば、その文の訳としても使う
@@ -5112,16 +5345,16 @@ impl Reader {
                 if let (Ok(mut tm), false) = (self.tm.lock(), lane_draft) {
                     if kept {
                         // 下訳は速いエンジンの訳として覚える（確定の訳が届けば質の段階が上の訳で上書きされる）
-                        tm.put(&self.app, role, &text, &fixed, if draft { "local" } else { engine });
+                        tm.put(&memory_app(&self.app, source), role, &text, &fixed, if draft { "local" } else { engine });
                     } else {
-                        tm.put_unsure(&self.app, role, &text, &fixed, engine);
+                        tm.put_unsure(&memory_app(&self.app, source), role, &text, &fixed, engine);
                     }
                 }
                 if !kept {
                     let detail = format!("gen={gen} lost={} fewer={}", gap.lost, gap.fewer);
                     trace::record(&self.app, self.frame_no(), Stage::Translate, "number_mismatch", gen, &text, None, detail);
                 }
-                ready.push((role, text, fixed));
+                ready.push((role, text, fixed, again.contains(id)));
             }
         }
         if !draft {
@@ -5130,7 +5363,7 @@ impl Reader {
         if !hinted.is_empty() {
             self.repaint_colours(&hinted);
         }
-        for (role, text, fixed) in ready {
+        for (role, text, fixed, again) in ready {
             if lane_draft {
                 self.drafts.insert((role, text.clone()));
             } else if !draft {
@@ -5138,7 +5371,13 @@ impl Reader {
             }
             // 下訳を出している文は、確定の訳でその場で描き直す（吹き出しは片付けて、次に読んだときに描き直す）
             self.replace_shown(role, &text, &fixed);
-            // 下訳で諦めた欠片（入らなかった）も、確定の訳で描き直す
+            if again {
+                let shown = self.map.placements.iter().filter(|s| s.role == role && s.text == text);
+                for key in shown.map(|s| s.piece).collect::<Vec<_>>() {
+                    self.clear_waiting(key);
+                }
+            }
+            // 下訳で諦めた欠片（入らなかった）と、諦めたあとで頼み直した欠片も、確定の訳で描き直す
             let targets: Vec<(PieceId, UiaBlock)> = self
                 .map
                 .fresh
@@ -5146,7 +5385,7 @@ impl Reader {
                 .filter(|(k, b)| {
                     b.role == role
                         && b.text == text
-                        && (!self.map.gave_up(*k) || (!draft && self.map.units.get(k).is_some_and(|u| u.drafted)))
+                        && (!self.map.gave_up(*k) || (!draft && (again || self.map.units.get(k).is_some_and(|u| u.drafted))))
                 })
                 .cloned()
                 .collect();
@@ -5154,7 +5393,7 @@ impl Reader {
                 // 下訳を描いている途中なら、確定の訳は描けてから（`newer`）。下訳が入らなかったときは `paint_missed`
                 let painting = self.tickets.iter().any(|t| t.shows(key));
                 let unit = self.map.unit(key);
-                if !draft && unit.drafted && (unit.gave_up || !painting) {
+                if !draft && (again || unit.drafted) && (unit.gave_up || !painting) {
                     (unit.drafted, unit.gave_up, unit.last_miss) = (false, false, None);
                 }
                 if lane_draft {
@@ -5188,13 +5427,10 @@ impl Reader {
                     self.clear_all_waiting();
                 } else {
                     // ほかの依頼はまだ訳している: 失敗した依頼の文の待ちの線だけを消す
-                    let keys: Vec<PieceId> = self
-                        .map
-                        .fresh
-                        .iter()
-                        .filter(|(_, b)| done.ids.values().any(|(r, t)| *r == b.role && *t == b.text))
-                        .map(|(k, _)| *k)
-                        .collect();
+                    let failed = |role: &str, text: &str| done.ids.values().any(|(r, t)| *r == role && t == text);
+                    let fresh = self.map.fresh.iter().filter(|(_, b)| failed(b.role, &b.text)).map(|(k, _)| *k);
+                    let shown = self.map.placements.iter().filter(|s| failed(s.role, &s.text)).map(|s| s.piece);
+                    let keys: Vec<PieceId> = fresh.chain(shown).collect();
                     for k in keys {
                         self.clear_waiting(k);
                     }
@@ -5212,26 +5448,32 @@ impl Reader {
         }
         let fno = self.frame_no();
         let mut misses: Vec<UiaBlock> = Vec::new();
-        for (key, b) in &self.map.fresh {
-            if self.map.gave_up(*key) || misses.iter().any(|m| m.role == b.role && m.text == b.text) {
-                continue;
-            }
-            if b.ocr
-                && !self.map.units.get(key).is_some_and(|u| u.steady())
-                && !self.read_stakes.iter().any(|a| a.text == b.text && a.ready(fno))
-            {
-                continue;
-            }
-            if self.remembered(b.role, &b.text).is_none()
+        for (key, b) in self.map.fresh.clone() {
+            if !self.map.gave_up(key)
+                && !misses.iter().any(|m| m.role == b.role && m.text == b.text)
                 && !self.asking(b.role, &b.text)
                 && !answered.values().any(|(r, t)| *r == b.role && *t == b.text)
+                && self.remembered(b.role, &b.text).is_none()
+                && self.holds_back(key, &b, fno).is_none()
             {
-                misses.push(b.clone());
+                misses.push(b);
             }
         }
         if !misses.is_empty() {
             let n = misses.len();
             self.request(misses, n);
+        }
+    }
+
+    /// 翻訳メモリに無い文 `b` の訳を、まだ頼まない理由（頼んでよければ None）。頼む所は読み直しの終わりと `ask_waiting` の
+    /// 2 つあり、どちらもここで決める
+    fn holds_back(&mut self, key: PieceId, b: &UiaBlock, fno: u64) -> Option<&'static str> {
+        if !b.ocr {
+            None
+        } else if !self.may_ask(key) && !self.read_stakes.iter().any(|a| a.text == b.text && a.ready(fno)) {
+            Some("unsteady") // 字が少しずつ出ている途中かもしれない: 出きったと分かるまで
+        } else {
+            self.waits_for_subs(&b.text).then_some("wait_subs")
         }
     }
 
@@ -5287,8 +5529,15 @@ impl Reader {
         let mut confirmed_twice = false;
         let mut read_patch = None;
         let options = crate::panel::options();
-        if options.auto_display_timing && retype.is_none() && !self.ready_for_auto_display(b) {
+        // 字が少しずつ出ている途中の文（前に訳した切れ端が翻訳メモリにあっても、出きるまで描かない）
+        if b.ocr && retype.is_none() && self.map.units.get(&key).is_some_and(|u| u.being_typed()) {
+            self.map.unit(key).arrived = Some(ja.to_string());
+            self.miss(key, "typing", b, String::new());
+            return false;
+        }
+        if options.auto_display_timing && retype.is_none() && !self.ready_for_auto_display(key, b) {
             self.miss(key, "text_changing", b, String::new());
+            self.confirm_letters(key, b);
             return false;
         }
         if options.stake_keep && b.ocr && retype.is_none() && options.style != crate::panel::Style::Note {
@@ -5341,11 +5590,16 @@ impl Reader {
         let Some(gate) = gate else {
             debug(&b.text, "辺りが動いている（止まってから描く）");
             self.miss(key, "moving", b, String::new());
+            self.confirm_letters(key, b);
             return false; // 翻訳メモリに入ったので、止まってから読み直したときに描く
         };
         if b.ocr {
             let reads = self.map.units.get(&key).map_or(0, |u| u.reads);
-            self.record(Stage::Place, "draw_gate", key, &b.text, Some(relative(b.bounds(), self.frame)), format!("via={gate} reads={reads}"));
+            // 最後の絵を撮ってからと、行の辺りが最後に変わってからの ms（絵が遅れて止まって見えたのかを、あとから分けられる）
+            let ago = |t: Option<Instant>| t.map_or(-1, |t| t.elapsed().as_millis() as i64);
+            let (frame, still) = (ago(self.recent.last_frame()), ago(self.calm.last_change(calm_box(b, self.scale))));
+            let detail = format!("via={gate} reads={reads} frame_ms={frame} still_ms={still}");
+            self.record(Stage::Place, "draw_gate", key, &b.text, Some(relative(b.bounds(), self.frame)), detail);
         }
         // 描き方の基本が「吹き出し」なら、元の英語は残して吹き出しで見せる
         if options.style == crate::panel::Style::Note {
@@ -5403,6 +5657,13 @@ impl Reader {
             self.record(Stage::Place, "stake_before_paint", key, "", Some(rel_now), String::new());
         }
         sent && retyping
+    }
+
+    /// 行の終わりに字が増えたばかりで描かなかった文 `b` を、出きったとみなせる時刻に確かめ直す（次の読み直しまで待たない）。
+    fn confirm_letters(&mut self, key: PieceId, b: &UiaBlock) {
+        if let Some(due) = self.letters_due(key, b) {
+            self.confirm_at = Some(self.confirm_at.map_or(due, |t| t.min(due)));
+        }
     }
 
     /// 組み直す前の訳 `old` を片付ける（欠片 `key`・ブロック `b` の新しい訳に替わる。`delta` は形の違い）。
@@ -5487,9 +5748,17 @@ impl Reader {
             }
             _ => false,
         };
+        // 描いている間に読んだ絵で、同じ所が違う文に替わっていた
+        if new_ocr {
+            let (at, by) = (relative(t.bounds, t.frame), moved_since_asked(&self.map, &t));
+            let at = Rect { x: at.x + by.0, y: at.y + by.1, ..at };
+            if reread(&self.map.pieces, t.key, &t.text, at) == Reread::Replaced {
+                return self.dropped(&t, "replaced");
+            }
+        }
         if new_ocr && crate::panel::options().auto_display_timing {
             let Some(piece) = self.map.pieces.iter().find(|p| p.id == t.key) else { return self.dropped(&t, "gone") };
-            if !self.ready_for_auto_display(&piece.block) {
+            if !self.ready_for_auto_display(piece.id, &piece.block) {
                 self.map.unit(t.key).last_miss = Some("text_changing");
                 return self.dropped(&t, "text_changing");
             }
@@ -5686,6 +5955,9 @@ impl Reader {
                 self.false_alarm(&block.text.clone(), rel, id, "shown_again");
             }
             let shifted = moved != (0, 0) || extra != (0, 0);
+            // いちばん新しい読みにこの文が無ければ、その絵から変わっていなくても、この文の画素とは言えない
+            let read = !block.ocr || self.map.pieces.iter().any(|p| p.id == key);
+            let unproven = (!read || !self.still_since_read(&block, rel)).then_some(now);
             self.map.placements.push(Placement {
                 unread: 0,
                 id,
@@ -5724,6 +5996,7 @@ impl Reader {
                 resize_seen: None,
                 ground: ground_px,
                 seen: true,
+                unproven,
                 note: false,
                 shift: (0, 0),
             });
@@ -5754,6 +6027,8 @@ impl Reader {
         if extra != (0, 0) {
             self.map.placements[i].move_by(extra.0, extra.1);
         }
+        let checked = self.map.placements[i].seen && self.still_since_read(&block, rel);
+        self.map.placements[i].unproven = unproven_after(&self.map.placements[i], &r.pixels, hover, checked, now);
         let (id, container) = (self.map.placements[i].id, self.map.placements[i].container);
         let show = Cmd::Show { key: id, x: hover.x, y: hover.y, painted: r.painted, hover, top: r.top, container };
         if !self.feeder.send(show) {
@@ -5938,6 +6213,7 @@ impl Reader {
                 resize_seen: None,
                 ground: Vec::new(),
                 seen: true,
+                unproven: None,
                 note: true,
                 shift: (0, 0),
             });
@@ -5969,8 +6245,8 @@ impl Reader {
             return;
         }
         let Some(mark) = self.current_mark(&t) else { return };
-        let (key, bar, rel) = (t.key, mark.key, mark.rel);
-        if self.feeder.send(Cmd::Pending { key: bar, x: rel.x, y: rel.y + rel.h + 1, painted }) {
+        let (key, bar, (over, at)) = (t.key, mark.key, self.mark_at(t.key, mark.rel));
+        if self.feeder.send(Cmd::Pending { key: bar, x: at.x, y: at.y + at.h + 1, painted, over }) {
             if let Some(w) = self.map.units.get_mut(&key).and_then(|u| u.waiting.as_mut()) {
                 w.bar = Some(mark);
             }
@@ -5983,9 +6259,9 @@ impl Reader {
             return;
         }
         let Some(mark) = self.current_mark(&t) else { return };
-        let (key, bar, rel) = (t.key, mark.key, mark.rel);
-        let (x, y) = (rel.x - art.pad, rel.y - art.pad);
-        if self.feeder.send(Cmd::Veil { key: bar, x, y, art: Box::new(art) }) {
+        let (key, bar, (over, at)) = (t.key, mark.key, self.mark_at(t.key, mark.rel));
+        let (x, y) = (at.x - art.pad, at.y - art.pad);
+        if self.feeder.send(Cmd::Veil { key: bar, x, y, art: Box::new(art), over }) {
             if let Some(w) = self.map.units.get_mut(&key).and_then(|u| u.waiting.as_mut()) {
                 w.bar = Some(mark);
             }
@@ -6058,13 +6334,27 @@ impl Reader {
         // 読む係の結果が届いていれば、それを使う（届くまでは前の結果のまま。読んでいる間は次を頼まない）
         if let Some(mut done) = self.ocr.as_mut().and_then(OcrWorker::take) {
             let mut px = std::mem::take(&mut done.px);
+            let shot = self.ocr_job.as_ref().map(|job| (job.area, job.frame, job.epoch));
+            // サブの言語か日本語と分かっている所（その字が、読んだ絵にもある所）は、メインの言語としては読まない
+            let mut known = covered.to_vec();
+            if let Some((area, ..)) = shot.filter(|s| s.2 == self.motion_epoch) {
+                self.subs_in(&mut px, area);
+                known.extend(self.sub_places().iter().map(|r| abs_of(*r, self.frame)));
+            }
+            let sure = match &done.lines {
+                Ok(lines) if self.subs()[0].is_some() => crate::mixed::sure_lines(lines, done.source),
+                _ => Vec::new(),
+            };
             let accepted = self.ocr_job.take().is_some_and(|job| {
-                self.apply_ocr(job, done, &px, uia_blocks, documents, covered, inputs)
+                self.apply_ocr(job, done, &px, uia_blocks, documents, &known, inputs)
             });
             if !accepted {
                 px.clear(); // 容量は再利用するが、採用しなかった画像で前の読みを確かめない。
             }
             self.ocr_spare = px;
+            if let Some((area, frame, epoch)) = shot.filter(|_| accepted) {
+                self.want_subs(area, frame, epoch, inputs.to_vec(), sure);
+            }
             return;
         }
         if self.ocr_job.is_some() {
@@ -6090,7 +6380,10 @@ impl Reader {
                 !self.calm.still_since(near, at) && self.calm.still(near, settle())
             })
         });
-        let changed = early || confirm_display
+        // 少しずつ出ていた文が、もう止まったらしいころ: 動く地の上でも、もう一度同じに読めれば出きっている。地の動きは、
+        // 間引いた絵では分からないことがある
+        let typed = self.typed_reread();
+        let changed = early || confirm_display || typed
             || (self.k2_pending && !crate::k2::loading())
             || self.ocr_thumb.as_ref().is_none_or(|o| o.diff(&thumb) >= STABLE_DIFF);
         self.prev_thumb = Some(thumb.clone());
@@ -6111,7 +6404,7 @@ impl Reader {
         let fast = crate::lag::all_out();
         // 動いている間も読む（設定 `read_while_moving`）: 出きったと分からない文があるときと同じ間で読み直す
         let keep_reading = unsteady || options.read_while_moving;
-        let due = early || confirm_display
+        let due = early || confirm_display || typed
             || stable
             || since.is_none_or(|s| s >= if fast { times(OCR_EVERY_FAST, 3.0) } else { times(OCR_EVERY, 8.0) })
             || (keep_reading
@@ -6138,8 +6431,10 @@ impl Reader {
         if self.ocr.as_mut().is_some_and(|w| w.request(job)) {
             let stopped = std::mem::take(&mut self.stop_read);
             self.shift_at_read = self.map.placements.iter().map(|s| (s.id, s.shift)).collect();
+            let started = Instant::now();
+            let (input_masks, seen) = (inputs.to_vec(), self.recent.seen(started));
             self.ocr_job =
-                Some(OcrPending { input_masks: inputs.to_vec(), frame_id: img.id, thumb, area, frame, stable, early, stopped, started: Instant::now(), epoch });
+                Some(OcrPending { input_masks, frame_id: img.id, thumb, area, frame, stable, early, stopped, started, seen, epoch });
             self.drift = Some((0, 0));
             // 杭の影の記録: 窓全体の読みを頼んだ間（読む間隔は今の作りのまま）
             let o = crate::panel::options();
@@ -6215,7 +6510,7 @@ impl Reader {
         let changed = self.ocr_at.map(|t| self.calm.changed_since(t));
         let small = changed.as_ref().map(|c| change::cover_tiles(c, self.calm.cols, self.calm.rows, CELL));
         let full = crate::k2::tile_count(area.w as usize, area.h as usize, 320, 192);
-        self.ocr_at = Some(started);
+        (self.ocr_at, self.ocr_seen) = (Some(started), Some(job.seen));
         self.confirm_at = Some(started + confirm());
         self.ocr_ms = ocr_ms;
         self.map.ocr_reads += 1;
@@ -6233,6 +6528,7 @@ impl Reader {
         job.input_masks.extend_from_slice(inputs);
         let Shaped { mut blocks, plan, checks, r1_down, k2_text, k2_detail, total, kept: kept_lines, dropped, joined } =
             shape_read(lines, words, k2, k2_loading, px, area, frame, self.kind, uia_blocks, documents, covered, &job.input_masks);
+        english_digits(&mut blocks, self.source, [None; 2]);
         if let Some(detail) = k2_detail {
             self.record(Stage::Read, "k2", 0, "", Some(relative(area, self.frame)), detail);
         }
@@ -6452,9 +6748,7 @@ impl Reader {
             });
         }
         let found = self.map.ocr.iter().any(|b| !before.contains(&b.text));
-        if early {
-            self.early_misses = if found { 0 } else { self.early_misses + 1 };
-        }
+        self.early_misses = misses_after(self.early_misses, early, found);
         if std::env::var_os("KASANE_DEBUG").is_some() {
             eprintln!(
                 "  （OCR {} 行 → {} 個、{:.0} ms）",
@@ -6647,8 +6941,12 @@ struct Inflight {
     asked_at: Instant,
     /// 確定の訳が届いた id（あとから届いた下訳で、確定の訳を戻さない）
     finals: HashSet<u32>,
+    /// 再翻訳で頼み直した id（下訳は使わない。諦めた文も、届いたらもう一度描く）
+    again: HashSet<u32>,
     /// 頼んだエンジン（訳を翻訳メモリに入れるときの段階。届く前にエンジンを切り替えても取り違えない）
     engine: &'static str,
+    /// 頼んだときの窓の言語（同じく、届く前に切り替わっても、頼んだ言語の訳として覚える）
+    source: crate::lang::Source,
 }
 
 /// 低遅延のとき、一度に翻訳中にしてよい依頼の数
@@ -6701,10 +6999,8 @@ pub(crate) fn shape_read(
     // 数の突き合わせ（設計 wave3 §2）。K2 を開いている途中の回は、R1 が読めなかった回と同じに扱う
     let (mut checks, mut r1_down) = (Vec::new(), k2_loading);
     let mut k2_detail = None;
-    let mut turned = false;
     if let Some(r) = k2 {
         k2_detail = Some(r.detail);
-        turned = r.turned;
         // 突き合わせ（設計 wave3 §1）で直した行と語（語ごとの「確か」も）
         if let Some((l, w)) = r.revised {
             (lines, words) = (l, w);
@@ -6752,7 +7048,9 @@ pub(crate) fn shape_read(
         .filter(|(l, code)| {
             // 数だけの行（「29th」）は、ここでは捨てない: 前の行の続きなら文に入る。続きでなければ、段落に
             // まとめたあとで捨てる（前は先に捨てていて、「Appointment on the / 29th」の 29th が訳から落ちていた）
-            let reason = if !l.text.chars().any(|c| c.is_ascii_alphanumeric() || crate::lang::is_wide_letter(c)) {
+            let reason = if !l.text.chars().any(|c| {
+                c.is_ascii_alphanumeric() || crate::lang::is_wide_letter(c) || crate::lang::is_cyrillic(c)
+            }) {
                 Some(0)
             } else if *code || ocr::looks_like_code(&l.text) {
                 Some(1)
@@ -6785,7 +7083,7 @@ pub(crate) fn shape_read(
             // 続く 1 行を、K2 が行ごと日本語と見た: チャットの「… in its own session: 技術資料の…」2026-11-16）
             let reason = if on_japanese(&seen, l.rect) && !clearly_english(&l.text) {
                 Some(6)
-            } else if support.as_deref().is_some_and(|s| without_text(s, l, turned)) {
+            } else if support.as_deref().is_some_and(|s| without_text(s, l)) {
                 Some(7)
             } else {
                 None
@@ -6982,8 +7280,6 @@ pub struct K2Read {
     /// 突き合わせ（設計 wave3 §1）で直した OCR の行と語（渡した物と同じ数・同じ順。捨てた語は除き、語が無くなった行は
     /// 文が空）。語ごとに、2 人の読みが合ったか（`Word::sure`）。突き合わせた行が無ければ None
     pub revised: Option<(Vec<ocr::Line>, Vec<Vec<ocr::Word>>)>,
-    /// 渡した OCR の行の箱が、字の位置からずれている（`Ocr::read_turned`。読んだ側が入れる。初めは false）
-    pub turned: bool,
 }
 
 /// 数の突き合わせの結果（設計 wave3 §2）。
@@ -7106,7 +7402,7 @@ pub fn guard_numbers(
         let line_of = |r: Rect| b.lines.iter().position(|l| centre_in(r, *l));
         let tokens: Vec<&str> = b.text.split_whitespace().collect();
         let short =
-            tokens.iter().filter(|t| t.chars().any(|c| c.is_ascii_alphanumeric())).count() <= NUMBER_LABEL_WORDS;
+            tokens.iter().filter(|t| t.chars().any(char::is_alphanumeric)).count() <= NUMBER_LABEL_WORDS;
         let has_number = number_words(&tokens).iter().any(|m| *m);
         // この段落の行と同じ K2 の行の、確かでない数の語（段落の行の箱の外の物も: OCR が「Drunk Point」までを行に
         // して読み、すぐ右の「: 43」を読み落とした。守らなければ、消す箱が右へ伸びて数も消える）
@@ -7232,16 +7528,168 @@ fn compare_numbers(ocr: &str, lookalike: bool, r1: &crate::k2::Reading) -> Numbe
     }
 }
 
+/// 新しい読み `next` のほうが確かか: 確かな語（2 人の読みが合った語）が多いか、その数が同じで、出している読みが
+/// 落としていた語を読めた（`filled`: `fills_gap`）。
+fn surer(shown: &UiaBlock, next: &UiaBlock, filled: bool) -> bool {
+    let (a, b) = (shown.sure_words(), next.sure_words());
+    b > a || (filled && b == a)
+}
+
+/// 出している読み `shown` が落としていた語を、新しい読み `next` が読めたか: `next` から語をいくつか除くと、残りの字が
+/// `shown` と同じになる（語の切れ目と記号の違いは見ない）。行の端などで途中で切れた語（頭か終わりの半分以上が残った、英字の
+/// 語）も、`CUT_MAX` 個までは合わせる。落ちた語に 3 字以上の物（切れた語なら 2 字以上落ちた物）があり、それが辞書の語
+/// （`known`）なら 1 回の読みで、辞書に無い語（名前など）なら同じ読みが 2 回続いたとき（`twice`）に当たる。1〜2 字の語は、
+/// 記号や絵の読み違いのことがあるので数えない。
+fn fills_gap(shown: &str, next: &str, twice: bool, known: &dyn Fn(&str) -> bool) -> bool {
+    const CUT_MAX: usize = 2;
+    let (shown, words) = (dict_key(shown), next.split_whitespace().map(dict_key).collect::<Vec<_>>());
+    let s = shown.as_bytes();
+    let fits = |trusted: &dyn Fn(&str) -> bool| {
+        // reach[i][c]: `shown` の i 字までを、切れた語 c 個で合わせられたか（値は、落ちた語があったか）
+        let mut reach = vec![[None::<bool>; CUT_MAX + 1]; s.len() + 1];
+        reach[0][0] = Some(false);
+        for word in &words {
+            let (w, counts) = (word.as_bytes(), word.len() >= 3 && trusted(word));
+            let half = if w.iter().all(u8::is_ascii_alphabetic) { w.len().div_ceil(2).max(2) } else { w.len() };
+            let mut to = vec![[None; CUT_MAX + 1]; s.len() + 1];
+            for (i, c) in (0..=s.len()).flat_map(|i| (0..=CUT_MAX).map(move |c| (i, c))) {
+                let (Some(missed), rest) = (reach[i][c], &s[i..]) else { continue };
+                let mut put = |k: usize, c: usize, m: bool| to[i + k][c] = to[i + k][c].max(Some(m));
+                put(0, c, missed || counts);
+                if rest.starts_with(w) {
+                    put(w.len(), c, missed);
+                }
+                for k in (half..w.len()).filter(|k| rest.starts_with(&w[..*k]) || rest.starts_with(&w[w.len() - k..])) {
+                    if c < CUT_MAX {
+                        put(k, c + 1, missed || (counts && w.len() - k >= 2));
+                    }
+                }
+            }
+            reach = to;
+        }
+        reach[s.len()].contains(&Some(true))
+    };
+    !s.is_empty() && fits(&|_| true) && (twice || fits(known))
+}
+
+/// 読み `b` が読み直した物かもしれない、出している訳（`placements` の番号）: まだ突き合わせていない（`matched`）OCR の訳で、
+/// 箱がほぼ重なり、文が違う物。どの訳の下にも無い字まで読めた文（`reaches_past`）は、読み直しではない: 先に出た数語だけの
+/// 訳を「字の画素が同じ」と残し、そろった文のほうを退け続けていた（録画の台詞）。`frame` は窓の枠。
+fn reread_of(placements: &[Placement], matched: &[bool], b: &UiaBlock, frame: Rect, stake_keep: bool) -> Option<usize> {
+    let rel = relative(b.bounds(), frame);
+    let i = (0..placements.len()).find(|&i| {
+        let s = &placements[i];
+        !matched[i]
+            && s.block.ocr
+            && !s.note
+            && !s.paused
+            // 見張りが字が変わって見えたので待っている訳（`held_at`）は、違う読みを信じる（前は読みを変えずに
+            // 待ちを解き、古い訳を新しい字の上に描き直して、そのまま残していた）
+            && !(stake_keep && s.held_at.is_some())
+            && s.role == b.role
+            && s.text != b.text
+            && rect_area(clip(s.rel, rel)) * 10 >= 6 * rect_area(s.rel).min(rect_area(rel))
+    })?;
+    let rows: Vec<Rect> = b.lines.iter().map(|r| relative(*r, frame)).collect();
+    let shown: Vec<Rect> = placements.iter().filter(|s| !s.paused).map(|s| s.rel).collect();
+    (!reaches_past(&rows, &shown)).then_some(i)
+}
+
+/// 早めに読む間を倍にしていく段数（`early_gap`）が、読んだあとにいくつになるか。`early`: 早めに読んだ回か。`found`: 新しい
+/// 文が読めたか。新しい文は、早めでない読み（出きったかを確かめる読み・定期の読み）で見つけたときも数え直す: 延びた間の
+/// ままだと、字が少しずつ出る台詞で、出きってから次に読むまで 1.2〜1.5 秒あき、そのあいだに次の台詞へ進むと訳せなかった。
+fn misses_after(misses: u32, early: bool, found: bool) -> u32 {
+    match (found, early) {
+        (true, _) => 0,
+        (false, true) => misses + 1,
+        (false, false) => misses,
+    }
+}
+
+/// 読んだ行 `rows` に、出しているどの訳の元の文字の箱（`shown`）の下にも無い字があるか: どの箱も覆っていない所が、行の高さ
+/// （いちばん高い行）の `PAST` 倍以上続く行がある。行の横のアイコンを字と読んだ分（1.6 倍ほど）は数えない。
+fn reaches_past(rows: &[Rect], shown: &[Rect]) -> bool {
+    const PAST: i32 = 2;
+    let tall = rows.iter().map(|r| r.h).max().unwrap_or(0);
+    rows.iter().any(|row| {
+        let mut over: Vec<Rect> = shown.iter().map(|s| clip(*s, *row)).filter(|c| c.w > 0 && c.h * 2 >= row.h).collect();
+        over.sort_unstable_by_key(|c| c.x);
+        let (mut end, mut bare) = (row.x, 0);
+        for c in over {
+            bare = bare.max(c.x - end);
+            end = end.max(c.x + c.w);
+        }
+        bare.max(row.x + row.w - end) >= PAST * tall
+    })
+}
+
 /// 出している訳（`shown`）の文を、違う読み（`next`）に差し替えずに使い続けるか（設計 wave3 §1.1）: 元の字の箱の画素が
-/// 描いたときと同じ（`same_px`）で、新しい読みの確かな語（2 人の読みが合った語）が増えていないとき。同じ確かさの違う読みは、
+/// 描いたときと同じ（`same_px`）で、新しい読みのほうが確かとは言えない（`surer`）とき。同じ確かさの違う読みは、
 /// 先に読んだ方のまま（画素が同じなら、読みの違いは読み手のゆれ）。ただし、前の読みの字を全部含んで伸びた読み（切れ端が
 /// 文になった・読み落とした語を R1 が足した）は差し替える。縮む向き（足した語がまた落ちた）は差し替えない
-fn keep_reading(shown: &UiaBlock, next: &UiaBlock, same_px: bool) -> bool {
+fn keep_reading(shown: &UiaBlock, next: &UiaBlock, same_px: bool, filled: bool) -> bool {
     let grows = {
         let (a, b) = (dict_key(&shown.text), dict_key(&next.text));
         b.len() > a.len() && b.contains(&a)
     };
-    same_px && shown.ocr && next.ocr && shown.text != next.text && !grows && next.sure_words() <= shown.sure_words()
+    same_px && shown.ocr && next.ocr && shown.text != next.text && !grows && !surer(shown, next, filled)
+}
+
+/// 出している訳 `s` を、違う読み `b` が来ても使い続けるか（`keep_reading`）。描いたときの画素がその文の物と確かめて
+/// いない訳（`Placement::unproven`）は、画素が同じでも別の文の読みを退けない（前の文の訳が次の文の上に残り続けた）。
+/// 同じ文の読みのゆれと、1 回だけの切れ端（続けて同じに読めたら `repeated`）は退ける。
+fn keeps_shown(s: &Placement, b: &UiaBlock, same_px: bool, filled: bool, repeated: bool) -> bool {
+    let wavers = || similar(&s.text, &b.text) || (!repeated && occlusion::fragment_of(&b.text, &s.text));
+    keep_reading(&s.block, b, same_px && (s.unproven.is_none() || wavers()), filled)
+}
+
+/// 読めなかった訳 `s` の文が、まだそこにあるとみなすか。`unchanged`: 下の元の字が、描いたときと同じ。描いたときの画素がその
+/// 文の物と確かめていない訳（`Placement::unproven`）は、この回の読み `pieces` に、同じ所（元の文字の箱の 4 分の 1 以上）の
+/// 別の文（`related` でない物）があれば、もう無い。
+fn still_there(s: &Placement, unchanged: bool, pieces: &[crate::map::Piece]) -> bool {
+    let over = |r: Rect| {
+        let c = clip(r, s.rel);
+        c.w > 0 && c.h > 0 && c.w * c.h * 4 >= s.rel.w * s.rel.h
+    };
+    unchanged && !(s.unproven.is_some() && pieces.iter().any(|p| over(p.rel) && !related(&p.block.text, &s.text)))
+}
+
+/// 2 つの読みが、同じ文の物とみなせるか: 読みのゆれ（`similar`）か、どちらかがもう片方の切れ端。
+fn related(a: &str, b: &str) -> bool {
+    similar(a, b) || occlusion::fragment_of(a, b) || occlusion::fragment_of(b, a)
+}
+
+/// 出している訳 `s` を、絵 `px`（窓の枠からの相対の矩形 `region`）の上に描き直したあとの `Placement::unproven`。描いたときと
+/// 違う字が写っていて、その絵からも同じ文が読めたと言えなければ（`checked`）、次の文のことがある（替わったばかりの次の文の上に
+/// 前の訳を描き直すと、そのあとの正しい読みを「画素は同じ」と退け続けていた）。
+fn unproven_after(s: &Placement, px: &[u8], region: Rect, checked: bool, now: Instant) -> Option<Instant> {
+    let part = clip(region, s.region);
+    let same = || compare(s, &sub_image(px, region, part), part, part).is_some_and(|c| !c.text_changed());
+    if checked || same() { s.unproven } else { Some(now) }
+}
+
+/// 描き終えた OCR の文が、いちばん新しい読みでどうなったか。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reread {
+    /// 読めた
+    Read,
+    /// 読めなかった（読み落とした・読みが揺れた・一部だけ読めた）
+    Missed,
+    /// 同じ所に違う文が読めた
+    Replaced,
+}
+
+fn reread(pieces: &[crate::map::Piece], key: PieceId, text: &str, rel: Rect) -> Reread {
+    if pieces.iter().any(|p| p.id == key) {
+        return Reread::Read;
+    }
+    let same_place = |r: Rect| rect_area(clip(r, rel)) * 10 >= 6 * rect_area(r).min(rect_area(rel));
+    let mut here = pieces.iter().filter(|p| p.block.ocr && same_place(p.rel)).peekable();
+    if here.peek().is_some() && here.all(|p| !related(text, &p.block.text)) {
+        Reread::Replaced
+    } else {
+        Reread::Missed
+    }
 }
 
 /// A reread of the last physical row of a painted paragraph. Compare the ink-sized
@@ -7540,7 +7988,7 @@ pub fn faces_apart(px: &[u8], area: Rect, a: &ocr::Line, b: &ocr::Line) -> bool 
     }
     // 右の切れ端が小文字の語で始まるなら、文の続き（札・タブの名前は大文字で始まる）。地が変わっても切らない
     // （flashback の台詞「… that / represents the city the most.」）
-    if b.text.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(|c: char| c.is_ascii_lowercase()) {
+    if b.text.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(char::is_lowercase) {
         return false;
     }
     let local = |r: Rect| Rect { x: r.x - area.x, y: r.y - area.y, ..r };
@@ -7588,7 +8036,7 @@ pub fn drop_hidden_layers(lines: Vec<ocr::Line>, px: &[u8], area: Rect) -> (Vec<
         (at(0.97) - at(0.5)).max(at(0.5) - at(0.03))
     };
     let key =
-        |t: &str| t.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let mut drop = vec![false; lines.len()];
     for i in 0..lines.len() {
         for j in 0..lines.len() {
@@ -7692,8 +8140,7 @@ fn reads_as_words(text: &str) -> bool {
 /// ほかの書きの行と重なっても英字が字の半分に満たない物（ゲージ・模様を字に読んだ: 「I —•••VVØØØC—U••」）。
 /// K2 が受け持つ字の大きさ（x 高さ 4〜24 px）の外の行は、K2 が見落としうるので捨てない: 行の高さが 8〜24 px の行だけを見る
 /// （高 DPI の大きな見出し・とても小さい字は、OCR の行のまま残す）。
-/// `turned` は、OCR の箱が字の位置からずれている回か（`Ocr::read_turned`）
-pub fn without_text(support: &[K2Seen], l: &ocr::Line, turned: bool) -> bool {
+pub fn without_text(support: &[K2Seen], l: &ocr::Line) -> bool {
     use crate::k2::decode::Script;
     if !(K2_SURE_LINE_H.0..=K2_SURE_LINE_H.1).contains(&l.rect.h) {
         return false;
@@ -7713,9 +8160,8 @@ pub fn without_text(support: &[K2Seen], l: &ocr::Line, turned: bool) -> bool {
     }
     let shown: Vec<char> = l.text.chars().filter(|c| !c.is_whitespace()).collect();
     let letters = shown.iter().filter(|c| c.is_ascii_alphabetic()).count();
-    // K2 が黙っていても、OCR が英語の語として読めた行は本物の字（K2 の見落とし）。ただし OCR の箱がずれている回は、K2 が
-    // 正しい所で同じ字を読んでいて、箱の所には字が無い（RimWorld の題のメニュー: 残すと訳が 27 px 下にもう 1 つ出た）
-    (!other || letters * 2 < shown.len()) && (turned || !reads_as_words(&l.text))
+    // K2 が黙っていても、OCR が英語の語として読めた行は本物の字（K2 の見落とし）
+    (!other || letters * 2 < shown.len()) && !reads_as_words(&l.text)
 }
 
 // A shifted OCR box may still touch a few pixels of the original line.
@@ -8406,7 +8852,6 @@ pub fn k2_reread_with(
                 numbers: Vec::new(),
                 r1_down: true,
                 revised: None,
-                turned: false,
             })
         }
     };
@@ -8937,7 +9382,7 @@ pub fn k2_reread_with(
             .collect();
         (ls, ws)
     });
-    Some(K2Read { extra, seen, support: Some(support), detail, numbers, r1_down, revised, turned: false })
+    Some(K2Read { extra, seen, support: Some(support), detail, numbers, r1_down, revised })
 }
 
 /// K2 の行 `core`（絵 `px`、幅 `pw` の中の座標）のうち、読めた区間 `covered`（x の [始め, 終わり)）に入っておらず、
@@ -9087,12 +9532,10 @@ impl Thumb {
     fn of(f: &crate::wgc::Frame) -> Self {
         let (w, h) = (f.w / 4, f.h / 4);
         let mut px = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let i = (((y * 4) * f.w + x * 4) * 4) as usize;
-                let (b, g, r) = (f.bgra[i] as u32, f.bgra[i + 1] as u32, f.bgra[i + 2] as u32);
-                px.push(((b * 29 + g * 150 + r * 77) >> 8) as u8);
-            }
+        for line in f.bgra.chunks_exact((f.w * 4).max(1) as usize).step_by(4).take(h as usize) {
+            px.extend(line.chunks_exact(16).map(|p| {
+                ((u32::from(p[0]) * 29 + u32::from(p[1]) * 150 + u32::from(p[2]) * 77) >> 8) as u8
+            }));
         }
         Self { frame_id: f.id, w, h, px }
     }
@@ -9158,19 +9601,23 @@ impl Calm {
             *self = Self { origin, cols, rows, at: vec![t; cols * rows], changed: Vec::new(), base: now.px.clone() };
             return;
         }
-        let cell = |i: usize| (i / w / 4) * cols + (i % w) / 4;
         let fine = |c: usize| fine.len() == cols * rows && fine[c];
-        let mut n = vec![0u8; cols * rows];
-        for (i, (a, b)) in now.px.iter().zip(&self.base).enumerate() {
-            let c = cell(i);
-            if (*a as i32 - *b as i32).abs() > if fine(c) { 16 } else { 24 } {
-                n[c] += 1;
-            }
-        }
-        self.changed = n.iter().enumerate().map(|(c, n)| *n >= if fine(c) { 1 } else { 2 }).collect();
-        for (i, px) in now.px.iter().enumerate() {
-            if self.changed[cell(i)] {
-                self.base[i] = *px;
+        self.changed.clear();
+        // 升の段（縮めた絵の 4 行）ごとに
+        for (now, base) in now.px.chunks(4 * w).zip(self.base.chunks_mut(4 * w)) {
+            for x in (0..w).step_by(4) {
+                let (least, count) = if fine(self.changed.len()) { (16, 1) } else { (24, 2) };
+                let span = x..(x + 4).min(w);
+                let differ = |(a, b): (&[u8], &[u8])| {
+                    a[span.clone()].iter().zip(&b[span.clone()]).filter(|(a, b)| a.abs_diff(**b) > least).count()
+                };
+                let changed = now.chunks(w).zip(base.chunks(w)).map(differ).sum::<usize>() >= count;
+                if changed {
+                    for (a, b) in now.chunks(w).zip(base.chunks_mut(w)) {
+                        b[span.clone()].copy_from_slice(&a[span.clone()]);
+                    }
+                }
+                self.changed.push(changed);
             }
         }
         for (at, c) in self.at.iter_mut().zip(&self.changed) {
@@ -9185,16 +9632,37 @@ impl Calm {
         self.at.iter().map(|t| *t > since).collect()
     }
 
+    /// 画面の矩形 `r` にかかる升が `t` に変わったとする（間引いた絵では分からない小さな変化: pipeline/typed_end.rs）。
+    fn touch(&mut self, r: Rect, t: Instant) {
+        let cells: Vec<usize> = self.cells(r).map(|c| c.collect()).unwrap_or_default();
+        for i in cells {
+            self.at[i] = t;
+            if let Some(c) = self.changed.get_mut(i) {
+                *c = true;
+            }
+        }
+    }
+
     /// 画面の矩形 `r` にかかる升が、どれも `since` より後に変わっていないか（升がまだ無ければ true）。
     fn still_since(&self, r: Rect, since: Instant) -> bool {
+        self.cells(r).is_none_or(|mut cells| cells.all(|i| self.at[i] <= since))
+    }
+
+    /// 画面の矩形 `r` にかかる升が、最後に変わった時刻（升がまだ無ければ None）。
+    fn last_change(&self, r: Rect) -> Option<Instant> {
+        self.cells(r)?.map(|i| self.at[i]).max()
+    }
+
+    /// 画面の矩形 `r` にかかる升の番号（升がまだ無い・空の矩形なら None）。
+    fn cells(&self, r: Rect) -> Option<impl Iterator<Item = usize> + '_> {
         if self.at.is_empty() || r.w <= 0 || r.h <= 0 {
-            return true;
+            return None;
         }
         let cell = |v: i32, n: usize| (v.max(0) / CELL).min(n as i32 - 1) as usize;
         let (x0, y0) = (r.x - self.origin.0, r.y - self.origin.1);
         let (c0, c1) = (cell(x0, self.cols), cell(x0 + r.w - 1, self.cols));
         let (r0, r1) = (cell(y0, self.rows), cell(y0 + r.h - 1, self.rows));
-        (r0..=r1).all(|y| (c0..=c1).all(|x| self.at[y * self.cols + x] <= since))
+        Some((r0..=r1).flat_map(move |y| (c0..=c1).map(move |x| y * self.cols + x)))
     }
 
     /// 画面の矩形 `r` が、`d` のあいだ変わっていないか。
@@ -9249,8 +9717,6 @@ fn typing_check() -> bool {
     *ON.get_or_init(|| std::env::var("KASANE_TYPING").map_or(true, |v| v != "0"))
 }
 
-/// 見えはじめてからこの間の OCR の文は、打ち出しの途中かもしれないとみなす（`typing_box`）
-const TYPING_FOR: Duration = Duration::from_secs(2);
 /// 打ち出しの途中の行の先として見る幅（字の高さの何倍か）。1 字ずつ打ち出される字は、読む間（0.25〜0.4 秒）に
 /// 3〜5 字の高さほど進む
 const TYPING_AHEAD_EM: f32 = 8.0;
@@ -9267,30 +9733,12 @@ fn typing_box(b: &UiaBlock, scale: f32, others: &[Rect], whole_row: bool) -> Rec
         return r;
     }
     let em = em_px(b, scale);
-    let gap = (4.0 * em) as i32;
-    let rows: Vec<Rect> = b.lines.clone();
-    let same_row = |l: &Rect| {
-        rows.iter().any(|m| {
-            let top = l.y.max(m.y);
-            let bottom = (l.y + l.h).min(m.y + m.h);
-            (bottom - top) * 2 >= l.h.min(m.h)
-        })
-    };
-    let mut end = b.bounds().x + b.bounds().w;
-    loop {
-        let next = others
-            .iter()
-            .filter(|l| same_row(l) && l.x + l.w > end && l.x <= end + gap)
-            .map(|l| l.x + l.w)
-            .max();
-        match next {
-            Some(e) => end = e,
-            None => break,
-        }
-    }
+    let gap = row_gap(em);
+    let end = row_end(&b.lines, b.bounds().x + b.bounds().w, gap, others);
     let mut start = b.bounds().x;
     while whole_row {
-        let next = others.iter().filter(|l| same_row(l) && l.x < start && l.x + l.w >= start - gap).map(|l| l.x).min();
+        let beside = |l: &&Rect| same_row(&b.lines, l) && l.x < start && l.x + l.w >= start - gap;
+        let next = others.iter().filter(beside).map(|l| l.x).min();
         match next {
             Some(x) => start = x,
             None => break,
@@ -9300,6 +9748,39 @@ fn typing_box(b: &UiaBlock, scale: f32, others: &[Rect], whole_row: bool) -> Rec
     let side = b.bounds().x - r.x;
     let left = r.x.min(start - side);
     Rect { x: left, w: (end + ahead - left).max(r.w), ..r }
+}
+
+/// 同じ行の OCR の箱が、1 つの行を切った物とみなせる間（字の高さの 4 倍）。
+fn row_gap(em: f32) -> i32 {
+    (4.0 * em) as i32
+}
+
+/// `l` が、`rows` のどれかと同じ高さにあるか。
+fn same_row(rows: &[Rect], l: &Rect) -> bool {
+    rows.iter().any(|m| {
+        let top = l.y.max(m.y);
+        let bottom = (l.y + l.h).min(m.y + m.h);
+        (bottom - top) * 2 >= l.h.min(m.h)
+    })
+}
+
+/// `end` から右へ、`rows` と同じ行の `others`（間が `gap` まで。つながる限りたどる）の右端。
+fn row_end(rows: &[Rect], mut end: i32, gap: i32, others: &[Rect]) -> i32 {
+    let next = |end: i32| {
+        let beside = |l: &&Rect| same_row(rows, l) && l.x + l.w > end && l.x <= end + gap;
+        others.iter().filter(beside).map(|l| l.x + l.w).max()
+    };
+    while let Some(e) = next(end) {
+        end = e;
+    }
+    end
+}
+
+/// ブロックの最後の行を、同じ行で右に続く OCR の行（`others`）の右端まで広げた箱。字が増えるなら、その右端。
+fn last_row(b: &UiaBlock, scale: f32, others: &[Rect]) -> Option<Rect> {
+    let line = *b.lines.last()?;
+    let end = row_end(&[line], line.x + line.w, row_gap(em_px(b, scale)), others);
+    Some(Rect { w: end - line.x, ..line })
 }
 
 fn calm_box(b: &UiaBlock, scale: f32) -> Rect {
@@ -10864,6 +11345,59 @@ fn debug(text: &str, why: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_english_windows_keep_unknown_words_as_names() {
+        use crate::lang::Source;
+        assert_eq!(fixed_label("Einstellungen", Source::De), None, "英語の辞書に無くても、独語の項目名は訳す");
+        assert_eq!(fixed_label("apply", Source::De), None);
+        assert_eq!(fixed_label("Apply", Source::En).as_deref(), Some("適用"));
+        assert_eq!(fixed_label("Apply", Source::Ru).as_deref(), Some("適用"), "露語の窓の英語の札");
+        if crate::spell::known("church").is_some() {
+            assert_eq!(fixed_label("Cursenday", Source::En).as_deref(), Some("Cursenday"));
+        }
+    }
+
+    #[test]
+    fn the_same_spelling_in_another_latin_language_has_its_own_memory() {
+        use crate::lang::Source;
+        assert_eq!(memory_app("game.exe", Source::En), "game.exe");
+        assert_eq!(memory_app("game.exe", Source::Ko), "game.exe", "書きが違えば文も違うので、今までの記録を使う");
+        assert_ne!(memory_app("game.exe", Source::De), memory_app("game.exe", Source::En));
+        assert_ne!(memory_app("game.exe", Source::De), memory_app("game.exe", Source::Fr));
+    }
+
+    /// 言語パックを入れる前に読み始めた言語も、入れたあとは、起動し直さなくてもその言語の OCR で読む
+    #[test]
+    fn a_language_pack_installed_later_is_used() {
+        use crate::lang::Source;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        static INSTALLED: AtomicBool = AtomicBool::new(false);
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        // 中身はどれも英語の OCR。入ったあとは、名前だけその言語の物にする
+        fn open(source: Source) -> windows::core::Result<Ocr> {
+            MADE.fetch_add(1, SeqCst);
+            let mut e = Ocr::for_tags(Source::En.ocr_tags(), source)?;
+            if INSTALLED.load(SeqCst) {
+                e.language = source.ocr_tags()[0].into();
+            } else if !source.latin() {
+                return Err(windows::Win32::Foundation::E_FAIL.into());
+            }
+            Ok(e)
+        }
+        let mut langs = OcrLangs { open, have: |_| INSTALLED.load(SeqCst), ..OcrLangs::new(Ocr::new().unwrap()) };
+        for _ in 0..2 {
+            assert!(langs.engine(Source::De).borrowed(), "独語は、英語の OCR で代わりに読む");
+            assert_eq!(langs.engine(Source::Ru).source, Source::En, "露語は読めない");
+        }
+        assert_eq!(MADE.load(SeqCst), 2, "読むたびには作らない");
+        INSTALLED.store(true, SeqCst);
+        for _ in 0..2 {
+            assert_eq!(langs.engine(Source::De).language, "de-DE");
+            assert_eq!(langs.engine(Source::Ru).source, Source::Ru);
+        }
+        assert_eq!(MADE.load(SeqCst), 4, "入ったら 1 回だけ作り直す");
+    }
+
     /// 読み取りの係が NPU の返事を待っている間（最大 15 秒）に外しても、本体を止めない（止めると、キーが効かず、
     /// 操作パネルには「停止中」と出る）
     #[test]
@@ -10938,6 +11472,7 @@ mod tests {
             context: false,
             source: crate::lang::Source::En,
             terms: Vec::new(),
+            again: 0,
         }
     }
 
@@ -11344,6 +11879,11 @@ mod tests {
         assert!(!inside(typing_box(&b, 1.0, &[left, right], false), next_head));
         let whole = typing_box(&b, 1.0, &[left, right], true);
         assert!(inside(whole, next_head), "{whole:?}");
+        // 字が増えるのを見る行の終わりは、右の欠片の右端。ほかの行・離れた行までは広げない
+        let (far, below) = (Rect { x: 1200, ..right }, Rect { x: 384, y: 852, w: 900, h: 26 });
+        let b_left = UiaBlock { lines: vec![left], ..b.clone() };
+        assert_eq!(last_row(&b_left, 1.0, &[left, right, far, below]), Some(Rect { w: right.x + right.w - left.x, ..left }));
+        assert_eq!(last_row(&b, 1.0, &[left, right, far, below]), Some(right));
         // 右は 1 本のときと同じ（行の先まで）
         assert_eq!(whole.x + whole.w, typing_box(&b, 1.0, &[left, right], false).x + typing_box(&b, 1.0, &[left, right], false).w);
     }
@@ -12440,6 +12980,7 @@ mod tests {
             inline_color: None,
             hints: Vec::new(),
         };
+        let keep_reading = |a: &UiaBlock, b: &UiaBlock, same_px: bool| super::keep_reading(a, b, same_px, false);
         // 止まった設定の画面: 「Apply」と描いたあと、同じ画素を「ADDIY」と読んだ → 差し替えない
         let shown = block("Apply", &[false]);
         assert!(keep_reading(&shown, &block("ADDIY", &[false]), true));
@@ -12456,6 +12997,232 @@ mod tests {
         // UIA の文は対象外（読み違えない）
         let uia = UiaBlock { ocr: false, ..block("Apply", &[]) };
         assert!(!keep_reading(&uia, &UiaBlock { ocr: false, ..block("Apply now", &[]) }, true));
+        // 間の語を読み落とした読み（`fills_gap`）は、確かさが同じでも差し替える
+        let gap = block("The storm swept the as you held on", &[]);
+        let whole = block("The storm swept the deck as you held on", &[]);
+        assert!(keep_reading(&gap, &whole, true));
+        assert!(!super::keep_reading(&gap, &whole, true, true));
+        // 2 人の読みが合った語が減るなら、語が増えて見えても替えない
+        assert!(super::keep_reading(&block("held on", &[true, true]), &block("held ill on", &[true, false, false]), true, true));
+    }
+
+    #[test]
+    fn a_reading_reaches_past_the_translations_only_with_letters_under_none_of_them() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        // 2 行の台詞がそろって読めた。出ている訳は、1 行目の右のほうの数語だけ
+        let page = [r(381, 816, 983, 26), r(383, 852, 658, 26)];
+        assert!(reaches_past(&page, &[r(896, 816, 72, 26), r(992, 816, 243, 26), r(1313, 822, 54, 15)]));
+        // 頭の数語だけが出ている・1 行目だけが出ている・何も出ていない
+        assert!(reaches_past(&page, &[r(382, 816, 282, 26)]));
+        assert!(reaches_past(&page, &[page[0]]));
+        assert!(reaches_past(&page, &[]));
+        // 行ごと・切れ端ごとに全部出ている（語の間だけがあいている）: 新しい字は無い
+        assert!(!reaches_past(&page, &page));
+        assert!(!reaches_past(&page, &[r(381, 816, 500, 26), r(895, 816, 469, 26), page[1]]));
+        assert!(!reaches_past(&page, &[r(381, 816, 983, 62)]));
+        // 名前の横のマイクの絵を字と読んで、箱が右へ 29 px 広がった（行の高さの 1.6 倍）
+        assert!(!reaches_past(&[r(67, 42, 110, 18)], &[r(67, 45, 81, 13)]));
+        // 同じくらいの広さでも、4 字ほど足されていれば新しい字
+        assert!(reaches_past(&[r(915, 537, 70, 14)], &[r(916, 539, 36, 13)]));
+        assert!(!reaches_past(&[], &[]));
+    }
+
+    #[test]
+    fn a_new_text_ends_the_longer_waits_whichever_reading_found_it() {
+        // 点滅する所だけが変わる: 早めに読んでも新しい文が無いたびに、間を延ばす
+        assert_eq!(misses_after(0, true, false), 1);
+        assert_eq!(misses_after(3, true, false), 4);
+        assert_eq!(misses_after(3, false, false), 3, "早めでない読みは数えない");
+        assert_eq!(misses_after(3, true, true), 0);
+        // 台詞の続きは、出きったかを確かめる読みで見つかることもある
+        assert_eq!(misses_after(3, false, true), 0);
+    }
+
+    #[test]
+    fn a_few_translated_words_do_not_hold_back_the_whole_sentence() {
+        let frame = Rect { x: 100, y: 50, w: 1818, h: 1022 };
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        // 台詞の途中で、1 行目の数語だけの訳が出た（`placed` の箱を、その語の所へ）
+        let words = |rel: Rect, text: &str| {
+            let mut s = placed(vec![0; 40 * 20 * 4], Vec::new());
+            (s.rel, s.text, s.block.lines) = (rel, text.into(), vec![abs_of(rel, frame)]);
+            s.block.text = s.text.clone();
+            s
+        };
+        let read = |rows: &[Rect], text: &str| UiaBlock {
+            text: text.into(),
+            lines: rows.iter().map(|q| abs_of(*q, frame)).collect(),
+            ..placed(Vec::new(), Vec::new()).block
+        };
+        let find = |shown: &[Placement], b: &UiaBlock| reread_of(shown, &vec![false; shown.len()], b, frame, true);
+        let few = words(r(992, 816, 243, 26), "asleep all day");
+        // そのあと、同じ所を「asleep a11 day」と読んだ: 読み直し
+        assert_eq!(find(std::slice::from_ref(&few), &read(&[r(992, 816, 243, 26)], "asleep a11 day")), Some(0));
+        // 2 行の全部が読めた（読みの揺れで、数語の所の綴りは少し違う）: 読み直しではない
+        let rows = [r(381, 816, 983, 26), r(383, 852, 658, 26)];
+        let whole = read(&rows, "The old cat was just lying as1eep all day in the sun, what with the long summer.");
+        assert_eq!(find(std::slice::from_ref(&few), &whole), None);
+        // 残りの字にも訳が出ていれば、1 つの段落に読んだだけ: 今の訳のまま
+        let rest = [words(r(381, 816, 600, 26), "The old cat was just lying"), words(r(1250, 816, 114, 26), "in the sun,"), words(rows[1], "what with the long summer.")];
+        let mut all = vec![few];
+        all.extend(rest);
+        assert_eq!(find(&all, &whole), Some(0));
+        // 隠している（字が変わって見えた）訳の所は、訳が出ているとは数えない
+        all[3].paused = true;
+        assert_eq!(find(&all, &whole), None);
+    }
+
+    #[test]
+    fn a_translation_drawn_over_an_unchecked_picture_yields_to_what_is_read_there() {
+        // 「Health」を読んでから描くまでに、動く地の上の字が「Mana」に替わっていた: 描いたときの画素は「Mana」の物なので、
+        // 画素が同じままでも、次の読みを退けない
+        let mut s = placed(vec![0; 40 * 20 * 4], Vec::new());
+        let next = UiaBlock { text: "Mana".into(), ..s.block.clone() };
+        assert!(keeps_shown(&s, &next, true, false, false));
+        let shown = Instant::now();
+        s.unproven = Some(shown);
+        assert!(!keeps_shown(&s, &next, true, false, false));
+        // 出す前に取り込んだ絵の読みでは、確かめたことにならない
+        s.read_again(None);
+        s.read_again(shown.checked_sub(Duration::from_millis(40)));
+        assert!(!keeps_shown(&s, &next, true, false, false));
+        // 出したあとの絵からも「Health」と読めた: それからは前と同じ
+        s.read_again(Some(shown + Duration::from_millis(40)));
+        assert!(keeps_shown(&s, &next, true, false, false));
+        assert!(!keeps_shown(&s, &next, false, false, false));
+    }
+
+    /// まだ確かめていない（`Placement::unproven`）、「The captain is waiting」の訳
+    fn unproven_captain() -> Placement {
+        let mut s = placed(vec![0; 40 * 20 * 4], Vec::new());
+        s.text = "The captain is waiting".into();
+        s.block.text = s.text.clone();
+        s.unproven = Some(Instant::now());
+        s
+    }
+
+    #[test]
+    fn an_unproven_translation_is_not_swapped_for_a_shaky_reading_of_the_same_text() {
+        let s = unproven_captain();
+        let keeps = |text: &str, repeated: bool| {
+            keeps_shown(&s, &UiaBlock { text: text.into(), ..s.block.clone() }, true, false, repeated)
+        };
+        // 動く地の上では、止まった字の読みも回ごとに揺れる。画素が同じなら、そのたびに差し替えない
+        for shaky in ["' The captain is waiting", "The captaln is waiting", "Thecaptain is waiting"] {
+            assert!(keeps(shaky, false) && keeps(shaky, true), "{shaky}");
+        }
+        // 一部だけの読みは読み落としのことが多い。続けて同じに読めたら、短い文に替わっている
+        assert!(keeps("The captain", false));
+        assert!(!keeps("The captain", true));
+        assert!(!keeps("Our supplies are low", false));
+    }
+
+    #[test]
+    fn a_translation_redrawn_over_other_letters_is_unproven() {
+        // 明るさ `ground` の地に、明るい縦の線を `xs`（絵の x）に引いた 40 x 20 の絵と、その字の画素
+        let picture = |xs: &[i32], ground: u8| {
+            let lit = |i: i32| (6..14).contains(&(i / 40)) && xs.contains(&(i % 40));
+            let px = (0..800).flat_map(|i| if lit(i) { [230, 230, 230, 255] } else { [ground, ground, ground, 255] });
+            (px.collect::<Vec<u8>>(), (0..800).map(|i| u8::from(lit(i))).collect::<Vec<u8>>())
+        };
+        let (health, mana) = ([6, 9, 12, 16, 20, 23, 28, 31], [7, 10, 14, 18, 22, 25, 29, 33]);
+        let (px, ink) = picture(&health, 24);
+        let s = placed(px, ink);
+        let (now, region) = (Instant::now(), s.region);
+        // 「Health」の訳を、「Mana」に替わったばかりの所へ描き直した。まだ読み直していない
+        assert_eq!(unproven_after(&s, &picture(&mana, 24).0, region, false, now), Some(now));
+        assert_eq!(unproven_after(&s, &picture(&mana, 24).0, region, true, now), None, "その絵からも同じ文が読めた");
+        // 字はそのままで、地だけが変わった・少しずれた範囲を描き直した
+        assert_eq!(unproven_after(&s, &picture(&health, 90).0, region, false, now), None);
+        let part = Rect { x: 2, y: 2, w: 36, h: 16 };
+        assert_eq!(unproven_after(&s, &sub_image(&picture(&health, 24).0, region, part), part, false, now), None);
+        // 描き直しただけでは、確かめたことにならない
+        let before = now.checked_sub(Duration::from_millis(90)).unwrap();
+        let waiting = Placement { unproven: Some(before), ..s };
+        assert_eq!(unproven_after(&waiting, &picture(&health, 24).0, region, false, now), Some(before));
+    }
+
+    #[test]
+    fn an_unproven_translation_gives_way_when_another_text_is_read_there() {
+        let mut s = unproven_captain();
+        let there = |s: &Placement, unchanged: bool, text: &str, x: i32| {
+            let lines = vec![Rect { x, ..s.block.lines[0] }];
+            let mut map = Map::new();
+            map.read(vec![UiaBlock { text: text.into(), lines, ..s.block.clone() }], Rect { x: 0, y: 0, w: 300, h: 200 }, 1.0);
+            map.pieces[0].id = s.piece + 1;
+            still_there(s, unchanged, &map.pieces)
+        };
+        // 同じ所に別の文が読めたなら、描いたときから変わっていない画素は、その別の文の物
+        assert!(!there(&s, true, "Our supplies are low", 5));
+        // 読みのゆれ・読み落とし・ほかの所の文では消さない
+        for text in ["' The captain is waiting", "The captain", "is waiting"] {
+            assert!(there(&s, true, text, 5), "{text}");
+        }
+        assert!(there(&s, true, "Our supplies are low", 200));
+        assert!(still_there(&s, true, &[]));
+        assert!(!still_there(&s, false, &[]));
+        // 確かめた訳の上の違う読みは、止まった字の読み違い
+        s.unproven = None;
+        assert!(there(&s, true, "Our supplies are low", 5));
+    }
+
+    #[test]
+    fn a_finished_drawing_is_checked_against_the_newest_reading() {
+        let frame = Rect { x: 0, y: 0, w: 960, h: 540 };
+        let row = |text: &str, y: i32| {
+            let lines = vec![Rect { x: 72, y, w: 11 * text.len() as i32, h: 24 }];
+            UiaBlock { text: text.into(), lines, ..placed(Vec::new(), Vec::new()).block }
+        };
+        let text = "Follow the river east";
+        let mut map = Map::new();
+        map.read(vec![row(text, 206)], frame, 1.0);
+        let (key, rel) = (map.pieces[0].id, map.pieces[0].rel);
+        let mut then = |blocks: Vec<UiaBlock>| {
+            map.read(blocks, frame, 1.0);
+            reread(&map.pieces, key, text, rel)
+        };
+        assert_eq!(then(vec![row("Open the red gate", 128), row(text, 206)]), Reread::Read);
+        // 読み落とした・読みが揺れた・切れ端だけ読めた・続きまで読めた
+        for next in [vec![], vec![row("Open the red gate", 128)], vec![row("Follow the rivar east", 206)]] {
+            assert_eq!(then(next), Reread::Missed);
+        }
+        for next in ["Follow the river", "the river east", "Follow the river east and light the torch"] {
+            assert_eq!(then(vec![row(next, 206)]), Reread::Missed, "{next}");
+        }
+        assert_eq!(then(vec![row("Rest until morning", 206)]), Reread::Replaced);
+    }
+
+    #[test]
+    fn a_word_missed_by_the_shown_reading_is_noticed() {
+        let known = |w: &str| ["deck", "old", "ship", "began"].contains(&w);
+        let gap = |shown: &str, next: &str, twice: bool| fills_gap(shown, next, twice, &known);
+        let whole = "The storm swept the deck as you held on, and the old ship began to sink.";
+        // 間の語を 1 つ・2 つ落とした読みのあとに、全部読めた
+        assert!(gap("The storm swept the as you held on, and the old ship began to sink.", whole, false));
+        assert!(gap("The storm swept the deck as you held on, and the began to sink.", whole, false));
+        // 語の切れ目と記号の違いは見ない
+        assert!(gap("The storm swept thedeck as you heldon and the ship began to sink", whole, false));
+        // 行の端で語が切れた読み（2 行目の頭の「and」が落ち、終わりの「sink.」が「si」になった）のあとに、全部読めた
+        assert!(gap("The storm swept the deck as you held on, the old ship began to si", whole, true));
+        assert!(gap("The orm swept the deck as you held on, and the old ship began to si", whole, true));
+        // 切れた語が 3 つある・半分も残っていない読みは、別の文かもしれない。数は、切れたとみなさない
+        assert!(!gap("The orm swept the de as you held on, and the old ship began to si", whole, true));
+        assert!(!gap("The s swept the deck as you held on, and the old ship began to sink.", whole, true));
+        assert!(!gap("HP", "Have patience", true));
+        assert!(!gap("Gold 20 left", "Gold 2000 left", true));
+        // 逆向き（全部読めたあとに落とした）・同じ語だけ・語が違う読みは当たらない
+        assert!(!gap(whole, "The storm swept the as you held on, and the old ship began to sink.", true));
+        assert!(!gap(whole, "the storm swept the deck as you held on and the old ship began to sink", true));
+        assert!(!gap("The storm swapt the as you held on", "The storm swept the deck as you held on", true));
+        // 辞書に無い語（名前）が増えたときは、同じ読みが 2 回続いてから信じる。記号・短い字の読み違いは信じない
+        let (a, b) = ("You meet by the gate", "You meet Marrowick by the gate");
+        assert!(!gap(a, b, false));
+        assert!(gap(a, b, true));
+        assert!(!gap(a, "You meet II by the gate", true));
+        assert!(!gap(a, "You meet | by the gate", true));
+        // 数が増えただけの読み（20 → 120）は、読み落としではない
+        assert!(!gap("Gold 20 left", "Gold 120 left", true));
+        assert!(!gap("", "Save", true));
     }
 
     #[test]
@@ -12584,18 +13351,18 @@ mod tests {
         let line = |text: &str| ocr::Line { text: text.into(), rect: Rect { x: 50, y: 260, w: 220, h: 14 } };
         let at = |script| K2Seen { rect: Rect { x: 48, y: 256, w: 230, h: 20 }, script, x_height: 7.0, geometry: None };
         // ゲージを字に読んだ物: K2 は何も見ていないか、ほかの書きの物を見た
-        assert!(without_text(&[], &line("I —••••••••VVØØØC—U••"), false));
-        assert!(without_text(&[at(Script::Other)], &line("I —••••••••VVØØØC—U••"), false));
+        assert!(without_text(&[], &line("I —••••••••VVØØØC—U••")));
+        assert!(without_text(&[at(Script::Other)], &line("I —••••••••VVØØØC—U••")));
         // K2 の受け持つ大きさの外（高 DPI の大きな見出し・小さすぎる字）は、K2 が見なくても残す
         let big = ocr::Line { text: "Settings".into(), rect: Rect { x: 50, y: 200, w: 300, h: 48 } };
         let tiny = ocr::Line { text: "Version 1.2".into(), rect: Rect { x: 50, y: 200, w: 60, h: 6 } };
-        assert!(!without_text(&[], &big, false) && !without_text(&[], &tiny, false));
+        assert!(!without_text(&[], &big) && !without_text(&[], &tiny));
         // 短い語（英字 3 字以下）は K2 が見なくても残す
-        assert!(!without_text(&[], &line("› PC ›"), false));
+        assert!(!without_text(&[], &line("› PC ›")));
         // 英語の行・日本語の行の上なら残す。ほかの書きでも、英字が多ければ残す
-        assert!(!without_text(&[at(Script::Latin)], &line("You will gain Money faster"), false));
-        assert!(!without_text(&[at(Script::Japanese)], &line("Config"), false));
-        assert!(!without_text(&[at(Script::Other)], &line("Money faster"), false));
+        assert!(!without_text(&[at(Script::Latin)], &line("You will gain Money faster")));
+        assert!(!without_text(&[at(Script::Japanese)], &line("Config")));
+        assert!(!without_text(&[at(Script::Other)], &line("Money faster")));
     }
 
     #[test]
@@ -12605,7 +13372,6 @@ mod tests {
             return; // 英語の綴りの辞書が無い PC では、前と同じく捨てる
         }
         let line = |text: &str| ocr::Line { text: text.into(), rect: Rect { x: 50, y: 260, w: 220, h: 14 } };
-        let at_line = K2Seen { rect: Rect { x: 48, y: 256, w: 230, h: 20 }, script: Script::Latin, x_height: 7.0, geometry: None };
         let other = K2Seen { rect: Rect { x: 48, y: 256, w: 230, h: 20 }, script: Script::Other, x_height: 7.0, geometry: None };
         // K2 が字を見落とした所の、本物の文（画面の題のメニュー・段落の終わりの 1 語・数の付いた札・1 字読み違えた文）
         for text in [
@@ -12618,16 +13384,13 @@ mod tests {
             "E to use",
             "to the garden. The new model launched recentl is a ma\u{2022}or",
         ] {
-            assert!(!without_text(&[], &line(text), false), "{text}");
+            assert!(!without_text(&[], &line(text)), "{text}");
         }
-        assert!(!without_text(&[other], &line("+1 5 0 0 0 0 Gold"), false));
+        assert!(!without_text(&[other], &line("+1 5 0 0 0 0 Gold")));
         // 模様・ゲージ・ほかの書きの字を英字に読んだ物は、今までどおり捨てる
         for text in ["I \u{2014}\u{2022}\u{2022}VV\u{d8}\u{d8}\u{d8}C\u{2014}U", "fJt3#fi-Z", "lIl Ul ON) lll", "BIIBHKOC", "vvv nnn uuu"] {
-            assert!(without_text(&[], &line(text), false), "{text}");
+            assert!(without_text(&[], &line(text)), "{text}");
         }
-        // OCR が絵を回して読み、箱がずれている回は、K2 の沈黙が正しい（同じ字を K2 が正しい所で読んでいる）
-        assert!(without_text(&[], &line("New colony"), true));
-        assert!(!without_text(&[at_line], &line("New colony"), true));
     }
 
     #[test]
@@ -13529,10 +14292,11 @@ mod tests {
         }
     }
 
-    fn placed(sample: Vec<u8>, ink: Vec<u8>) -> Placement {
+    pub(super) fn placed(sample: Vec<u8>, ink: Vec<u8>) -> Placement {
         let rel = Rect { x: 5, y: 5, w: 30, h: 10 };
         Placement {
             unread: 0,
+            unproven: None,
             id: 1,
             piece: 1,
             container: ROOT,
@@ -13608,6 +14372,18 @@ mod tests {
         let repainted = crate::map::InkLight::read(&mask, &light);
         assert!(!repainted.changed(region, &light, region));
         assert!(repainted.changed(region, &dim, region));
+    }
+
+    #[test]
+    fn a_text_is_no_longer_watched_for_letters_once_it_is_shown() {
+        let (mut map, now) = (Map::new(), Instant::now());
+        let s = placed(Vec::new(), Vec::new());
+        map.ocr_reads = 1;
+        map.read(vec![s.block.clone()], Rect { x: 0, y: 0, w: 800, h: 600 }, 1.0);
+        map.count_reads(now, |a, b| a == b, |_, _| true);
+        assert_eq!(map.typed_rows(1.0, now).len(), 1, "訳を待っている");
+        map.placements.push(Placement { piece: map.pieces[0].id, ..s });
+        assert!(map.typed_rows(1.0, now).is_empty());
     }
 
     #[test]
@@ -13712,9 +14488,29 @@ mod tests {
         assert!(!calm.still_since(Rect { x: 100 + 115, y: 50 + 4, w: 6, h: 6 }, after));
         assert!(calm.still_since(Rect { x: 100, y: 50, w: 40, h: 30 }, after));
         assert!(calm.still_since(Rect { x: 100 + 115, y: 50 + 20, w: 6, h: 6 }, after), "下の升は止まっている");
+        // 最後に変わった時刻は、かかる升のうちいちばん新しい物
+        assert_eq!(calm.last_change(Rect { x: 100, y: 50, w: 125, h: 10 }), Some(t1));
+        assert_eq!(calm.last_change(Rect { x: 100, y: 50, w: 40, h: 30 }), Some(t0));
+        assert_eq!(calm.last_change(Rect { x: 100, y: 50, w: 0, h: 30 }), None);
         // 窓が動いた（左上が変わった）: 全部の升が変わったとする
         calm.update(&thumb(&[]), (110, 50), t1);
         assert!(!calm.still_since(Rect { x: 110, y: 50, w: 10, h: 10 }, after));
+    }
+
+    #[test]
+    fn a_touched_place_counts_as_changed() {
+        // 間引いた絵では同じに見える小さな変化（点）も、その升だけは変わったと数える
+        let blank = Thumb { frame_id: 0, w: 40, h: 20, px: vec![0; 40 * 20] };
+        let (t0, t1) = (Instant::now() - Duration::from_millis(900), Instant::now() - Duration::from_millis(300));
+        let mut calm = Calm::new();
+        calm.touch(Rect { x: 110, y: 60, w: 3, h: 3 }, t0); // 升がまだ無い
+        calm.update(&blank, (100, 50), t0);
+        calm.update(&blank, (100, 50), t1);
+        calm.touch(Rect { x: 100 + 30, y: 50 + 20, w: 3, h: 3 }, t1);
+        assert_eq!(calm.last_change(Rect { x: 120, y: 66, w: 20, h: 10 }), Some(t1));
+        assert_eq!(calm.last_change(Rect { x: 160, y: 66, w: 20, h: 10 }), Some(t0));
+        assert_eq!(calm.changed.iter().filter(|c| **c).count(), 2, "点が 2 つの升にかかる");
+        assert!(calm.settled_since(t0, Duration::from_millis(100)) && !calm.settled_since(t0, Duration::from_secs(1)));
     }
 
     #[test]

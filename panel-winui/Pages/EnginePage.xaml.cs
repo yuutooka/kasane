@@ -81,6 +81,7 @@ public sealed partial class EnginePage : UserControl
         }
         LocalGroup.SizeChanged += (_, e) => Headings.Visibility = e.NewSize.Width < ModelRow.WideWidth
             ? Visibility.Collapsed : Visibility.Visible;
+        Lead.Text = LocalLead;
         LocalTab.Checked += (_, _) => SetTab(true);
         NetTab.Checked += (_, _) => SetTab(false);
         LocalPane.PreviewKeyDown += ModelDialogs.BlockEnter;
@@ -156,7 +157,37 @@ public sealed partial class EnginePage : UserControl
     {
         LocalPane.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
         NetPane.Visibility = local ? Visibility.Collapsed : Visibility.Visible;
+        Lead.Text = local ? LocalLead : NetLead;
         Show();
+    }
+
+    const string LocalLead = "ローカル翻訳では、文章を外部に送信しません。";
+    const string NetLead = "翻訳する文章をインターネット経由で送信します。";
+    double _leadWidth;
+
+    /// <summary>
+    /// タブの説明の場所: タブの右に 1 行で入る幅なら右、入らなければタブの下（折り返す）。長い方の説明で決めるので、
+    /// タブを替えても場所は変わらない。
+    /// </summary>
+    void OnTabRow(object sender, SizeChangedEventArgs e)
+    {
+        if (_leadWidth == 0)
+        {
+            foreach (var text in new[] { LocalLead, NetLead })
+            {
+                var one = new TextBlock { Text = text, FontSize = Lead.FontSize };
+                one.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+                _leadWidth = Math.Max(_leadWidth, one.DesiredSize.Width);
+            }
+        }
+        // タブの字から線まで 32（タブの余白 12 を含む）、線から説明まで 12。タブどうしの間（24）より広く取り、線は説明の側に寄せる
+        var beside = e.NewSize.Width >= Tabs.ActualWidth + 33 + _leadWidth;
+        Grid.SetRow(LeadLine, beside ? 0 : 1);
+        Grid.SetColumn(LeadLine, beside ? 1 : 0);
+        Grid.SetColumnSpan(LeadLine, beside ? 1 : 2);
+        LeadLine.Margin = beside ? new Thickness(20, 0, 0, 0) : new Thickness(12, 8, 0, 0);
+        LeadLine.BorderThickness = new Thickness(beside ? 1 : 0, 0, 0, 0);
+        LeadLine.Padding = new Thickness(beside ? 12 : 0, 0, 0, 0);
     }
 
     void OnModels()

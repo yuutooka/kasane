@@ -331,7 +331,8 @@ pub fn words(text: &str) -> usize {
     spaced + cjk.div_ceil(2)
 }
 
-fn ends_sentence(text: &str) -> bool {
+/// 文の終わりの印（閉じの引用符・かっこが続いてもよい）で終わるか
+pub(crate) fn ends_sentence(text: &str) -> bool {
     let t = text.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '”' | '’' | ')' | '」' | '』'));
     t.ends_with(['.', '!', '?', '…', '。', '！', '？'])
 }

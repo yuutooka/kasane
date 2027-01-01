@@ -55,6 +55,9 @@ public sealed partial class SettingRow : ContentControl
         part.Margin = new Thickness(10, 0, 0, 0);
     }
 
+    /// <summary>説明のために取っておく行数。状態で説明の行数が変わる行で、下の行が動かないように。</summary>
+    public int Lines { get; set; }
+
     bool _brief;
 
     /// <summary>説明を行の中に出さない（出す場所を頁が別に持つとき。読み上げ用の説明は残る）。</summary>
@@ -148,6 +151,7 @@ public sealed partial class SettingRow : ContentControl
     {
         base.OnApplyTemplate();
         _description = GetTemplateChild("DescriptionText") as TextBlock;
+        if (_description is not null) _description.MinHeight = Lines * 16; // 12 px の字の 1 行
         _grid = GetTemplateChild("RowGrid") as Grid;
         _content = GetTemplateChild("ContentPart") as ContentPresenter;
         if (_grid is not null) RowLink.Attach(_grid);
@@ -164,6 +168,7 @@ public sealed partial class SettingRow : ContentControl
     void Fit(double width)
     {
         if (_grid is null || _content is null || width <= 0) return;
+        Clamp(width);
         var need = Padding.Left + Padding.Right + Gap + (_brief ? MinHeaderWidth : MinTextWidth) + _content.DesiredSize.Width;
         var stack = _stacked ? width < need + 16 : width < need;
         if (stack == _stacked) return;
@@ -176,6 +181,18 @@ public sealed partial class SettingRow : ContentControl
         _content.Margin = stack ? new Thickness(0, 8, 0, 0) : new Thickness(0);
         RowLink.Refresh(_grid);
     }
+
+    /// <summary>幅の決まった操作（選択欄の 300 など）が、いちばん狭い窓で右にはみ出して切れないように、行の中の幅までに縮める。</summary>
+    void Clamp(double width)
+    {
+        if (Content is not FrameworkElement part || double.IsNaN(part.Width)) return;
+        if (_wide == 0) _wide = part.Width;
+        var room = Math.Floor(width - Padding.Left - Padding.Right - BorderThickness.Left - BorderThickness.Right);
+        var fit = Math.Max(0, Math.Min(_wide, room));
+        if (part.Width != fit) part.Width = fit;
+    }
+
+    double _wide;
 
     /// <summary>説明の無い行は、説明の行を詰める（見出しが上に寄らないように）。</summary>
     void ShowDescription()

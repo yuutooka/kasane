@@ -39,7 +39,7 @@
                 <c:SettingRow Header="行頭にかかる物や飾りを、文字と読み違えないようにする（試験的）" Description="行の頭に人物や模様が重なる画面で、余分な文字や文字の欠けを減らします。拡大・縮小された画面では、読み違いが増えることがあります。">
                     <ToggleSwitch x:Name="CleanReading" />
                 </c:SettingRow>
-                <c:SettingRow Header="右ダブルクリックのとき、元の画面と状態を保存" Description="訳し直す前の画面と、読み取った文・訳文を、この PC の snapshots フォルダーに保存します。入力欄は塗りつぶし、場所が分からないときは保存しません。プライベートの間と、チャットのアプリでも保存しません。">
+                <c:SettingRow Header="右ダブルクリックのとき、元の画面と状態を保存" Description="レイアウトを再認識する前の画面と、読み取った文・訳文を、この PC の snapshots フォルダーに保存します。入力欄は塗りつぶし、場所が分からないときは保存しません。プライベートの間と、チャットのアプリでも保存しません。">
                     <ToggleSwitch x:Name="SaveSnapshot" />
                 </c:SettingRow>
                 <c:SettingRow Header="追跡の判定を記録" Description="文字を追えたかどうかの数値を、この PC の stakes フォルダーに記録します。文と画面は残しません。">
@@ -124,11 +124,20 @@
                         <x:String>後ろを透かす</x:String>
                     </ComboBox>
                 </c:SettingRow>
+                <c:SettingRow x:Name="OwnSampleRow" Header="見本に自分の画面を使う" Description="切ると、kasane に入っている絵を使います。次にパネルを開いたときから変わります。">
+                    <ToggleSwitch x:Name="OwnSample" />
+                </c:SettingRow>
                 <c:SettingRow Header="見本の帯の濃さ" Description="表示の頁の見本で、題や説明が載る帯です。薄いほど後ろの絵が透けます。100% では透けません。">
                     <StackPanel Orientation="Horizontal" Spacing="12">
                         <Slider x:Name="SampleBand" Width="200" Minimum="60" Maximum="100" StepFrequency="5" VerticalAlignment="Center" />
                         <TextBlock x:Name="SampleBandText" Width="56" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource Text1Brush}" />
                     </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow Header="見本を離す・戻すときのアニメーション" Description="表示の頁の見本を、帯から引き離すときと戻すときの動きです。「大」では、そのあとに帯の縁が波立ちます。">
+                    <ComboBox x:Name="SampleMotion" Width="300">
+                        <x:String>小（標準）</x:String>
+                        <x:String>大</x:String>
+                    </ComboBox>
                 </c:SettingRow>
                 <c:SettingRow Header="切り離した見本の出る所" Description="表示の頁の見本を □ で切り離したときの場所です。次に切り離すときから変わります。">
                     <ComboBox x:Name="SamplePlace" Width="300">

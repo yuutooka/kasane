@@ -2,6 +2,15 @@
 # 項目を足したときは、書かなくてよい。公開する版を作る前に、次の 1 行で書き足す:
 #   dotnet msbuild panel-winui -t:RecordMarks
 
+[0.2.7]
+DeveloperPage.OwnSample	見本に自分の画面を使う
+DeveloperPage.SampleMotion	見本を離す・戻すときのアニメーション
+DisplayPage.TitleBack
+DisplayPage.TallBack
+HomePage.Retranslate	再翻訳
+RecognitionPage.PackLink
+RecognitionPage.SubLangs	サブの言語（試験的）
+
 [0.2.6]
 
 [0.2.5]
@@ -71,18 +80,18 @@ DeveloperPage.NeoFollow	名札が付いてくる
 DeveloperPage.NeoCall	キーで呼び出す
 DeveloperPage.NeoKey	呼び出すキー
 DisplayPage.SampleWindowSwitch
+DisplayPage.RangeSwitch	範囲
+DisplayPage.Compare	訳す前
 DisplayPage.HowItem	表示のしかた
 DisplayPage.LookItem	訳文の見た目
 DisplayPage.FitItem	収まらないとき
-DisplayPage.RangeSwitch	範囲
-DisplayPage.Compare	訳す前
 DisplayPage.Peek	ポイントして待つと原文を透かす
 DisplayPage.PeekWait	透かすまでの待ち時間
 DisplayPage.StyleChoice	表示スタイル
 DisplayPage.MotionChoice	スクロール時の追従
 DisplayPage.FineMotion	小さな動きも追う
 DisplayPage.FadeOut	訳文をフェードアウトする
-DisplayPage.RightClickWithoutFocus	別の窓が前面でも右ダブルクリックで訳し直す
+DisplayPage.RightClickWithoutFocus	別の窓が前面でも右ダブルクリックで再認識する
 DisplayPage.Rub	なぞった所だけ訳す（試験的）
 DisplayPage.ChooseReading	読み取りの違いを見比べて選ぶ（試験的）
 DisplayPage.AutoDisplayTiming	訳を出すタイミングを自動調整（試験的）
@@ -118,10 +127,10 @@ HomePage.StartStop
 HomePage.Mode	表示モード
 HomePage.Follow	上に開いたウィンドウも翻訳
 HomePage.Private	プライベート
-HomePage.Refresh	すべて再翻訳
+HomePage.Refresh	レイアウトを再認識
 HomePage.ClearMemory	翻訳メモリを消去…
 HomePage.カーソルの下のウィンドウを翻訳 / 翻訳をやめる	カーソルの下のウィンドウを翻訳 / 翻訳をやめる
-HomePage.すべて再翻訳	すべて再翻訳
+HomePage.レイアウトを再認識	レイアウトを再認識
 HomePage.表示モードを切り替え	表示モードを切り替え
 HomePage.StyleChoice	スタイル
 HomePage.ModeChoice	色のモード
@@ -141,7 +150,7 @@ ReaderPage.ScreenReaderText	出す字
 ReaderPage.ScreenReaderSay	新しい字が出たときに読ませる
 ReaderPage.ScreenReaderAuto	重ねている窓に自動で出す
 ReaderPage.SrNewApp	出すアプリを追加
-RecognitionPage.SourceLang	読む言語（韓国語・中国語は試験的）
+RecognitionPage.SourceLang	メインの言語
 RecognitionPage.Uia	UI オートメーションで読む
 RecognitionPage.ProtectInputs	入力欄とパスワード欄を読まない
 RecognitionPage.K2	NPU で文字を検出する

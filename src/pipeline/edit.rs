@@ -27,7 +27,7 @@ fn delta(a: &[u8], b: &[u8]) -> u8 {
     a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]))
 }
 
-fn luma(p: &[u8]) -> i32 {
+pub(super) fn luma(p: &[u8]) -> i32 {
     (p[0] as i32 * 29 + p[1] as i32 * 150 + p[2] as i32 * 77) >> 8
 }
 

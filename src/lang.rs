@@ -1,17 +1,21 @@
-//! 読む言語（設定 `source_lang`）と、字の書きの見分け（ハングル・漢字・かな）。試験的。
+//! 読む言語（設定 `source_lang`）と、字の書きの見分け（ハングル・漢字・かな・キリル文字）。試験的。
 //!
 //! kasane は英語の画面を読む作りから始まった。韓国語・中国語（簡体字・繁体字）の画面も読めるように、OCR の言語・
 //! 翻訳器に渡す言語と、英語を前提にした決まり（英字の数・大文字・文の終わりの記号・語の間の空白・字の高さ）を、
 //! ここで字の書きごとに分ける。英語の OCR（en-US・en-GB）はハングル・漢字を出さないので、英語の画面では、ここの
 //! 決まりを足しても今までと同じに動く。
 //!
-//! - 決めた言語（`en`・`ko`・`zh-Hans`・`zh-Hant`）: その言語の OCR で読む。K2・R1（ラテン文字で学んだ NPU の行の
-//!   検出と読み）は英語のときだけ使う（漢字の行を「日本語」として捨てる・ハングルを英字に読み替えるおそれがある）
+//! 言語ごとに違うのは表 `TABLE` の 1 行（OCR の名前・翻訳器に渡す名前・字の体系）だけで、決まりは字の体系（`Writing`）で
+//! 分ける。
+//!
+//! - 決めた言語（`TABLE`）: その言語の OCR で読む。ラテン文字の言語は、OCR が入っていなければ英語の OCR で読む。K2・R1
+//!   （英語で学んだ NPU の行の検出と読み）は英語のときだけ使う（漢字の行を「日本語」として捨てる・ハングルや
+//!   アクセント付きの語を英字に読み替えるおそれがある）
 //! - 自動（`auto`）: 窓ごとに、入っている OCR（韓・中・日）で 1 回ずつ読み、ハングル・漢字・かなの数で選ぶ
 //!   （`pick`）。かなが多い（日本語の画面）・どれも少ないときは英語。30 秒ごとと、窓を選び直したときに選び直す
 //! - 中国語・韓国語の窓の中でも、ハングル・漢字の無い文（英語のメニュー・名前）は英語として訳す（`of_text`）
 
-/// 読む言語。
+/// 読む言語。足すときは、ここと `TABLE` に 1 行ずつ（同じ順）、パネルの選択肢（`Schema.cs`・`RecognitionPage`・`OcrPacks.cs`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Source {
     #[default]
@@ -19,96 +23,162 @@ pub enum Source {
     Ko,
     ZhHans,
     ZhHant,
+    De,
+    Fr,
+    Es,
+    It,
+    Pt,
+    Ru,
 }
+
+/// 言語の字の体系。行の決まり・字の大きさ・OCR の代わりが利くかは、言語ではなくこれで決まる。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writing {
+    Latin,
+    Cyrillic,
+    Hangul,
+    Han,
+}
+
+/// 1 つの言語について、ほかの所が知りたいこと。
+pub struct Row {
+    pub source: Source,
+    pub writing: Writing,
+    /// 設定・翻訳の記録での名前（BCP 47）。Azure の `from` も同じ
+    code: &'static str,
+    /// 設定で受け付ける別名（小文字）
+    aliases: &'static [&'static str],
+    /// Windows の OCR の言語の候補（入っている物を前から使う）
+    ocr: &'static [&'static str],
+    /// 入れる OCR の言語パック（`Add-WindowsCapability -Online -Name …`。管理者の許可が要る）
+    capability: &'static str,
+    /// DeepL の `source_lang`（中国語は簡体・繁体をまとめて ZH）
+    deepl: &'static str,
+    /// 英語での名前（翻訳器への指示に使う）
+    english_name: &'static str,
+    label: &'static str,
+}
+
+#[rustfmt::skip]
+const TABLE: [Row; 10] = [
+    Row { source: Source::En, writing: Writing::Latin, code: "en", aliases: &["en-us", "en-gb", "english"],
+          ocr: &["en-US", "en-GB", "en"], capability: "Language.OCR~~~en-US~0.0.1.0", deepl: "EN",
+          english_name: "English", label: "英語" },
+    Row { source: Source::Ko, writing: Writing::Hangul, code: "ko", aliases: &["ko-kr", "korean"],
+          ocr: &["ko-KR", "ko"], capability: "Language.OCR~~~ko-KR~0.0.1.0", deepl: "KO",
+          english_name: "Korean", label: "韓国語" },
+    Row { source: Source::ZhHans, writing: Writing::Han, code: "zh-Hans", aliases: &["zh-cn", "zh-sg", "zh", "zh-hans-cn"],
+          ocr: &["zh-Hans-CN", "zh-Hans", "zh-CN"], capability: "Language.OCR~~~zh-CN~0.0.1.0", deepl: "ZH",
+          english_name: "Simplified Chinese", label: "中国語（簡体字）" },
+    Row { source: Source::ZhHant, writing: Writing::Han, code: "zh-Hant", aliases: &["zh-tw", "zh-hk", "zh-mo", "zh-hant-tw"],
+          ocr: &["zh-Hant-TW", "zh-Hant", "zh-TW", "zh-Hant-HK", "zh-HK"], capability: "Language.OCR~~~zh-TW~0.0.1.0", deepl: "ZH",
+          english_name: "Traditional Chinese", label: "中国語（繁体字）" },
+    Row { source: Source::De, writing: Writing::Latin, code: "de", aliases: &["de-de", "de-at", "de-ch", "german"],
+          ocr: &["de-DE", "de"], capability: "Language.OCR~~~de-DE~0.0.1.0", deepl: "DE",
+          english_name: "German", label: "ドイツ語" },
+    Row { source: Source::Fr, writing: Writing::Latin, code: "fr", aliases: &["fr-fr", "fr-ca", "french"],
+          ocr: &["fr-FR", "fr-CA", "fr"], capability: "Language.OCR~~~fr-FR~0.0.1.0", deepl: "FR",
+          english_name: "French", label: "フランス語" },
+    Row { source: Source::Es, writing: Writing::Latin, code: "es", aliases: &["es-es", "es-mx", "spanish"],
+          ocr: &["es-ES", "es-MX", "es"], capability: "Language.OCR~~~es-ES~0.0.1.0", deepl: "ES",
+          english_name: "Spanish", label: "スペイン語" },
+    Row { source: Source::It, writing: Writing::Latin, code: "it", aliases: &["it-it", "italian"],
+          ocr: &["it-IT", "it"], capability: "Language.OCR~~~it-IT~0.0.1.0", deepl: "IT",
+          english_name: "Italian", label: "イタリア語" },
+    Row { source: Source::Pt, writing: Writing::Latin, code: "pt", aliases: &["pt-br", "pt-pt", "portuguese"],
+          ocr: &["pt-BR", "pt-PT", "pt"], capability: "Language.OCR~~~pt-BR~0.0.1.0", deepl: "PT",
+          english_name: "Portuguese", label: "ポルトガル語" },
+    Row { source: Source::Ru, writing: Writing::Cyrillic, code: "ru", aliases: &["ru-ru", "russian"],
+          ocr: &["ru-RU", "ru"], capability: "Language.OCR~~~ru-RU~0.0.1.0", deepl: "RU",
+          english_name: "Russian", label: "ロシア語" },
+];
 
 impl Source {
     #[cfg(test)]
-    pub const ALL: [Source; 4] = [Source::En, Source::Ko, Source::ZhHans, Source::ZhHant];
+    pub const ALL: [Source; 10] = [
+        Source::En,
+        Source::Ko,
+        Source::ZhHans,
+        Source::ZhHant,
+        Source::De,
+        Source::Fr,
+        Source::Es,
+        Source::It,
+        Source::Pt,
+        Source::Ru,
+    ];
 
-    /// 設定・翻訳の記録での名前（BCP 47）
+    fn row(self) -> &'static Row {
+        &TABLE[self as usize]
+    }
+
     pub fn code(self) -> &'static str {
-        match self {
-            Source::En => "en",
-            Source::Ko => "ko",
-            Source::ZhHans => "zh-Hans",
-            Source::ZhHant => "zh-Hant",
-        }
+        self.row().code
     }
 
     pub fn parse(s: &str) -> Option<Source> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "en" | "en-us" | "en-gb" | "english" => Some(Source::En),
-            "ko" | "ko-kr" | "korean" => Some(Source::Ko),
-            "zh-hans" | "zh-cn" | "zh-sg" | "zh" | "zh-hans-cn" => Some(Source::ZhHans),
-            "zh-hant" | "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant-tw" => Some(Source::ZhHant),
-            _ => None,
-        }
+        let s = s.trim().to_ascii_lowercase();
+        TABLE
+            .iter()
+            .find(|r| r.code.eq_ignore_ascii_case(&s) || r.aliases.contains(&s.as_str()))
+            .map(|r| r.source)
     }
 
-    /// Windows の OCR の言語の候補（入っている物を前から使う）
     pub fn ocr_tags(self) -> &'static [&'static str] {
-        match self {
-            Source::En => &["en-US", "en-GB", "en"],
-            Source::Ko => &["ko-KR", "ko"],
-            Source::ZhHans => &["zh-Hans-CN", "zh-Hans", "zh-CN"],
-            Source::ZhHant => &["zh-Hant-TW", "zh-Hant", "zh-TW", "zh-Hant-HK", "zh-HK"],
-        }
+        self.row().ocr
     }
 
-    /// 入れる OCR の言語パック（`Add-WindowsCapability -Online -Name …`。管理者の許可が要る）
     pub fn ocr_capability(self) -> &'static str {
-        match self {
-            Source::En => "Language.OCR~~~en-US~0.0.1.0",
-            Source::Ko => "Language.OCR~~~ko-KR~0.0.1.0",
-            Source::ZhHans => "Language.OCR~~~zh-CN~0.0.1.0",
-            Source::ZhHant => "Language.OCR~~~zh-TW~0.0.1.0",
-        }
+        self.row().capability
     }
 
-    /// Azure AI Translator の `from`
     pub fn azure(self) -> &'static str {
         self.code()
     }
 
-    /// DeepL の `source_lang`（中国語は簡体・繁体をまとめて ZH）
     pub fn deepl(self) -> &'static str {
-        match self {
-            Source::En => "EN",
-            Source::Ko => "KO",
-            Source::ZhHans | Source::ZhHant => "ZH",
-        }
+        self.row().deepl
     }
 
-    /// 英語での名前（翻訳器への指示に使う）
     pub fn english_name(self) -> &'static str {
-        match self {
-            Source::En => "English",
-            Source::Ko => "Korean",
-            Source::ZhHans => "Simplified Chinese",
-            Source::ZhHant => "Traditional Chinese",
-        }
+        self.row().english_name
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Source::En => "英語",
-            Source::Ko => "韓国語",
-            Source::ZhHans => "中国語（簡体字）",
-            Source::ZhHant => "中国語（繁体字）",
-        }
+        self.row().label
     }
 
-    /// ラテン文字の言語（K2・R1・英語の辞書が使える）
-    pub fn latin(self) -> bool {
+    pub fn writing(self) -> Writing {
+        self.row().writing
+    }
+
+    /// 英語か（K2・R1・英語の辞書・英日専用の翻訳モデルが使える）
+    pub fn english(self) -> bool {
         self == Source::En
+    }
+
+    /// メイン `main` のサブに選べるか: 字を見れば、メインの言語と分けられる言語だけ。ロシア語は、読みをまだ確かめていない
+    /// ので選べない（キリル文字は英字と同じ形が多く、「HOME」を「НОМЕ」と読むおそれがある）
+    pub fn can_join(self, main: Source) -> bool {
+        matches!(self.writing(), Writing::Hangul | Writing::Han) && self.writing() != main.writing()
+    }
+
+    /// ラテン文字の言語か（その言語の OCR が無くても、英語の OCR で読める。アクセントは一部くずれる）
+    pub fn latin(self) -> bool {
+        self.writing() == Writing::Latin
     }
 }
 
-/// 設定 `source_lang`: 決めた言語か、窓ごとに画面から選ぶか。
+/// 一緒に読むサブの言語（`SourceLang::Mixed`）
+pub type Subs = [Option<Source>; 2];
+
+/// 設定 `source_lang`: 決めた言語か、窓ごとに画面から選ぶか、メインの言語に加えてサブの言語も読むか（「en+ko+zh-Hans」）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceLang {
     Fixed(Source),
     Auto,
+    /// メインと、裏で読んで後から足すサブ（mixed.rs）
+    Mixed(Source, Subs),
 }
 
 impl Default for SourceLang {
@@ -122,13 +192,35 @@ impl SourceLang {
         if s.trim().eq_ignore_ascii_case("auto") {
             return Some(SourceLang::Auto);
         }
-        Source::parse(s).map(SourceLang::Fixed)
+        let mut parts = s.split('+');
+        let main = Source::parse(parts.next()?)?;
+        let mut subs: Subs = [None; 2];
+        for (i, part) in parts.enumerate() {
+            let sub = Source::parse(part)?;
+            let taken = subs.iter().flatten().any(|s| s.writing() == sub.writing());
+            if taken || !sub.can_join(main) {
+                return None;
+            }
+            *subs.get_mut(i)? = Some(sub);
+        }
+        Some(if subs[0].is_none() { SourceLang::Fixed(main) } else { SourceLang::Mixed(main, subs) })
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> String {
         match self {
-            SourceLang::Fixed(s) => s.code(),
-            SourceLang::Auto => "auto",
+            SourceLang::Fixed(s) => s.code().to_string(),
+            SourceLang::Auto => "auto".to_string(),
+            SourceLang::Mixed(main, subs) => {
+                std::iter::once(main).chain(subs.into_iter().flatten()).map(Source::code).collect::<Vec<_>>().join("+")
+            }
+        }
+    }
+
+    /// サブの言語（`Mixed` のときだけ）
+    pub fn subs(self) -> Subs {
+        match self {
+            SourceLang::Mixed(_, subs) => subs,
+            _ => [None; 2],
         }
     }
 }
@@ -148,6 +240,21 @@ pub fn is_kana(c: char) -> bool {
     matches!(c as u32, 0x3041..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F)
 }
 
+/// キリル文字
+pub fn is_cyrillic(c: char) -> bool {
+    matches!(c as u32, 0x0400..=0x052F)
+}
+
+/// アクセント付きなどの、ASCII に無いラテン文字（ä・é・ß・ñ・ł）
+pub fn is_accented(c: char) -> bool {
+    matches!(c as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF) && c.is_alphabetic()
+}
+
+/// 訳す言語の字か（ラテン・キリル・ハングル・漢字・かな）
+pub fn is_letter(c: char) -> bool {
+    c.is_ascii_alphabetic() || is_accented(c) || is_cyrillic(c) || is_wide_letter(c)
+}
+
 /// 1 字で語の重みを持つ字（ハングル・漢字・かな。注音の字も）
 pub fn is_wide_letter(c: char) -> bool {
     is_hangul(c) || is_han(c) || is_kana(c) || matches!(c as u32, 0x3100..=0x312F | 0x31A0..=0x31BF)
@@ -163,20 +270,89 @@ pub const WIDE_ENDS: [char; 4] = ['。', '！', '？', '：'];
 /// 中国語・日本語の、文が続く形の記号（読点・中黒・ダッシュ）
 pub const WIDE_CONTINUES: [char; 5] = ['，', '、', '；', '―', '—'];
 
-/// 文の字の重み: 英字は 1、ハングル・漢字・かなは 2（1 字で英語の短い語くらいの意味を持つ）。英語の決まりの
-/// 「英字が 2 字以上」を、1 字の漢字の札（「攻」）・ハングルの 1 音節の札にも当てるため
+/// 文の字の重み: 英字・キリル文字は 1、ハングル・漢字・かなは 2（1 字で英語の短い語くらいの意味を持つ）。英語の決まりの
+/// 「英字が 2 字以上」を、1 字の漢字の札（「攻」）・ハングルの 1 音節の札にも当てるため。アクセント付きの字は、英字と並んだ、
+/// 字だけの語の中でだけ 1（「Öl」「Où」）。英語の OCR はアイコンや残弾の数を「é」「251/9æy」と読むことがあり、それは今までどおり
+/// 数えない
 pub fn letter_weight(text: &str) -> usize {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii_alphabetic() {
-                1
-            } else if is_wide_letter(c) {
-                2
-            } else {
-                0
-            }
+    text.split_whitespace()
+        .map(|word| {
+            let core = word.trim_matches(|c: char| !c.is_alphanumeric());
+            let accents = core.chars().any(|c| c.is_ascii_alphabetic()) && core.chars().all(is_letter);
+            word.chars()
+                .map(|c| {
+                    if c.is_ascii_alphabetic() || is_cyrillic(c) || accents && is_accented(c) {
+                        1
+                    } else if is_wide_letter(c) {
+                        2
+                    } else {
+                        0
+                    }
+                })
+                .sum::<usize>()
         })
         .sum()
+}
+
+/// 小数点と桁の区切りが英語と逆の言語（独・仏・西・伊・葡・露）の数を、英語の書き方にそろえた文: 「1.234,56」→「1,234.56」、
+/// 「12,5」→「12.5」。仏・露は、桁を区切る空白も「,」にする。変える所が無ければ None。翻訳器は区切りをそのまま写すことが
+/// あり（「380.000 人」）、訳の数との照合（`jastyle::numbers_kept`）も英語の書き方で数える。1 字を 1 字に替えるだけなので、文の中の
+/// 位置（色の区間）はずれない。日付・時刻・版・IP と、「1,234」のように決められない物は変えない
+pub fn english_digits(text: &str, source: Source) -> Option<String> {
+    if source.english() || !matches!(source.writing(), Writing::Latin | Writing::Cyrillic) {
+        return None;
+    }
+    let spaced = matches!(source, Source::Fr | Source::Ru);
+    let mut out = text.as_bytes().to_vec();
+    let digits = |from: usize| text.as_bytes()[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let mut at = 0;
+    while at < text.len() {
+        if digits(at) == 0 {
+            at += 1;
+            continue;
+        }
+        // 数 1 つ: 数字の並びと、その間の区切り（位置）
+        let start = at;
+        let mut parts = vec![&text[at..at + digits(at)]];
+        let mut seps: Vec<usize> = Vec::new();
+        at += parts[0].len();
+        while at + 1 < text.len() && digits(at + 1) > 0 {
+            let sep = text.as_bytes()[at];
+            if !(sep == b'.' || sep == b',' || spaced && sep == b' ' && digits(at + 1) == 3) {
+                break;
+            }
+            seps.push(at);
+            parts.push(&text[at + 1..at + 1 + digits(at + 1)]);
+            at += 1 + digits(at + 1);
+        }
+        if text[..start].ends_with(char::is_alphabetic) {
+            continue; // 版（v1.234）・型番
+        }
+        let byte = |i: usize| text.as_bytes()[seps[i]];
+        // 最後の「,」は小数点、その前は「.」（か空白）で 3 桁ずつ
+        let decimal = !seps.is_empty() && byte(seps.len() - 1) == b',';
+        let groups = seps.len() - usize::from(decimal);
+        let ip = groups == 3 && !decimal && parts.iter().all(|p| p.parse::<u32>().is_ok_and(|n| n <= 255));
+        let grouped = groups > 0
+            && (0..groups).all(|i| byte(i) != b',' && byte(i) == byte(0) && parts[i + 1].len() == 3)
+            && parts[0].len() <= 3
+            && !parts[0].starts_with('0')
+            && !ip;
+        let tail = parts[parts.len() - 1];
+        // 「1,234」は英語の書き方の 1234 かもしれない
+        let sure = grouped || tail.len() != 3 || parts[0] == "0";
+        if groups > 0 && !grouped || decimal && !sure {
+            continue;
+        }
+        for &i in &seps[..groups] {
+            out[i] = b',';
+        }
+        if decimal {
+            out[seps[groups]] = b'.';
+        }
+    }
+    let out = String::from_utf8(out).ok()?;
+    (out != text).then_some(out)
 }
 
 /// 語の数のあらまし: 空白で切った語（ハングル・英語）に、空白の無い中国語・日本語の字の並びは 2 字で 1 語と数える。
@@ -220,24 +396,40 @@ pub const WIDE_INK_EM: f32 = 0.92;
 pub fn of_text(text: &str, window: Source) -> Source {
     let has = |f: fn(char) -> bool| text.chars().any(f);
     match window {
-        Source::En => Source::En,
         Source::Ko if has(is_hangul) || has(is_han) => Source::Ko,
         Source::ZhHans | Source::ZhHant if has(is_han) => window,
+        Source::Ru if has(is_cyrillic) => Source::Ru,
+        // 同じラテン文字の言語の窓では、字だけでは英語と分けられないので、窓の言語とみなす
+        _ if window.latin() => window,
         _ => Source::En,
     }
+}
+
+/// サブの言語もある窓での、文の言語（`subs` が空なら `of_text` と同じ）
+pub fn of_mixed(text: &str, main: Source, subs: Subs) -> Source {
+    let has = |f: fn(char) -> bool| text.chars().any(f);
+    let writing = if has(is_hangul) {
+        Writing::Hangul
+    } else if has(is_han) {
+        Writing::Han
+    } else {
+        return of_text(text, main);
+    };
+    subs.into_iter().flatten().find(|s| s.writing() == writing).unwrap_or_else(|| of_text(text, main))
 }
 
 /// UIA で読んだ文を訳すか（窓の言語 `source` で）。英語は `uia::english_line`。韓国語はハングルのある文、中国語は
 /// かなの無い漢字の文（かなは日本語の文）。どちらの窓でも、英語の行は英語として訳す
 pub fn source_line(text: &str, source: Source) -> bool {
-    if crate::uia::english_line(text) || source == Source::En {
+    if crate::uia::english_line(text) || source.english() {
         return crate::uia::english_line(text);
     }
     let count = |f: fn(char) -> bool| text.chars().filter(|&c| f(c)).count();
-    match source {
-        Source::Ko => count(is_hangul) >= 1 && count(is_kana) == 0,
-        Source::ZhHans | Source::ZhHant => count(is_han) >= 1 && count(is_kana) == 0 && count(is_hangul) == 0,
-        Source::En => false,
+    match source.writing() {
+        Writing::Latin => crate::uia::letter_line(text, |c| c.is_ascii_alphabetic() || is_accented(c)),
+        Writing::Cyrillic => crate::uia::letter_line(text, is_cyrillic),
+        Writing::Hangul => count(is_hangul) >= 1 && count(is_kana) == 0,
+        Writing::Han => count(is_han) >= 1 && count(is_kana) == 0 && count(is_hangul) == 0,
     }
 }
 
@@ -264,6 +456,24 @@ pub fn join_words<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
         out.push_str(w);
     }
     out
+}
+
+/// その言語でふつうに使う字か（None は日本語）: 文字コードの表の、よく使う字の区画（韓国語は KS X 1001 の 2,350 字、簡体字は
+/// GB 2312 の第 1 級 3,755 字、繁体字は Big5 の常用 5,401 字、日本語は JIS 第 1 水準 2,965 字）。英字などの言語はいつも true
+pub fn everyday(c: char, source: Option<Source>) -> bool {
+    use windows::Win32::Globalization::WideCharToMultiByte;
+    let (page, first, last, trail) = match source {
+        Some(Source::Ko) => (949, 0xA1, 0xFE, 0xA1),
+        Some(Source::ZhHans) => (936, 0xB0, 0xD7, 0xA1),
+        Some(Source::ZhHant) => (950, 0xA4, 0xC6, 0x40),
+        None => (932, 0x88, 0x98, 0x40),
+        _ => return true,
+    };
+    let mut wide = [0u16; 2];
+    let mut out = [0u8; 4];
+    let mut lost = windows::core::BOOL(0);
+    let n = unsafe { WideCharToMultiByte(page, 0, c.encode_utf16(&mut wide), Some(&mut out), None, Some(&mut lost)) };
+    n == 2 && !lost.as_bool() && (first..=last).contains(&out[0]) && out[1] >= trail
 }
 
 /// 漢字の文が簡体字か繁体字か: Windows の字の対応（LCMapStringEx の簡体・繁体への写し）で、写すと変わる字を数える。
@@ -352,6 +562,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn everyday_letters_of_each_language() {
+        for (source, yes, no) in [
+            (Some(Source::Ko), "설정게임겟징", "흏릫뼌긌"),
+            (Some(Source::ZhHans), "设置绕远冲垮", "戰黹囗製時"),
+            (Some(Source::ZhHant), "設定戰爭", "设绕黹"),
+            (None, "設定製時開", "设黹囗"),
+        ] {
+            assert!(yes.chars().all(|c| everyday(c, source)), "{yes}");
+            assert!(!no.chars().any(|c| everyday(c, source)), "{no}");
+        }
+        assert!(everyday('a', Some(Source::En)));
+    }
+
+    #[test]
+    fn a_window_with_sub_languages_picks_one_per_text() {
+        let subs = [Some(Source::Ko), Some(Source::ZhHans)];
+        assert_eq!(of_mixed("게임 시작", Source::En, subs), Source::Ko);
+        assert_eq!(of_mixed("开始游戏", Source::En, subs), Source::ZhHans);
+        assert_eq!(of_mixed("Start game", Source::En, subs), Source::En);
+        assert_eq!(of_mixed("Spiel starten", Source::De, [Some(Source::Ko), None]), Source::De);
+        assert_eq!(of_mixed("开始游戏", Source::Ko, [Some(Source::ZhHans), None]), Source::ZhHans);
+        assert_eq!(of_mixed("第3章 시작", Source::Ko, [Some(Source::ZhHans), None]), Source::Ko);
+        assert_eq!(of_mixed("게임 시작", Source::En, [None; 2]), Source::En, "サブが無ければ、今までと同じ");
+    }
+
+    #[test]
+    fn continental_numbers_become_english_ones() {
+        let de = |s: &str| english_digits(s, Source::De).unwrap_or_else(|| s.to_string());
+        assert_eq!(de("rund 380.000 Soldaten und 170.000 Zivilisten"), "rund 380,000 Soldaten und 170,000 Zivilisten");
+        assert_eq!(de("Preis: 1.234,56 €, Lautstärke 12,5 %, 0,125 l"), "Preis: 1,234.56 €, Lautstärke 12.5 %, 0.125 l");
+        assert_eq!(de("Etwa 1.200.000."), "Etwa 1,200,000.");
+        // 日付・時刻・版・IP・英語の書き方・決められない物は変えない
+        for s in ["am 21.03.1944", "16.30 Uhr", "v1.234", "192.168.100.200", "1,234.56", "1,234", "1, 2 und 3", "Nr. 5", "im Jahr 1944."] {
+            assert_eq!(english_digits(s, Source::De), None, "{s}");
+        }
+        // 仏語・露語は、桁を空白で区切る
+        assert_eq!(english_digits("380 000 soldats, 12,5 %", Source::Fr).as_deref(), Some("380,000 soldats, 12.5 %"));
+        assert_eq!(english_digits("около 1 200 000 человек", Source::Ru).as_deref(), Some("около 1,200,000 человек"));
+        assert_eq!(english_digits("en 1944 300 soldats", Source::Fr), None);
+        assert_eq!(english_digits("380 000", Source::De), None);
+        // 英語・韓国語・中国語の数は、もとから同じ書き方
+        for source in [Source::En, Source::Ko, Source::ZhHans] {
+            assert_eq!(english_digits("380.000 12,5", source), None);
+        }
+        // そろえた後は、訳の数と合う（そろえないと、違う数とみなして訳し直していた）
+        let kept = crate::tl::jastyle::numbers_kept;
+        assert!(kept(&de("rund 380.000 Soldaten"), "約380,000人の兵士") && kept(&de("rund 380.000 Soldaten"), "約38万人の兵士"));
+        assert!(kept(&de("Lautstärke 12,5 %"), "音量 12.5%") && !kept(&de("Lautstärke 12,5 %"), "音量 125%"));
+    }
+
+    #[test]
     fn scripts_are_told_apart() {
         assert!(is_hangul('한') && !is_han('한') && !is_kana('한'));
         assert!(is_han('设') && is_han('設') && !is_hangul('设'));
@@ -367,7 +628,18 @@ mod tests {
         }
         assert_eq!(SourceLang::parse("auto"), Some(SourceLang::Auto));
         assert_eq!(SourceLang::parse("zh-TW"), Some(SourceLang::Fixed(Source::ZhHant)));
-        assert_eq!(SourceLang::parse("fr"), None);
+        assert_eq!(SourceLang::parse("xx"), None);
+        // メイン + サブ
+        let mixed = SourceLang::parse("en+ko+zh-cn").unwrap();
+        assert_eq!(mixed, SourceLang::Mixed(Source::En, [Some(Source::Ko), Some(Source::ZhHans)]));
+        assert_eq!((mixed.name().as_str(), mixed.subs()), ("en+ko+zh-Hans", [Some(Source::Ko), Some(Source::ZhHans)]));
+        assert_eq!(SourceLang::parse("de+ko"), Some(SourceLang::Mixed(Source::De, [Some(Source::Ko), None])));
+        assert_eq!(SourceLang::parse("ko + zh-Hant").map(|s| s.name()).as_deref(), Some("ko+zh-Hant"));
+        assert_eq!(SourceLang::default().subs(), [None; 2]);
+        // 同じ文字の言語どうし（字では見分けられない）・確かめていないロシア語・3 つ目・重なりは断る
+        for bad in ["en+de", "en+ru", "zh-Hans+zh-Hant", "en+ko+ko", "ko+ko", "en+ko+zh-Hans+zh-Hant", "auto+ko", "en+", "+ko", "en+auto"] {
+            assert_eq!(SourceLang::parse(bad), None, "{bad}");
+        }
         assert_eq!(SourceLang::default().name(), "en");
     }
 
@@ -449,5 +721,69 @@ mod tests {
         assert_eq!(pick(&japanese, Source::ZhHans), Source::En);
         let english = Trial { ko: s("Start game"), zh: s("Start game"), ja: None };
         assert_eq!(pick(&english, Source::ZhHans), Source::En);
+    }
+
+    /// 操作パネルの「言語パックをインストール」（OcrPacks.cs）が入れる物は、この表と同じ
+    #[test]
+    fn panel_installs_the_same_packs() {
+        const PANEL: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/panel-winui/Services/OcrPacks.cs"));
+        for r in &TABLE {
+            let pair = format!("[\"{}\"] = \"{}\"", r.code, r.capability);
+            assert!(PANEL.contains(&pair), "OcrPacks.cs に {pair} がありません");
+        }
+    }
+
+    #[test]
+    fn every_language_has_its_own_row() {
+        for s in Source::ALL {
+            assert_eq!(s.row().source, s, "表の並びは Source と同じ順");
+            assert!(!s.ocr_tags().is_empty() && s.ocr_capability().starts_with("Language.OCR~~~"));
+        }
+        let codes: std::collections::HashSet<_> = Source::ALL.iter().map(|s| s.code()).collect();
+        assert_eq!(codes.len(), Source::ALL.len());
+        assert_eq!((Source::De.code(), Source::De.deepl(), Source::De.azure()), ("de", "DE", "de"));
+        assert_eq!((Source::ZhHant.deepl(), Source::Ru.deepl()), ("ZH", "RU"));
+        assert_eq!(Source::parse("de-DE"), Some(Source::De));
+        assert_eq!(Source::parse("pt-BR"), Some(Source::Pt));
+    }
+
+    #[test]
+    fn only_languages_in_latin_letters_can_borrow_the_english_ocr() {
+        assert!(Source::De.latin() && Source::Fr.latin() && Source::En.latin());
+        assert!(!Source::Ru.latin() && !Source::Ko.latin() && !Source::ZhHans.latin());
+        assert!(Source::En.english() && !Source::De.english());
+    }
+
+    #[test]
+    fn accented_and_cyrillic_letters_count_as_letters() {
+        assert_eq!(letter_weight("Öl"), 2);
+        assert_eq!(letter_weight("Да"), 2);
+        assert_eq!(letter_weight("Настройки"), 9);
+        // 英字の無い所のアクセント付きの 1 字は、模様の読み違いのまま（英語の画面の動きを変えない）
+        assert_eq!(letter_weight("é 12"), 0);
+        // 数や記号と混ざった読み違い（実画面のアイコン・残弾の数）は、英字だけを数える
+        for noise in ["251/9æy", "-FÄ5", "3. ß'J14#"] {
+            assert_eq!(letter_weight(noise), 1, "{noise}");
+        }
+        assert_eq!(letter_weight("«Où ?»"), 2);
+        assert!(is_letter('ß') && is_letter('ё') && is_letter('한') && !is_letter('×') && !is_letter('7'));
+    }
+
+    #[test]
+    fn russian_windows_keep_english_labels_english() {
+        assert_eq!(of_text("Настройки", Source::Ru), Source::Ru);
+        assert_eq!(of_text("OK", Source::Ru), Source::En);
+        assert_eq!(of_text("Einstellungen", Source::De), Source::De);
+        assert_eq!(of_text("Настройки", Source::En), Source::En);
+    }
+
+    #[test]
+    fn uia_lines_in_european_languages() {
+        assert!(source_line("Сохранить изменения?", Source::Ru));
+        assert!(source_line("Options", Source::Ru), "英語の行は英語として訳す");
+        assert!(!source_line("Сохранить изменения?", Source::En));
+        assert!(source_line("Öl", Source::De));
+        assert!(!source_line("設定を開く", Source::De));
+        assert!(!source_line("12:30", Source::Ru));
     }
 }

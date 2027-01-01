@@ -224,6 +224,11 @@ public static class LayoutCheck
                 var t = Find<ToggleSwitch>("recognition", name);
                 t.IsOn = !t.IsOn;
             })))
+            .Append(new Step("サブ1つ", Do(() => Live.Set("source_lang", "en+ko"))))
+            .Append(new Step("サブ2つ", Do(() => Live.Set("source_lang", "en+ko+zh-Hans"))))
+            .Append(new Step("メインはドイツ語", Do(() => Live.Set("source_lang", "de+ko+zh-Hans"))))
+            .Append(new Step("言語は自動", Do(() => Live.Set("source_lang", "auto"))))
+            .Append(new Step("英語に戻す", Do(() => Live.Set("source_lang", "en"))))
             .Append(new Step("低遅延", Do(() => Find<ComboBox>("recognition", "Speed").SelectedIndex = 2)))
             .Append(new Step("背景の動き", Do(() => Find<ComboBox>("recognition", "W1Veto").SelectedIndex = 1)))
             .Append(new Step("飛ばす1つ", Do(() => Live.Set("pick_skip", new JsonArray("obs64.exe")))))

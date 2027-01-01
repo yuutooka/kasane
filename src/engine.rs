@@ -59,6 +59,8 @@ pub struct Request {
     /// 訳す文の中の名前と、アプリの用語帳の訳（tl::terms）。名前を知らない軽いエンジン（`Engine::settles_names`）の訳は、
     /// 訳したあとで名前をそろえる（`translate_with_terms`）。翻訳器に渡す文・JSON は変えない
     pub terms: Vec<crate::tl::terms::Term>,
+    /// 再翻訳なら何回目か（初めての文は 0）。手元のモデルは、この分だけ乱数の種を変える（同じ種では、同じ訳が返る）
+    pub again: u32,
 }
 
 impl Request {
@@ -106,7 +108,7 @@ impl Request {
             json!({ "kind": self.kind })
         };
         // 英語のほかの画面（試験的）: 指示文は英語の画面のための物なので、元の言語を添える
-        if !self.source.latin() {
+        if !self.source.english() {
             app["language"] = json!(self.source.english_name());
         }
         json!({ "app": app, "blocks": blocks }).to_string()
@@ -312,6 +314,9 @@ impl Engine for Mock {
         // 開発用: 訳が届くまでの時間をまねる（`KASANE_MOCK_DELAY_MS`。エンジンの速さで追い方が変わるかを試す）
         if let Some(ms) = std::env::var("KASANE_MOCK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_millis(ms));
+        }
+        if std::env::var_os("KASANE_MOCK_FAIL").is_some() {
+            return Err("試験のための失敗".into());
         }
         // 再生の試し（replay.rs）用: 知らない文は、決まった和文もどきにする（`KASANE_MOCK=pseudo`）
         let pseudo = std::env::var("KASANE_MOCK").is_ok_and(|v| v == "pseudo");
@@ -595,7 +600,7 @@ impl Sarashina {
     }
 
     fn post(&mut self, text: &str, source: crate::lang::Source) -> Result<String, Failure> {
-        let body = json!({ "text": text, "source_lang": source.code(), "target_lang": "ja" }).to_string();
+        let body = sarashina_body(text, source);
         for _ in 0..3 {
             self.wait_turn();
             let auth = self.auth.clone();
@@ -618,6 +623,12 @@ impl Sarashina {
         let text = "Sarashina の 1 分の回数の上限に届いています".into();
         Err(Failure { text, refusal: Some(Refusal::Rate) })
     }
+}
+
+/// `source_lang` は `ja` か `en` だけで、省けず、ほかは 400（https://docs.sarashina.ai/api-reference/translate）。ほかの言語も
+/// 英語として送る: 韓・中・独・仏・西・露の短い文は訳せた（2027-01-01）。公式の対応の外なので、質は保証されない
+fn sarashina_body(text: &str, _source: crate::lang::Source) -> String {
+    json!({ "text": text, "source_lang": "en", "target_lang": "ja" }).to_string()
 }
 
 /// `items`（番号と原文）を 1 回で訳す。訳を空行で分けた数が合わなければ、半分ずつ訳し直す。
@@ -978,6 +989,15 @@ impl Drop for Claude {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn sarashina_is_only_ever_told_english() {
+        // API が受け付けるのは ja と en だけ（ほかは 400）
+        for source in crate::lang::Source::ALL {
+            let v: Value = serde_json::from_str(&sarashina_body("설정", source)).unwrap();
+            assert_eq!((v["source_lang"].as_str(), v["target_lang"].as_str()), (Some("en"), Some("ja")));
+        }
+    }
+
+    #[test]
     fn deepl_stray_tail_is_removed() {
         assert_eq!(strip_stray_tail("They have their own version.", "独自版を提供しています。」;"), "独自版を提供しています。");
         assert_eq!(strip_stray_tail("Done", "完了\";"), "完了");
@@ -1037,6 +1057,7 @@ mod tests {
                 .map(|t| t.split_once(':').unwrap())
                 .map(|(en, ja)| Term { en: en.into(), ja: Some(ja.into()) })
                 .collect(),
+            again: 0,
         };
         let run = |retry: bool| {
             let mut engine = Light { table: table.clone(), sent: Vec::new() };
@@ -1078,6 +1099,7 @@ mod tests {
             context: true,
             source: crate::lang::Source::En,
             terms: Vec::new(),
+            again: 0,
         };
         assert!(req.screen_json().contains("Secret project"));
         req.context = false;
@@ -1104,6 +1126,7 @@ mod tests {
             context: false,
             source: crate::lang::Source::ZhHans,
             terms: Vec::new(),
+            again: 0,
         };
         let groups: Vec<(crate::lang::Source, Vec<u32>)> =
             req.by_source().into_iter().map(|(s, v)| (s, v.iter().map(|b| b.id).collect())).collect();
@@ -1171,7 +1194,7 @@ mod tests {
             .iter()
             .map(|&(id, text, ctx)| ReqBlock { id, role: "text", text: text.into(), max: None, ctx, ja: ctx.then(|| "訳".into()) })
             .collect();
-        Request { process: "a.exe".into(), title: String::new(), kind: "desktop", blocks, context: true, source, terms: Vec::new() }
+        Request { process: "a.exe".into(), title: String::new(), kind: "desktop", blocks, context: true, source, terms: Vec::new(), again: 0 }
     }
 
     /// Sarashina のまね: 空行で分けた 1 つずつに「訳」を付けて返す（`merge` なら 1 つにまとめて返す）。送られた文を覚える

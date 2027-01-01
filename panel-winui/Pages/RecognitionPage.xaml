@@ -4,6 +4,24 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:c="using:Kasane.Panel.Controls">
+    <UserControl.Resources>
+        <!-- 選んだサブの言語の札 -->
+        <Style x:Key="LanguageChip" TargetType="Border">
+            <Setter Property="Height" Value="32" />
+            <Setter Property="Padding" Value="12,0,4,0" />
+            <Setter Property="CornerRadius" Value="4" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Background" Value="{ThemeResource ControlFillColorDefaultBrush}" />
+            <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}" />
+        </Style>
+        <Style x:Key="ChipRemove" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+            <Setter Property="Width" Value="24" />
+            <Setter Property="Height" Value="24" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+    </UserControl.Resources>
     <ScrollViewer>
       <!-- 中身は左に寄せ、幅は 1000 まで（Windows の設定と同じ。窓が広いときや左の列を畳んだとき、中身は左へ寄る） -->
       <Grid>
@@ -12,26 +30,42 @@
         </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="文字認識" Style="{StaticResource PageTitle}" />
-            <TextBlock Text="画面の英語の見つけ方と、処理に使う力を選びます。" Style="{StaticResource PageLead}" />
+            <TextBlock Text="画面の文字の見つけ方と、処理に使う力を選びます。" Style="{StaticResource PageLead}" />
+
+            <Grid MinHeight="20">
+                <TextBlock Text="読む言語" Style="{StaticResource GroupTitle}" Margin="0" />
+                <!-- 言語パックの無い言語を使っているときだけ出す。場所は見出しの行に取ってあるので、出ても下は動かない -->
+                <HyperlinkButton x:Name="PackLink" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                 Padding="0" MinHeight="0" FontSize="12"
+                                 c:RowMark.Skip="言語の行に新芽が付く。言語パックが無いときだけ出るリンク" />
+            </Grid>
+            <TextBlock Text="メインの訳を先に出し、サブの訳は後から足します。" Style="{StaticResource Caption}" Margin="0,2,0,12" />
             <c:SettingGroup>
-                <c:SettingRow Header="読む言語（韓国語・中国語は試験的）"
-                              Description="画面の文字の言語です。韓国語・中国語には Windows の OCR の言語パックが要ります（入れるのに管理者の許可が要ります）。英語のほかでは NPU の文字検出を使わず、OCR だけで読みます。local-light は英語しか訳せません。">
+                <c:SettingRow x:Name="MainRow" Header="メインの言語" Lines="2">
                     <ComboBox x:Name="SourceLang" Width="300"
-                              ToolTipService.ToolTip="「自動」は、ウィンドウごとに入っている OCR で読み比べて選びます（30 秒ごとに選び直します）。日本語の画面は訳しません。">
-                        <x:String>英語（標準）</x:String>
-                        <x:String>韓国語</x:String>
-                        <x:String>中国語（簡体字）</x:String>
-                        <x:String>中国語（繁体字）</x:String>
-                        <x:String>自動（英語・韓国語・中国語）</x:String>
-                    </ComboBox>
+                              ToolTipService.ToolTip="「自動」は、ウィンドウごとに入っている OCR で読み比べて選びます（30 秒ごとに選び直します）。日本語の画面は訳しません。" />
                 </c:SettingRow>
+                <c:SettingRow x:Name="SubRow" Header="サブの言語（試験的）" Lines="2">
+                    <!-- 高さは、札が 2 段になるときの分を先に取る -->
+                    <c:Wrap x:Name="SubLangs" Width="300" MinHeight="72">
+                        <DropDownButton x:Name="AddSub" Content="追加" Height="32" AutomationProperties.Name="サブの言語を追加">
+                            <DropDownButton.Flyout>
+                                <MenuFlyout x:Name="SubMenu" Placement="BottomEdgeAlignedLeft" />
+                            </DropDownButton.Flyout>
+                        </DropDownButton>
+                    </c:Wrap>
+                </c:SettingRow>
+            </c:SettingGroup>
+
+            <TextBlock Text="読み取りと処理" Style="{StaticResource GroupTitle}" />
+            <c:SettingGroup>
                 <c:SettingRow Header="UI オートメーションで読む" Description="標準はオフです。オンにすると、アプリが知らせる文字も手がかりにします。誤った文字を返すアプリや、読み取りが遅くなるアプリがあります。一度も切り替えていなければ、OCR が使えないウィンドウでは代わりに使います。">
                     <ToggleSwitch x:Name="Uia" />
                 </c:SettingRow>
                 <c:SettingRow Header="入力欄とパスワード欄を読まない" Description="標準はオンです。入力欄とパスワード欄の場所だけを UI オートメーションで調べ、読み取る前に隠し、翻訳にも学習データにも入れません。">
                     <ToggleSwitch x:Name="ProtectInputs" />
                 </c:SettingRow>
-                <c:SettingRow Header="NPU で文字を検出する" Description="OCR が見落とした文字（模様の上の文字や飾り文字など）を補います。">
+                <c:SettingRow Header="NPU で文字を検出する" Description="OCR が見落とした文字（模様の上の文字や飾り文字など）を補います。英語を読むときだけ働きます。">
                     <ToggleSwitch x:Name="K2" />
                 </c:SettingRow>
                 <c:SettingRow Header="動いている間も読んで訳す" Description="オフでは、画面が動いている間は読み取りを控え、止まってから訳を出します。オンにすると、スクロール中も読み取って訳を出します（処理が増え、位置がずれることがあります）。">

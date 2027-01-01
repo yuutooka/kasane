@@ -187,6 +187,154 @@ fn a_hung_window_is_still_read_and_translated() {
     assert!(at("inputs_back").is_none());
 }
 
+/// 再翻訳: 出している訳を残したまま翻訳エンジンに頼み直し、違う訳が届いた文だけを、その場で替える。待つ間は待ちの印を
+/// 出し、訳せなかったら、印だけを消して前の訳を残す。
+#[cfg(test)]
+#[test]
+#[ignore = "opens a private Windows test window; build the release executable first"]
+fn retranslating_swaps_only_the_changed_text_in_place() {
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    /// 試験用の窓の 2 か所にある文（直に描いた行とラベル）
+    const TEXT: &str = CONTROL_TEXTS[0];
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    crate::overlay::register_class().unwrap();
+    // 重ねた訳と待ちの印を画面の画素で確かめるので、画面の取り込みに写す。印は再翻訳のときに初めて出す: 白い窓なので、
+    // 頼み直した文の地を見て黒寄りになる（白寄りのままなら見えない）
+    let options = |pending| crate::panel::Options {
+        mode: crate::panel::Mode::Always,
+        peek: false,
+        capture: true,
+        pending,
+        pending_tone: crate::look::veil::ToneSetting::Light,
+        pending_tone_auto: true,
+        ..Default::default()
+    };
+    crate::panel::set_options(options(false));
+    let shift = unsafe { CreateEventW(None, true, false, EV_SHIFT) }.unwrap();
+    let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("kasane.exe");
+    let child = KillOnDrop(std::process::Command::new(exe).arg("selftest-target").spawn().unwrap());
+    let mut t = HWND::default();
+    assert!(pump_until(5000, || {
+        t = window_of(child.id());
+        unsafe { IsWindowVisible(t).as_bool() }
+    }));
+    let key = t.0 as isize;
+    let mut readers = Readers::new(Translator::start("mock").unwrap(), Arc::new(Mutex::new(Tm::in_memory())));
+    let mut ovs = Overlays::new();
+    ovs.start(t);
+    let ready = wait_event(&mut ovs, 3000, |e| match e {
+        Event::Ready { .. } => Some(Ok(())),
+        Event::Failed { reason, .. } => Some(Err(reason.clone())),
+        _ => None,
+    });
+    assert_eq!(ready, Some(Ok(())), "重ねられない");
+    readers.start(t, ovs.feeder(t).unwrap());
+    // オーバーレイに出ている数（訳と待ちの印）を見ながら待つ。返すのは、いちばん少ないとき・多いとき・今の数
+    let watch = |ovs: &mut Overlays, ms: u64, now: usize, until: &mut dyn FnMut(&Overlays, usize, Duration) -> bool| {
+        let (mut seen, mut since) = ((now, now, now), Instant::now());
+        let ok = pump_until(ms, || {
+            for e in ovs.drain() {
+                if let Event::Shown { count, .. } = e {
+                    if count != seen.2 {
+                        since = Instant::now();
+                    }
+                    seen = (seen.0.min(count), seen.1.max(count), count);
+                }
+            }
+            until(ovs, seen.2, since.elapsed())
+        });
+        (ok, seen)
+    };
+    let rest = Duration::from_millis(1500);
+    let (ok, (_, _, shown)) = watch(&mut ovs, 12_000, 0, &mut |_, n, still| n >= CONTROL_TEXTS.len() && still > rest);
+    assert!(ok, "訳が出そろわない（{shown}）");
+    let drawn = ovs.uploads(t);
+
+    let dict = std::env::temp_dir().join(format!("kasane-again-{}.json", std::process::id()));
+    std::fs::write(&dict, format!(r#"{{"{TEXT}": "無題への変更を残しますか?"}}"#)).unwrap();
+    std::env::set_var("KASANE_MOCK_DICT", &dict);
+    std::env::set_var("KASANE_MOCK_DELAY_MS", "1500");
+    let area = geom::frame_bounds(t).unwrap();
+    let before = capture::grab(area).unwrap();
+    // 画面 `px`（`area` を写した物）の、画面の座標 (x, y) の色
+    let pixel = |px: &[u8], x: i32, y: i32| {
+        let i = ((y - area.y) * area.w + x - area.x) as usize * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    let share = |at: Rect, hit: &dyn Fn(i32, i32) -> bool| {
+        let spots = (at.y..at.y + at.h).flat_map(|y| (at.x..at.x + at.w).map(move |x| (x, y)));
+        spots.filter(|&(x, y)| hit(x, y)).count() as f32 / (at.w * at.h) as f32
+    };
+    // `at` と、そこから `by` だけずれた所の、色が `over` より違う画素の割合
+    let differ = |a: &[u8], b: &[u8], at: Rect, by: (i32, i32), over: u8| {
+        share(at, &|x, y| {
+            let (p, q) = (pixel(a, x, y), pixel(b, x + by.0, y + by.1));
+            (0..3).any(|k| p[k].abs_diff(q[k]) > over)
+        })
+    };
+    let label = window_rect(unsafe { FindWindowExW(Some(t), None, w!("Static"), None) }.unwrap());
+    let mut waiting = Vec::new();
+    crate::panel::set_options(options(true));
+    let from = Instant::now();
+    readers.retranslate(key);
+    let (ok, seen) = watch(&mut ovs, 6000, shown, &mut |o, n, still| {
+        if n > shown && still.as_millis() > 400 && waiting.is_empty() {
+            waiting = capture::grab(area).unwrap();
+        }
+        o.uploads(t) > drawn
+    });
+    let took = from.elapsed().as_millis();
+    assert!(ok, "訳が替わらない");
+    let (ok, after) = watch(&mut ovs, 4000, seen.2, &mut |_, n, still| n == shown && still > rest);
+    println!("retranslate: {shown} shown, while waiting {}..{}, swapped after {took} ms, then {}", seen.0, seen.1, after.2);
+    assert!(seen.0 >= shown && after.0 >= shown, "待つ間に訳が消えた: {seen:?} {after:?}");
+    assert!(seen.1 > shown, "待ちの印が出ない");
+    assert!(ok, "待ちの印が残った: {after:?}");
+    assert!(!waiting.is_empty());
+    // 薄い印が重なっても、訳の字はそのまま読める（色の差は、印の濃さの分まで）
+    let hidden = differ(&before, &waiting, area, (0, 0), 64);
+    assert!(hidden < 0.002, "待つ間、訳が隠れた（{:.1} %）", hidden * 100.0);
+    // 元の文より長い訳にも、印が見える（白い地が暗くなった画素を数える）
+    let marked = share(label, &|x, y| {
+        let (p, q) = (pixel(&before, x, y), pixel(&waiting, x, y));
+        (0..3).all(|k| p[k] > 200 && p[k].saturating_sub(q[k]) > 16)
+    });
+    println!("the label's mark covers {:.0} % of the label", marked * 100.0);
+    assert!(marked > 0.1, "長い訳の印が見えない（{:.1} %）", marked * 100.0);
+    assert_eq!(ovs.uploads(t), drawn + 2, "替えるのは「{TEXT}」の 2 か所だけ");
+
+    std::env::set_var("KASANE_MOCK_FAIL", "1");
+    readers.retranslate(key);
+    let (marked, _) = watch(&mut ovs, 4000, shown, &mut |_, n, still| n > shown && still.as_millis() > 300);
+    // 待つ間に中身が動くと、印は訳と一緒に動く（直に描いた行。次の読み直しを待たない）
+    let s = geom::scale(t);
+    let px = |v: f32| (v * s).round() as i32;
+    let client = geom::client_on_screen(t).unwrap();
+    let lines = Rect { x: client.x + px(20.0), y: client.y + px(24.0), w: px(280.0), h: px(76.0) };
+    let by = content_shift(t);
+    let resting = capture::grab(area).unwrap();
+    let _ = unsafe { SetEvent(shift) };
+    let mut moved = 1.0;
+    let followed = pump_until(700, || {
+        moved = differ(&resting, &capture::grab(area).unwrap(), lines, by, 16);
+        moved < 0.02
+    });
+    let (ok, failed) = watch(&mut ovs, 6000, shown, &mut |_, n, still| n == shown && still > rest);
+    println!("after a failure: {failed:?}");
+    for name in ["KASANE_MOCK_FAIL", "KASANE_MOCK_DICT", "KASANE_MOCK_DELAY_MS"] {
+        std::env::remove_var(name);
+    }
+    let _ = std::fs::remove_file(&dict);
+    assert!(marked && ok && failed.0 >= shown, "訳せなかったあと: {failed:?}");
+    assert!(followed, "中身が {by:?} 動いても、印が訳に付いてこない（{:.1} % が違う）", moved * 100.0);
+    assert_eq!(ovs.uploads(t), drawn + 2);
+    readers.stop(key);
+    ovs.stop(t);
+}
+
 /// なぞった所だけ訳す（設定 `rub`）: 何も選ばないうちは訳さず、なぞった段落だけに訳が出て、もう一度なぞると消える。
 #[cfg(test)]
 #[test]
@@ -1864,13 +2012,16 @@ pub fn run() -> i32 {
             rep.skip("取り込みから外れる", "画面の画素が読めない");
         }
 
-        // マウスを乗せると原文が見え、外すと訳に戻る
+        // 見せ方「訳を重ねる」では、マウスを乗せると原文が見え、外すと訳に戻る（標準の「常に重ねる」では変わらない）
+        let before_hover = crate::panel::options();
+        crate::panel::set_options(crate::panel::Options { mode: crate::panel::Mode::Replace, ..before_hover.clone() });
         ovs.set_fake_cursor(t, Some((label.x + label.w / 2, label.y + label.h / 2)));
         pump(250);
         let on = overlay_coverage(&ovs, t, ov, label);
         ovs.set_fake_cursor(t, Some((-30000, -30000)));
         pump(250);
         let off = overlay_coverage(&ovs, t, ov, label);
+        crate::panel::set_options(before_hover);
         rep.check(
             "マウスで原文が見える",
             (0.0..0.01).contains(&on) && off > 0.05,
@@ -1970,6 +2121,30 @@ pub fn run() -> i32 {
             "やり直し",
             redrawn && d > 0.05,
             format!("貼り直し {} 回、ラベルの {:.0}% に訳の絵", ovs.uploads(t) - before, d * 100.0),
+        );
+
+        // 再翻訳: 出している訳を残したまま頼み直し、違う訳が届いた文だけを貼り替える
+        ovs.drain();
+        let before = ovs.uploads(t);
+        let dict = std::env::temp_dir().join(format!("kasane-selftest-{}.json", std::process::id()));
+        let _ = std::fs::write(&dict, format!(r#"{{"{}": "無題への変更を残しますか?"}}"#, CONTROL_TEXTS[0]));
+        std::env::set_var("KASANE_MOCK_DICT", &dict);
+        readers.retranslate(t.0 as isize);
+        let mut least = 1f32;
+        let swapped = pump_until(5000, || {
+            ovs.drain();
+            least = least.min(overlay_coverage(&ovs, t, ov, label));
+            ovs.uploads(t) > before
+        });
+        pump(600);
+        ovs.drain();
+        std::env::remove_var("KASANE_MOCK_DICT");
+        let _ = std::fs::remove_file(&dict);
+        let pasted = ovs.uploads(t) - before;
+        rep.check(
+            "再翻訳",
+            swapped && least > 0.05 && pasted < CONTROL_TEXTS.len() as u64,
+            format!("貼り替え {pasted} 回、その間のラベルは少なくとも {:.0}% に訳の絵", least * 100.0),
         );
 
         // Cancel ボタンの右半分にかぶさる窓

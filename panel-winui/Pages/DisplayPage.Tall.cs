@@ -8,11 +8,13 @@ using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Kasane.Panel.Pages;
 
+/// <summary>
+/// 縦長の見本（改行の入った文が、どう組まれるか）。設定の右に立てる（2027-01-01）。
+/// 絵は Assets/tall*.png（design/tools/make_tall.py。折り返しは本物の kasane の組み方）。頁が狭くて場所が無いときは出さない。
+/// 帯は絵の上に重なる。置き場所と、しまう・切り離すは DisplayPage.Float.cs。タブ・背景の形・字の設定・「範囲」「訳す前」は、横長の見本と同じに効く。
+/// </summary>
 public sealed partial class DisplayPage
 {
-    /// 絵の横と縦の比、左の見本との間、ここまでなら左右を切ってよい割合
-    const double TallRatio = 0.5, TallGap = 16, TallCut = 0.86;
-
     static readonly string TallDir = Path.Combine(AppContext.BaseDirectory, "Assets");
 
     readonly Dictionary<string, WriteableBitmap?> _tallRanges = new();
@@ -24,7 +26,7 @@ public sealed partial class DisplayPage
     {
         Swap(TallBefore, TallPath("-before"));
         Swap(TallOriginal, TallPath("-before"));
-        TallBox.Height = FullHeight;
+        CutToSize(TallBox); // 訳文の入れ物は絵より広い。切らないと、窓の下地に描く写しに、はみ出した分まで入る
         void Settle() => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => _fresh = false);
         Loaded += (_, _) => Settle();
         RegisterPropertyChangedCallback(VisibilityProperty, (_, _) =>
@@ -52,56 +54,22 @@ public sealed partial class DisplayPage
             e.Handled = true;
             SetPixels(!_pixels);
         };
-        // 絵の上の端は、帯の下（帯にはぼかした絵を敷く）
-        CutToSize(TallBox);
     }
 
-    /// <summary>左の窓の右に入る大きさにする。入らなければ出さない。</summary>
-    void ArrangeTall(double wide, double room)
+    /// <summary>絵を幅に合わせる。縦は幅の 2 倍で、上は帯の後ろに隠れる。</summary>
+    void FitTall(double width, double picture)
     {
-        var height = SampleFloat.Bar + FullHeight + 2;
-        var full = Math.Round(height * TallRatio);
-        var width = Math.Min(full, Math.Floor(room - wide - TallGap));
-        var fits = width >= full * TallCut;
-        var enters = fits && TallWindow.Visibility == Visibility.Collapsed;
-        TallWindow.Visibility = fits ? Visibility.Visible : Visibility.Collapsed;
-        _left.ShowMarks();
-        if (!fits) return;
-        if (enters && !_fresh) EnterTall();
-        TallWindow.Margin = new Thickness(wide + TallGap, 0, 0, 0);
-        TallWindow.Width = width;
-        if (!_tall.Floating) // 切り離している間は、切り離したときの大きさのまま
-        {
-            TallBox.Height = FullHeight;
-            TallPicture.Width = full;
-            TallPicture.Height = height;
-            Canvas.SetLeft(TallPicture, Math.Round((width - full) * 0.3)); // 字は左寄りなので、右を多めに切る
-            Canvas.SetTop(TallPicture, -SampleFloat.Bar);
-        }
-        _tall.FitSlot();
-        _tall.ShowMarks();
+        TallBox.Height = Reach + picture;
+        if (TallPicture.Width == width) return;
+        (TallPicture.Width, TallPicture.Height) = (width, width * 2);
+        Canvas.SetTop(TallPicture, Reach - SampleLayout.Bar);
+        ShowLive();
     }
 
     /// <summary>頁を出したばかりか（そのときは、縦長の見本も初めからある物として置く）。</summary>
     bool _fresh = true;
 
-    /// <summary>頁が広くなって縦長の見本が出るとき、それだけが少し右から入ってくる（左の見本と下の設定は動かさない）。</summary>
-    void EnterTall()
-    {
-        if (!new Windows.UI.ViewManagement.UISettings().AnimationsEnabled) return;
-        var shift = new TranslateTransform();
-        TallWindow.RenderTransform = shift;
-        DoubleAnimation Move(DependencyObject what, string part, double from, double to, double ms)
-        {
-            var move = new DoubleAnimation { From = from, To = to, Duration = TimeSpan.FromMilliseconds(ms), EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
-            Storyboard.SetTarget(move, what);
-            Storyboard.SetTargetProperty(move, part);
-            return move;
-        }
-        new Storyboard { Children = { Move(shift, "X", 24, 0, 240), Move(TallWindow, "Opacity", 0, 1, 180) } }.Begin();
-    }
-
-    /// <summary>左の見本と同じ決まりで、訳した後・訳す前・範囲を出し分ける。ポイントで替わるのは、ポイントした見本だけ。</summary>
+    /// <summary>横長の見本と同じ決まりで、訳した後・訳す前・範囲を出し分ける。ポイントで替わるのは、ポイントした見本だけ。</summary>
     void ShowTall()
     {
         var look = _part == "look";
@@ -131,7 +99,7 @@ public sealed partial class DisplayPage
         }
     }
 
-    // ---- 今の設定で描く字（左の見本と、縦長の見本） ----
+    // ---- 今の設定で描く字（横長の見本と、縦長の見本） ----
 
     /// <summary>
     /// 絵の中の訳: 字・左端と中心の高さ・大きさ・使える幅・行の間（どれも絵の横幅に対する比。中心の高さだけ縦幅に対する比。行の間が 0 なら書体のまま）。

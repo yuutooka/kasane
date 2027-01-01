@@ -34,7 +34,7 @@ public sealed partial class HomePage : UserControl
         };
         BounceSwitch.IsOn = Prefs.Bounce;
         BounceSwitch.Toggled += (_, _) => Prefs.Bounce = BounceSwitch.IsOn;
-        foreach (var button in new[] { Refresh, ClearMemory }) Bounce.Attach(button, button);
+        foreach (var button in new[] { Refresh, Retranslate, ClearMemory }) Bounce.Attach(button, button);
         SizeChanged += (_, e) => Arrange(e.NewSize.Width);
         // 起動の様子（Starter）は、Live.Changed を先に受ける（この順に足す）
         Starter.Changed += failed =>
@@ -96,10 +96,10 @@ public sealed partial class HomePage : UserControl
         MemoryCount.Text = memory.ToString("N0");
         ClearQuestion.Text = $"翻訳メモリの {memory:N0} 件を消去して、表示中の訳文を作り直します。元に戻すことはできません。";
         // 止まると押せなくなるボタンに入力の焦点があると、焦点が下の部品へ飛んで頁が動くので、先に起動のボタンへ移す
-        if (!running && (Refresh.FocusState != FocusState.Unfocused || ClearMemory.FocusState != FocusState.Unfocused))
+        var requests = new[] { Refresh, Retranslate, ClearMemory };
+        if (!running && requests.Any(button => button.FocusState != FocusState.Unfocused))
             StartStop.Focus(FocusState.Programmatic);
-        Refresh.IsEnabled = running;
-        ClearMemory.IsEnabled = running;
+        foreach (var button in requests) button.IsEnabled = running;
     }
 
     void OnStartStop(object sender, RoutedEventArgs e)
@@ -126,6 +126,8 @@ public sealed partial class HomePage : UserControl
     public event Action<bool>? StartChanged;
 
     void OnRefresh(object sender, RoutedEventArgs e) => Live.Send("refresh");
+
+    void OnRetranslate(object sender, RoutedEventArgs e) => Live.Send("retranslate");
 
     void OnClearMemory(object sender, RoutedEventArgs e)
     {

@@ -70,6 +70,9 @@ impl Sampler {
 /// 1 組の材料（読み取りのスレッドが集める）。座標はすべて画面の座標。
 pub struct Shot<'a> {
     pub app: &'a str,
+    /// 窓の読む言語と、サブの言語
+    pub source: crate::lang::Source,
+    pub subs: crate::lang::Subs,
     pub why: &'static str,
     /// 窓の絵（BGRA、上から下）と、その左上の画面の座標
     pub w: u32,
@@ -162,7 +165,7 @@ pub fn pair(shot: &Shot, file: &str, stamp: u64) -> Value {
                 "lines": b.lines.iter().map(|l| quad(*l)).collect::<Vec<_>>(),
                 "fp": fp(b),
                 "chars": chars(b),
-                "lang": "en",
+                "lang": crate::lang::of_mixed(&b.text, shot.source, shot.subs).code(),
             })
         })
         .collect();
@@ -380,6 +383,8 @@ mod tests {
         let masked = [(Rect { x: 150, y: 300, w: 200, h: 24 }, "password")];
         let shot = Shot {
             app: "game.exe",
+            source: crate::lang::Source::En,
+            subs: [None; 2],
             why: "first",
             w: 800,
             h: 600,
@@ -432,6 +437,8 @@ mod tests {
         let masked = [(edit, "input"), (password, "password")];
         let mut shot = Shot {
             app: "app.exe",
+            source: crate::lang::Source::En,
+            subs: [None; 2],
             why: "first",
             w,
             h,

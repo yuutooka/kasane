@@ -188,7 +188,7 @@ fn w2_night_reads() {
                                     stats[1] += 1;
                                 } else {
                                     let same_px = compare(s, &last.bgra, v, v).is_some_and(|c| !c.text_changed());
-                                    if keep_reading(&s.block, b, same_px)
+                                    if keep_reading(&s.block, b, same_px, false)
                                         || (similar(&s.text, &b.text)
                                             && iou(s.rel, r) >= 0.6
                                             && b.sure_words() <= s.block.sure_words()

@@ -12,12 +12,26 @@
         </Grid.ColumnDefinitions>
         <StackPanel Style="{StaticResource PageStack}">
             <TextBlock Text="翻訳エンジン" Style="{StaticResource PageTitle}" />
-            <StackPanel Orientation="Horizontal" Margin="-12,8,0,0" c:RowMark.Skip="既存のエンジンを分けるタブ。狭い窓では項目名を優先する">
-                <RadioButton x:Name="LocalTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="ローカル" IsChecked="True" />
-                <RadioButton x:Name="NetTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="ネット" />
-            </StackPanel>
+            <!-- 文章を外へ送るかどうかの説明は、タブのすぐ右に。横に入らない幅では、切らずにタブの下の行へ移す（ArrangeLead） -->
+            <Grid x:Name="TabRow" Margin="-12,8,0,20" SizeChanged="OnTabRow">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <StackPanel x:Name="Tabs" Orientation="Horizontal" c:RowMark.Skip="既存のエンジンを分けるタブ。狭い窓では項目名を優先する">
+                    <RadioButton x:Name="LocalTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="ローカル" IsChecked="True" />
+                    <RadioButton x:Name="NetTab" GroupName="engines" Style="{StaticResource WindowTab}" Content="ネット" />
+                </StackPanel>
+                <!-- 説明の前の細い線: タブがもう 1 つあるように見えないための区切り -->
+                <Border x:Name="LeadLine" VerticalAlignment="Center" BorderBrush="{ThemeResource MiniWindowLineBrush}">
+                    <TextBlock x:Name="Lead" FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource Text2Brush}" />
+                </Border>
+            </Grid>
             <StackPanel x:Name="LocalPane">
-                <TextBlock Text="ローカル翻訳では、文章を外部に送信しません。" Style="{StaticResource PageLead}" />
                 <Grid x:Name="Headings" Margin="16,0,16,8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="32" />
@@ -33,7 +47,6 @@
                 <StackPanel x:Name="LocalGroup" Spacing="2" />
             </StackPanel>
             <StackPanel x:Name="NetPane" Visibility="Collapsed">
-                <TextBlock Text="翻訳する文章をインターネット経由で送信します。" Style="{StaticResource PageLead}" />
                 <c:SettingGroup x:Name="NetGroup" />
 
             <!-- 選んだエンジンの説明: 高さは一定。深い青では、奥へ続く覗き窓になる -->

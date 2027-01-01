@@ -37,6 +37,22 @@ static class WindowGround
         SetWindowSubclass(handle, proc, 2, 0);
     }
 
+    /// <summary>窓を、この高さ（画素）より低くさせない。</summary>
+    public static void KeepTall(IntPtr window, Func<int> least)
+    {
+        SubclassProc proc = (at, message, w, l, _, _) =>
+        {
+            // WINDOWPOS: 高さは 28 バイト目、印は 32 バイト目（1 は大きさを変えない）
+            if (message == 0x0046 /* WM_WINDOWPOSCHANGING */ && (Marshal.ReadInt32(l, 32) & 1) == 0 && least() is var tall && Marshal.ReadInt32(l, 28) < tall)
+                Marshal.WriteInt32(l, 28, tall);
+            var result = DefSubclassProc(at, message, w, l);
+            if (message == 0x0082 /* WM_NCDESTROY（最後の知らせ） */) Kept.Remove(at);
+            return result;
+        };
+        Kept[window] = proc;
+        SetWindowSubclass(window, proc, 3, 0);
+    }
+
     [StructLayout(LayoutKind.Sequential)] struct Area { public int Left, Top, Right, Bottom; }
     delegate IntPtr SubclassProc(IntPtr window, uint message, IntPtr w, IntPtr l, nuint id, nuint data);
 

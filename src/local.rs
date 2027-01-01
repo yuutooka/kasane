@@ -227,14 +227,14 @@ impl Local {
     }
 
     /// GPU の Hy-MT2-1.8B（NPU が無いときの札）: 背景なしで、札の役割だけ書き添える。
-    fn hy_label(&self, hy: &Server, b: &ReqBlock) -> Result<String, String> {
+    fn hy_label(&self, hy: &Server, b: &ReqBlock, again: u32) -> Result<String, String> {
         let content = format!(
             "Translate the following {} from a Windows app into Japanese. Note that you should only output the \
              translated result without any additional explanation:\n\n{}",
             role_hint(b.role).trim_start_matches("an ").trim_start_matches("a "),
             b.text
         );
-        hy.chat(&hy_body(&content, &b.text))
+        hy.chat(&hy_body(&content, &b.text, again))
     }
 
     /// GPU の Hy-MT2-7B: 画面の全文を背景に（どのブロックでも同じ前置きなので、サーバーが使い回せる: 調査 B）。
@@ -253,7 +253,7 @@ impl Local {
             role_hint(b.role),
             b.text
         );
-        let ja = hy.chat(&hy_body(&content, &b.text))?;
+        let ja = hy.chat(&hy_body(&content, &b.text, req.again))?;
         if too_long(&ja, &b.text) {
             // 背景まで訳してしまった: 背景なしで頼み直す
             let plain = format!(
@@ -261,22 +261,26 @@ impl Local {
                  result without any additional explanation:\n\n{}",
                 b.text
             );
-            return hy.chat(&hy_body(&plain, &b.text));
+            return hy.chat(&hy_body(&plain, &b.text, req.again));
         }
         Ok(ja)
     }
 
     /// GPU の LFM2: 「Translate to Japanese.」と本文だけ。
-    fn lfm(&self, lfm: &Server, b: &ReqBlock) -> Result<String, String> {
-        lfm.chat(&json!({
-            "messages": [
-                { "role": "system", "content": "Translate to Japanese." },
-                { "role": "user", "content": b.text },
-            ],
-            "max_tokens": max_tokens(&b.text),
-            "temperature": 0.5, "min_p": 0.1, "repeat_penalty": 1.05, "seed": 1,
-        }))
+    fn lfm(&self, lfm: &Server, b: &ReqBlock, again: u32) -> Result<String, String> {
+        lfm.chat(&lfm_body(&b.text, again))
     }
+}
+
+fn lfm_body(text: &str, again: u32) -> Value {
+    json!({
+        "messages": [
+            { "role": "system", "content": "Translate to Japanese." },
+            { "role": "user", "content": text },
+        ],
+        "max_tokens": max_tokens(text),
+        "temperature": 0.5, "min_p": 0.1, "repeat_penalty": 1.05, "seed": seed(again),
+    })
 }
 
 /// LFM2 に任せる文章か: 8 語以上の本文で、コードやパスらしい記号を含まない。見出しは含めない
@@ -285,6 +289,11 @@ fn is_prose(b: &ReqBlock) -> bool {
     matches!(b.role, "text" | "line")
         && b.text.split_whitespace().count() >= 8
         && !b.text.contains(['`', '/', '\\', '_', '<', '>', '{', '}', '='])
+}
+
+/// 英日専用の LFM2 に渡す文章か。ほかの言語は、長い文も Hy-MT2（公式の対応言語に独・仏・西・伊・葡・露・韓・中がある）へ
+fn english_prose(b: &ReqBlock, window: crate::lang::Source) -> bool {
+    is_prose(b) && crate::lang::of_text(&b.text, window).english()
 }
 
 /// 訳した結果 1 つ（ブロックの番号, 訳か失敗, 下訳か）。
@@ -324,12 +333,12 @@ impl Engine for Local {
 
     fn translate(&mut self, req: &Request, on: &mut dyn FnMut(&[u32], &str, bool)) -> Result<(), Failure> {
         let mut todo: Vec<&ReqBlock> = req.blocks.iter().filter(|b| !b.ctx).collect();
-        // local-light（英語から日本語の Marian）は英語しか訳せない: 韓国語・中国語のブロックは訳さずに知らせる
+        // local-light（英語から日本語の Marian）は英語しか訳せない: ほかの言語のブロックは訳さずに知らせる
         // （ほかのローカルのエンジン Hy-MT2・LFM2 は、元の言語を書かない指示文のまま中国語・韓国語も訳す）
         let mut refused = None;
-        if self.name == "local-light" && !req.source.latin() {
+        if self.name == "local-light" && !req.source.english() {
             let before = todo.len();
-            todo.retain(|b| req.source_of(&b.text).latin());
+            todo.retain(|b| req.source_of(&b.text).english());
             if todo.len() < before {
                 refused = Some(format!(
                     "local-light は英語しか訳せません（{}は azure・deepl・local などで）",
@@ -349,15 +358,15 @@ impl Engine for Local {
             match this.name {
                 // 速い: 札は NPU（1 本ずつ）、文章は GPU の LFM2（並列）。NPU が無ければ札も GPU
                 "local" => {
-                    let (prose, labels): (Vec<&ReqBlock>, Vec<&ReqBlock>) = todo.iter().partition(|b| is_prose(b));
+                    let (prose, labels): (Vec<&ReqBlock>, Vec<&ReqBlock>) = todo.iter().partition(|b| english_prose(b, req.source));
                     if let Some(lfm) = &this.lfm {
                         let tx = tx.clone();
-                        s.spawn(move || pool(prose, SLOTS, false, &tx, &|b| this.lfm(lfm, b)));
+                        s.spawn(move || pool(prose, SLOTS, false, &tx, &|b| this.lfm(lfm, b, req.again)));
                     }
                     let tx = tx.clone();
                     s.spawn(move || match (&this.npu, &this.hy) {
                         (Some(npu), _) => pool(labels, 1, false, &tx, &|b| npu.translate(&b.text)),
-                        (None, Some(hy)) => pool(labels, SLOTS, false, &tx, &|b| this.hy_label(hy, b)),
+                        (None, Some(hy)) => pool(labels, SLOTS, false, &tx, &|b| this.hy_label(hy, b, req.again)),
                         (None, None) => {}
                     });
                 }
@@ -403,7 +412,7 @@ impl Engine for Local {
                                 if req.context {
                                     this.hy_quality(hy, req, b)
                                 } else {
-                                    this.hy_label(hy, b)
+                                    this.hy_label(hy, b, req.again)
                                 }
                             };
                             if tx.send((first.id, one(first), false)).is_err() {
@@ -440,12 +449,17 @@ impl Engine for Local {
     }
 }
 
-fn hy_body(content: &str, text: &str) -> Value {
+/// 乱数の種。再翻訳のたびに変える（同じ種だと、同じ文には同じ訳が返る）
+fn seed(again: u32) -> u32 {
+    1 + again
+}
+
+fn hy_body(content: &str, text: &str, again: u32) -> Value {
     // サンプリングは Hy-MT の推奨（調査 B もこれで測った）
     json!({
         "messages": [{ "role": "user", "content": content }],
         "max_tokens": max_tokens(text),
-        "temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.05, "seed": 1,
+        "temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.05, "seed": seed(again),
     })
 }
 
@@ -611,7 +625,7 @@ impl Server {
         })?;
         let server = Self { _proc: proc, port };
         // 1 回訳させて温めておく（最初の依頼だけ遅くならないように）
-        let _ = server.chat(&hy_body("Translate the following text into Japanese:\n\nHello", "Hello"));
+        let _ = server.chat(&hy_body("Translate the following text into Japanese:\n\nHello", "Hello", 0));
         Ok(server)
     }
 
@@ -727,7 +741,28 @@ fn free_port() -> Result<u16, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn asking_again_uses_another_seed() {
+        let seeds = |again: u32| {
+            let (hy, lfm) = (hy_body("Translate", "Save", again), lfm_body("Save", again));
+            (hy["seed"].as_u64().unwrap(), lfm["seed"].as_u64().unwrap())
+        };
+        assert_eq!(seeds(0), (1, 1), "初めての文は、今までと同じ訳");
+        let (first, second) = (seeds(1), seeds(2));
+        assert!(first != seeds(0) && second != first && second != seeds(0), "{first:?} {second:?}");
+    }
+
     /// 同梱の `models` に無い物は、次の所（データの置き場所）で見つける: 配った形の同梱は `local-light` だけ。
+    #[test]
+    fn only_english_prose_goes_to_the_english_model() {
+        let long = "one two three four five six seven eight nine";
+        let b = |text: &str| ReqBlock { id: 1, role: "text", text: text.into(), max: None, ctx: false, ja: None };
+        assert!(english_prose(&b(long), crate::lang::Source::En));
+        assert!(!english_prose(&b(long), crate::lang::Source::De));
+        assert!(!english_prose(&b("Мост рухнул во время бури и мы пошли другим путём"), crate::lang::Source::Ru));
+        assert!(!english_prose(&b("Open"), crate::lang::Source::En));
+    }
+
     #[test]
     fn finds_each_model_on_its_own() {
         let root = std::env::temp_dir().join(format!("kasane-models-{}", std::process::id()));
@@ -832,6 +867,7 @@ mod tests {
                 context: false,
                 source: crate::lang::Source::En,
                 terms,
+                again: 0,
             };
             let mut c = Counting { inner: &mut engine, sent: Vec::new() };
             let mut got: Option<String> = None;
@@ -930,6 +966,7 @@ mod tests {
                 context: false,
                 source: crate::lang::Source::En,
                 terms: Vec::new(),
+                again: 0,
             };
             let t = Instant::now();
             let mut first = None;

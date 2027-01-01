@@ -262,6 +262,9 @@ public static class Look
             // 表示の頁の小さな窓: 後ろの帯が透けない地と、細い縁
             ["MiniWindowBrush"] = C(text1).R > 0x80 ? Color.FromArgb(255, 0x17, 0x17, 0x1A) : Color.FromArgb(255, 0xFB, 0xFB, 0xFA),
             ["MiniWindowLineBrush"] = Alpha(C(text1), 0x38),
+            // 見本の横の一言を載せる、ごく薄い面とその縁
+            ["NoteCardBrush"] = C(text1).R > 0x80 ? Alpha(C(text1), 0x0B) : Color.FromArgb(0x75, 0xFF, 0xFF, 0xFF),
+            ["NoteCardLineBrush"] = Alpha(C(text1), C(text1).R > 0x80 ? (byte)0x16 : (byte)0x26),
             ["SampleSurfaceBrush"] = C(sampleSurface),
             ["AccentFillColorDefaultBrush"] = accentColor,
             ["AccentFillColorSecondaryBrush"] = Alpha(accentColor, 0xE6),
@@ -440,6 +443,9 @@ public sealed partial class TintedAcrylic(Color tint, float tintOpacity, float l
         _controller.SetSystemBackdropConfiguration(_config);
     }
 
+    /// <summary>窓の明るさが変わった知らせ。明るさは上の設定で決めているので、何もしない（標準の処理は、窓ができる前に変えたとき例外になる）。</summary>
+    protected override void OnDefaultSystemBackdropConfigurationChanged(ICompositionSupportsSystemBackdrop target, XamlRoot xamlRoot) { }
+
     protected override void OnTargetDisconnected(ICompositionSupportsSystemBackdrop target)
     {
         _controller?.RemoveSystemBackdropTarget(target);
@@ -574,6 +580,13 @@ public static class Prefs
     {
         get => Live.Bool(Read(), "sample_range", false);
         set => Change(p => p["sample_range"] = value);
+    }
+
+    /// <summary>表示の頁の見本に、自分の画面から作った絵を使うか（標準は使わず、パネルに入っている絵）。次に開いたときから効く。</summary>
+    public static bool OwnSample
+    {
+        get => Live.Bool(Read(), "own_sample", false);
+        set => Change(p => p["own_sample"] = value);
     }
 
     /// <summary>作り直した所の強調の色: "light"（水色。標準）か "blue"（青）。</summary>
@@ -740,6 +753,13 @@ public static class Prefs
     {
         get => Live.Str(Read(), "sample_place", "mouse") == "side" ? "side" : "mouse";
         set => Change(p => p["sample_place"] = value);
+    }
+
+    /// <summary>見本を帯から引き離すとき・戻すときのアニメーション: "film"（小。垂れた縁が戻るだけ。標準）・"water"（大。帯の縁が波立つ）。</summary>
+    public static string SampleMotion
+    {
+        get => Live.Str(Read(), "sample_motion", "film") == "water" ? "water" : "film";
+        set => Change(p => p["sample_motion"] = value);
     }
 
     /// <summary>表示の頁で、どのタブを見ているか: "how"（表示のしかた）・"look"（訳文の見た目）・"fit"（収まらないとき）。</summary>
