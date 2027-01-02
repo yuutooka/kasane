@@ -173,7 +173,6 @@ K2・R1・W1 の重みと、同梱しているローカル翻訳のモデル（�
 - AI の学習データには使えません。
 - 無保証です。使用によって生じた損害について、作者は責任を負いません。
 - 含まれている第三者のソフトウェア、モデル、素材には、それぞれのライセンスが適用されます（[THIRD-PARTY.txt](THIRD-PARTY.txt)）。
-- GitHub の利用規約で認められている閲覧とフォークは妨げません。
 
 <details>
 <summary>English</summary>
@@ -189,6 +188,5 @@ They cover the kasane source code and the files distributed in [Releases](../../
 - You may not use it as training data for AI.
 - It is provided without warranty of any kind. The author is not liable for any damage arising from its use.
 - Third-party software, models and materials included in it are governed by their own licenses ([THIRD-PARTY.txt](THIRD-PARTY.txt)).
-- Nothing here restricts viewing and forking as permitted by the GitHub Terms of Service.
 
 </details>
