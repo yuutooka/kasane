@@ -822,7 +822,9 @@ namespace Kasane.Panel.Pages
             check(shade <= edge + 0.5, $"pulled a little: shadow {shade:F1} inside the edge {edge:F1}");
             var away = await Held(20, 140);
             check(away == "Free window 1" && _left.WindowShown, $"pulled away: {away}");
-            check(_left.Echoes.Count == 2 && _left.Lower is not null, $"pulled away: the bar ripples {_left.Echoes.Count}");
+            // Windows のアニメーション効果がオフなら（GitHub の Windows がそう）、縁は波立たず、帯に付いた見本も元の所から動かない
+            var moves = Motion.AnimationsEnabled;
+            check(_left.Echoes.Count == (moves ? 2 : 0) && (_left.Lower is not null) == moves, $"pulled away: the bar ripples {_left.Echoes.Count}, edge moving {_left.Lower is not null}, animations {moves}");
             var back = await Held(4, 30);
             check(back == "Held page 1" && !_left.WindowShown, $"brought near: {back}");
             PreviewRelease();
@@ -932,7 +934,7 @@ namespace Kasane.Panel.Pages
             var under = await Held(160, 60);
             check(under == "Free window 1", $"just under the bar: {under}");
             var on = await Held(160, 14);
-            check(on == "Held page 1" && Math.Abs(_left.Pull.X - _left.HomeNow.X - 160) < 12, $"on the bar, beside home: {on} {_left.Pull.X - _left.HomeNow.X:F0}");
+            check(on == "Held page 1" && Math.Abs(_left.Pull.X - _left.HomeNow.X - (moves ? 160 : 0)) < 12, $"on the bar, beside home: {on} {_left.Pull.X - _left.HomeNow.X:F0}, animations {moves}");
             PreviewRelease();
             await Expect("let go on the bar, beside home", "open open");
             // 縦長も、帯に重ねて放すと自分の所へ戻る
